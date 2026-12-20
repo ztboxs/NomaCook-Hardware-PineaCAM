@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-已实现主机可测试的第一阶段 Bridge。仓库没有 MAP API Key、设备令牌、Wi-Fi 信息、原始音视频或运行数据库。当前证据来自假 Backend 和主机测试，不代表真实 PineaCAM、MAP、Backend 部署或完整做菜验收已经完成。
+已实现主机可测试的第一阶段 Bridge，以及设备登记、绑定和 HTTP 在线上报。仓库没有 MAP API Key、设备令牌、Wi-Fi 信息、原始音视频或运行数据库。当前证据来自主机测试，不代表真实 PineaCAM、MAP、Backend 部署或完整做菜验收已经完成。
 
 ## CPM Harness 工具清单
 
@@ -59,8 +59,8 @@ python3 -m venv .venv
 python -m pip install -e '.[dev]'
 pytest -q
 python -m unittest discover -s tests -v
-ruff check cam_bridge tests
-python -m compileall -q cam_bridge tests
+ruff check cam_bridge tests scripts
+python -m compileall -q cam_bridge tests scripts
 git diff --check
 ```
 
@@ -68,43 +68,126 @@ git diff --check
 
 运行时只有 Python 标准库依赖。若当前主机未安装开发工具，应明确记录未运行结果，不要把它们标记为通过。
 
-## 配置和运行
+## 登记、绑定和上线
 
-设备令牌只放在持久的私有运行目录，文件权限必须是 `0600`，目录建议是 `0700`。默认令牌路径是 `/var/lib/nomacook-cam-bridge/device_access_token`。令牌内容不应写入 shell 历史、Harness 配置或 Git。
+按下面的顺序做，每台设备只需要绑定一次。第 2、3、5 步在板子上用 root 运行，第 4 步在电脑上运行。以下步骤和 systemd 单元都还没有在真机验证。
+
+### 1. 安装和配置
 
 ```bash
-sudo install -d -m 700 /var/lib/nomacook-cam-bridge
-sudo install -m 600 /path/to/provisioned/device_access_token \
-  /var/lib/nomacook-cam-bridge/device_access_token
+python3 -m venv /opt/nomacook-cam-bridge
+/opt/nomacook-cam-bridge/bin/pip install .
+```
 
-export NOMACOOK_BACKEND_URL=https://backend.example.test
-export NOMACOOK_DEVICE_TOKEN_FILE=/var/lib/nomacook-cam-bridge/device_access_token
-export NOMACOOK_BRIDGE_HOST=127.0.0.1
-export NOMACOOK_BRIDGE_PORT=8765
-export NOMACOOK_TOOL_TIMEOUT=10
+新建 `/etc/nomacook-cam-bridge.env`。里面只有地址和检测命令，不放密钥。
+
+```bash
+NOMACOOK_BACKEND_URL=https://backend.example.test
+NOMACOOK_HARNESS_CHECK=
+```
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `NOMACOOK_BACKEND_URL` | 无，必填 | 只能写协议、主机和端口。必须是 HTTPS，主机测试可以用 `http://127.0.0.1` 或 `http://localhost` |
+| `NOMACOOK_HARNESS_CHECK` | 空 | 检测 Harness 是否在运行的命令，见第 5 步 |
+| `NOMACOOK_DEVICE_TOKEN_FILE` | `/var/lib/nomacook-cam-bridge/device_access_token` | 令牌路径，登记文件 `device_identity.json` 放在同一目录 |
+| `NOMACOOK_BRIDGE_HOST`、`NOMACOOK_BRIDGE_PORT` | `127.0.0.1`、`8765` | 只允许监听回环地址 |
+| `NOMACOOK_TOOL_TIMEOUT` | `10` | 每个工具的总时限，最多 12 秒 |
+
+手动运行命令前，先载入同一份配置：
+
+```bash
+set -a; . /etc/nomacook-cam-bridge.env; set +a
+export PATH=/opt/nomacook-cam-bridge/bin:$PATH
+```
+
+### 2. 登记
+
+```bash
+nomacook-cam-bridge register
+```
+
+首次运行会生成设备 ID 和登记密钥，再向 Backend 取得设备令牌。文件权限是 `0600`，目录是 `0700`。
+
+重复运行会沿用原来的 ID 和密钥，只更新令牌，不影响绑定。正在运行的 Bridge 会自动使用新令牌。Backend 收到登记请求后，旧令牌立刻失效。如果这一步报错，再运行一次即可。
+
+不要删除 `device_identity.json`。删除后再登记会变成一台新设备，需要重新绑定。
+
+### 3. 取绑定码
+
+```bash
+nomacook-cam-bridge claim
+```
+
+终端会显示设备 ID、绑定码和剩余有效时间。绑定码 5 分钟内有效，只能用一次，重新取码后旧码失效。命令只在终端显示绑定码，重定向到文件时会拒绝运行。通过 SSH 直接执行时要用 `ssh -t`。
+
+### 4. 在电脑上绑定
+
+在电脑上拉取本仓库，用 Python 3.9 以上运行，不需要安装依赖：
+
+```bash
+python3 scripts/bind_device.py --backend https://backend.example.test
+```
+
+按提示输入设备 ID、绑定码、账号邮箱和密码。密码不能写在命令行里，也不会保存。
+
+脚本绑定后丢弃用户令牌，但不调用登出接口，因为 Backend 的登出会结束该账号正在进行的做菜。这次登录在 Backend 上会保留到自然过期。
+
+### 5. 启动
+
+先确定怎样检测 Harness。`NOMACOOK_HARNESS_CHECK` 是一条命令，退出码为 0 时，Bridge 上报相机和麦克风可用。命令不经过 shell，超过 3 秒算检测失败。没有配置、命令不存在或检测失败时，都上报不可用。
+
+松果文档里的无界面程序名是 `o5-harness-rs`，真机上的进程名还没有确认。确认后可以这样写，`进程名` 换成真机上看到的名字：
+
+```bash
+NOMACOOK_HARNESS_CHECK="pgrep -x 进程名"
+```
+
+然后检查配置并启动：
+
+```bash
 nomacook-cam-bridge --check-config
 nomacook-cam-bridge
 ```
 
-`NOMACOOK_BACKEND_URL` 只能写协议、主机和端口，不能带路径。使用 HTTPS 时允许受控 Backend 主机。主机测试可以使用精确的 `http://127.0.0.1` 或 `http://localhost`。`http://localhost.evil.example` 和 `http://127.0.0.1.evil.example` 会被拒绝。Bridge 只监听回环地址，连接 Backend 时不使用系统代理。
+开机自启可以用示例单元 [`deploy/nomacook-cam-bridge.service`](deploy/nomacook-cam-bridge.service)：
+
+```bash
+install -m 644 deploy/nomacook-cam-bridge.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now nomacook-cam-bridge
+```
+
+### 6. 确认在线
+
+- 日志出现 `presence online`。后面的 `harness running` 或 `harness not detected` 是 Harness 的检测结果。用 systemd 时运行 `journalctl -u nomacook-cam-bridge -f` 查看。
+- App 的设备列表显示设备在线。
+
+Bridge 启动后立即上报一次，之后每 15 秒一次。日志只在状态变化时记录，不含设备 ID 和令牌。断网时日志出现 `presence failed`，恢复后自动继续。停止或断网约 45 秒后，Backend 判定设备离线。
 
 ## Backend 调用
 
-Bridge 只调用以下路径，并为动作同时发送 `Authorization: Bearer <device_access_token>`、`Idempotency-Key` 和 JSON 请求体。
+做菜工具只调用以下路径，并为动作同时发送 `Authorization: Bearer <device_access_token>`、`Idempotency-Key` 和 JSON 请求体。
 
 - `GET /api/hardware/v1/cooking-session-assignments/current`
 - `GET /api/hardware/v1/cooking-sessions/{session_id}/control-snapshot`
 - `POST /api/hardware/v1/cooking-sessions/{session_id}/cam-actions`
 
-每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。这个时限不覆盖 DNS 解析和响应头逐字节缓慢到达。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
+登记、绑定码和在线上报调用以下路径。登记用登记密钥，其余用设备令牌。
+
+- `POST /api/hardware/v1/device-activations`
+- `POST /api/hardware/v1/devices/{device_id}/claim-sessions`
+- `PUT /api/hardware/v1/devices/{device_id}/health`
+
+每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。这个时限不覆盖 DNS 解析和响应头逐字节缓慢到达。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不使用系统代理，也不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
 
 Bridge 不调用 `/api/ai/v1`、MAP 图像 API 或 NomaCook LiveKit，不启动 AI Worker，也不复制 Backend 状态机。`report_observation` 固定使用 `source_type=vision` 和 `availability=available`，每个会话和生成号使用独立的 `stream_id`，序号从 1 开始，在 Backend 接受后递增。结果未知时换新的 `stream_id`，不重试旧观察。
 
 ## 板端步骤（待负责人批准的测试环境）
 
 1. 在 Ubuntu 22.04 aarch64 的 PineaCAM 上准备 Python 3.10+ 和本仓库的无密钥代码包。
-2. 由受控设备注册流程写入令牌到 `/var/lib/nomacook-cam-bridge`，确认目录、文件权限和 Backend HTTPS 证书链。
-3. 启动 Bridge，调用 `/health` 和 `--check-config`。
+2. 按上面的顺序登记、绑定和启动，确认目录、文件权限和 Backend HTTPS 证书链。
+3. 调用 `/health`，确认设备在线，并确认 Harness 启动和退出时检测结果会变化。
 4. 只启动 CPM Harness 与 Bridge，不同时启动预装模型应用，不修改 `/maixapp/modelbest/` OTA 管理目录。
 5. 在测试 Backend 验证无会话、读取上下文、视觉观察、明确确认、纠正、计时、暂停、继续、结束、重复动作、过期版本、断网和恢复读取。
 6. 断网或超时期间确认 Bridge 只报告未知或失败，不自动确认、开始采集、推进步骤或结束会话。恢复后先重新读取上下文。

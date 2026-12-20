@@ -1,0 +1,20 @@
+# 示例，未在真机验证。安装路径和网络就绪方式以真机为准。
+[Unit]
+Description=NomaCook PineaCAM Bridge
+Wants=network-online.target
+After=network-online.target
+# 还没登记时会反复重试，登记后自动启动。
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=/etc/nomacook-cam-bridge.env
+ExecStart=/opt/nomacook-cam-bridge/bin/nomacook-cam-bridge
+Restart=always
+RestartSec=5
+StateDirectory=nomacook-cam-bridge
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

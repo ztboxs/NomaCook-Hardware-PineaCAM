@@ -11,6 +11,7 @@ import json
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -172,6 +173,67 @@ class Session:
         self.control += 1
 
 
+class FakeDevice:
+    """登记、绑定和在线接口的状态。fault 在请求生效之后破坏响应。"""
+
+    EMAIL, PASSWORD = "cook@example.invalid", "synthetic-password"
+
+    def __init__(self) -> None:
+        self.device_id = self.secret = self.token = self.claim = ""
+        self.owner = False
+        self.issued = 0
+        self.health: list[dict] = []
+        self.fault = ""
+        self.delay = 0.0
+        self.claim_seconds = 300
+
+    def handle(self, method: str, path: str, auth: str, body: dict | None) -> tuple[int, object]:
+        if path == "/api/hardware/v1/device-activations":
+            secret = auth.removeprefix("DeviceBootstrap ")
+            if self.device_id == body["device_id"] and secret != self.secret:
+                raise Reject(401, "DEVICE_UNAUTHENTICATED")
+            self.device_id, self.secret = body["device_id"], secret
+            self.issued += 1
+            self.token = f"synthetic-token-{self.issued}"
+            return 200, {
+                "device_id": self.device_id,
+                "device_access_token": self.token,
+                "expires_at": "2027-12-20T00:00:00Z",
+                "binding_status": "bound" if self.owner else "unbound",
+            }
+        if path == "/api/app/v1/auth/login":
+            if body != {"email": self.EMAIL, "password": self.PASSWORD}:
+                raise Reject(401, "INVALID_CREDENTIALS")
+            return 200, {"user": {}, "tokens": {"access_token": "synthetic-user-token"}}
+        if path == "/api/app/v1/device-bindings":
+            if auth != "Bearer synthetic-user-token":
+                raise Reject(401, "UNAUTHENTICATED")
+            if not self.owner and (not self.claim or body["claim_token"] != self.claim):
+                raise Reject(400, "CLAIM_INVALID")
+            status, self.owner, self.claim = (200 if self.owner else 201), True, ""
+            return status, {
+                "device_id": body["device_id"],
+                "name": body["name"],
+                "capabilities": ["camera", "microphone", "speaker", "cam_harness"],
+            }
+        if auth != f"Bearer {self.token}":
+            raise Reject(401, "DEVICE_UNAUTHENTICATED")
+        if path == f"/api/hardware/v1/devices/{self.device_id}/claim-sessions":
+            if self.owner:
+                raise Reject(409, "DEVICE_ALREADY_BOUND")
+            self.claim = "synthetic-claim"
+            due = datetime.now(timezone.utc) + timedelta(seconds=self.claim_seconds)
+            return 201, {
+                "device_id": self.device_id,
+                "claim_token": self.claim,
+                "expires_at": due.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        if method == "PUT" and path == f"/api/hardware/v1/devices/{self.device_id}/health":
+            self.health.append(body)
+            return 200, {"device_id": self.device_id, "status": "online"}
+        raise Reject(403, "DEVICE_FORBIDDEN")
+
+
 class FakeBackend:
     """fault 在动作已经生效之后破坏响应；reject 在动作生效之前拒绝。"""
 
@@ -181,6 +243,7 @@ class FakeBackend:
         self.fault = ""
         self.reject: tuple[int, dict] | None = None
         self.delay = 0.0
+        self.device = FakeDevice()
         self.lock = threading.Lock()
         backend = self
 
@@ -230,9 +293,42 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._json(200, {"request_id": "", "data": value})
 
+    def do_PUT(self) -> None:  # noqa: N802
+        self.do_POST()
+
+    def _device(self, raw: str) -> None:
+        device = self.backend.device
+        body = json.loads(raw) if raw else None
+        self.backend.calls.append((self.path, body, dict(self.headers)))
+        time.sleep(device.delay)
+        try:
+            with self.backend.lock:
+                status, data = device.handle(
+                    self.command, self.path, self.headers.get("Authorization", ""), body
+                )
+        except Reject as exc:
+            self._json(exc.status, {"error": {"code": exc.code, "message": "synthetic"}})
+            return
+        if device.fault == "closed":
+            self.close_connection = True
+        elif device.fault == "redirect":
+            self.send_response(307)
+            self.send_header("Location", self.backend.url + "/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif device.fault == "html":
+            self._send(200, b"<html>portal</html>")
+        elif device.fault:
+            self._json(status, {"data": {**data, **json.loads(device.fault)}})
+        else:
+            self._json(status, {"request_id": "", "data": data})
+
     def do_POST(self) -> None:  # noqa: N802
         backend = self.backend
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8")
+        if self.path.startswith(("/api/app/", "/api/hardware/v1/device")):
+            self._device(raw)
+            return
         body = json.loads(raw)
         backend.calls.append((self.path, body, dict(self.headers)))
         time.sleep(backend.delay)
