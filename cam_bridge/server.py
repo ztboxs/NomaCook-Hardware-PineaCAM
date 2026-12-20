@@ -3,6 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import signal
+import sys
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
@@ -10,6 +13,8 @@ from urllib.parse import urlsplit
 from .backend import BackendClient
 from .config import Config
 from .errors import BridgeError
+from .heartbeat import Heartbeat
+from .identity import create_claim, register
 from .schema import TOOL_SCHEMAS, validate_tool_input
 
 LOG = logging.getLogger("nomacook.cam_bridge")
@@ -29,7 +34,7 @@ class BridgeService:
 
 
 class RequestHandler(BaseHTTPRequestHandler):
-    server_version = "NomaCookCAMBridge/0.2"
+    server_version = "NomaCookCAMBridge/0.3"
     protocol_version = "HTTP/1.1"
 
     @property
@@ -101,21 +106,70 @@ def build_server(config: Config) -> ThreadingHTTPServer:
     return server
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="NomaCook PineaCAM CPM Harness HTTP Bridge")
-    parser.add_argument("--check-config", action="store_true", help="check token permissions and exit")
-    args = parser.parse_args()
+def _register(config: Config) -> None:
+    result = register(config)
+    print("登记完成，设备令牌已保存。正在运行的 Bridge 会自动使用新令牌。")
+    if result.get("binding_status") == "bound":
+        print("设备已经绑定，不需要再取绑定码。")
+    else:
+        print("设备还没有绑定，下一步运行 nomacook-cam-bridge claim。")
+
+
+def _claim(config: Config) -> None:
+    if not sys.stdout.isatty():
+        raise BridgeError("TERMINAL_REQUIRED", "绑定码只在终端显示，不能重定向到文件或日志。")
+    device_id, token, expires_at = create_claim(config)
+    seconds = int((expires_at - datetime.now(timezone.utc)).total_seconds())
+    print(f"设备 ID：{device_id}")
+    print(f"绑定码：{token}")
+    if 0 < seconds <= 300:
+        print(f"剩余有效时间：{seconds // 60} 分 {seconds % 60} 秒")
+    else:
+        print("5 分钟内有效。本机时间和 Backend 不一致，无法算出剩余时间。")
+    print("在电脑上运行 scripts/bind_device.py 完成绑定。重新取码后，这个码会失效。")
+
+
+def _serve(config: Config) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    config = Config.from_env()
-    config.read_token()
-    if args.check_config:
-        print("configuration ok")
-        return
     server = build_server(config)
-    LOG.info("listening on %s:%d", config.listen_host, config.listen_port)
+    heartbeat = Heartbeat(config)
+    LOG.info("listening on %s:%d", config.listen_host, server.server_port)
     try:
+        # systemd 用 SIGTERM 停止服务，按 Ctrl-C 的方式退出。
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        heartbeat.start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        heartbeat.stop()
         server.server_close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="NomaCook PineaCAM CPM Harness HTTP Bridge")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("register", "claim"),
+        help="register: 登记设备或更新令牌；claim: 显示绑定码；不填则启动服务",
+    )
+    parser.add_argument("--check-config", action="store_true", help="check saved files and exit")
+    args = parser.parse_args()
+    try:
+        config = Config.from_env()
+        if args.command == "register":
+            _register(config)
+            return
+        config.read_identity()
+        config.read_token()
+        if args.command == "claim":
+            _claim(config)
+        elif args.check_config:
+            print("configuration ok")
+        else:
+            _serve(config)
+    except BridgeError as exc:
+        sys.exit(f"错误：{exc.message}（{exc.code}）")
+    except OSError as exc:
+        sys.exit(f"错误：{exc.strerror or type(exc).__name__}：{exc.filename or ''}")

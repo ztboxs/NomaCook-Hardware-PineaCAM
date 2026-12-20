@@ -11,17 +11,16 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import urlsplit
 
 from . import __version__
 from .config import Config
 from .errors import BridgeError
 from .schema import CONTRACT_VERSION, SCHEMA_VERSION
+from .transport import NotSent, decode, remaining, send
 
 LOG = logging.getLogger("nomacook.cam_bridge")
 
 MAX_CONTEXTS = 16
-MAX_RESPONSE_BYTES = 256 * 1024
 MAX_TITLE_CHARS = 200
 MAX_PROMPT_CHARS = 500
 UNKNOWN = "ACTION_RESULT_UNKNOWN"
@@ -84,13 +83,6 @@ def _invalid(message: str) -> BridgeError:
     return BridgeError("MEDIA_UNAVAILABLE", message, 502, True)
 
 
-def _remaining(deadline: float) -> float:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise BridgeError("MEDIA_UNAVAILABLE", "请求 Backend 超时。", 504, True)
-    return remaining
-
-
 class BackendClient:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -112,7 +104,6 @@ class BackendClient:
         body: dict[str, Any] | None = None,
         idempotency_key: str = "",
     ) -> tuple[int, dict[str, Any] | None]:
-        """http.client 不读取环境代理，也不跟随跳转，令牌只会发给配置的 Backend。"""
         mutation = body is not None
         headers = {
             "Authorization": f"Bearer {self.config.read_token()}",
@@ -123,64 +114,22 @@ class BackendClient:
             data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             headers["Content-Type"] = "application/json"
             headers["Idempotency-Key"] = idempotency_key
-        origin = urlsplit(self.config.backend_url)
-        connection_type = (
-            http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
-        )
-        connection = connection_type(
-            origin.hostname or "", origin.port, timeout=_remaining(deadline)
-        )
         try:
-            try:
-                connection.connect()
-                sock = connection.sock
-                sock.settimeout(_remaining(deadline))
-            except OSError as exc:
-                raise BridgeError("MEDIA_UNAVAILABLE", "无法连接 Backend。", 504, True) from exc
-            try:
-                connection.request(method, path, body=data, headers=headers)
-                with connection.getresponse() as response:
-                    status = response.status
-                    raw = self._read_body(response, sock, deadline)
-            except (OSError, http.client.HTTPException) as exc:
-                if mutation:
-                    raise _unknown() from exc
-                raise BridgeError(
-                    "MEDIA_UNAVAILABLE", "Backend 请求超时或网络不可用。", 504, True
-                ) from exc
-        finally:
-            connection.close()
+            status, raw = send(self.config.backend_url, method, path, headers, data, deadline)
+        except NotSent as exc:
+            raise BridgeError("MEDIA_UNAVAILABLE", "无法连接 Backend。", 504, True) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            if mutation:
+                raise _unknown() from exc
+            raise BridgeError(
+                "MEDIA_UNAVAILABLE", "Backend 请求超时或网络不可用。", 504, True
+            ) from exc
         if 300 <= status < 400:
             raise BridgeError("MEDIA_UNAVAILABLE", "Backend 禁止重定向。", 502, False)
-        payload = self._decode(raw)
+        payload = decode(raw)
         if status >= 400:
             raise self._http_error(payload, status, mutation)
         return status, payload
-
-    @staticmethod
-    def _read_body(response: http.client.HTTPResponse, sock: Any, deadline: float) -> bytes:
-        chunks = bytearray()
-        # 较新的 Python 读完正文会立刻关闭 socket，之后不能再设超时。
-        while not response.isclosed():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("deadline exceeded")
-            sock.settimeout(remaining)
-            chunk = response.read1(65536)
-            if not chunk:
-                break
-            chunks += chunk
-            if len(chunks) > MAX_RESPONSE_BYTES:
-                raise http.client.HTTPException("response too large")
-        return bytes(chunks)
-
-    @staticmethod
-    def _decode(raw: bytes) -> dict[str, Any] | None:
-        try:
-            value = json.loads(raw.decode("utf-8"))
-        except ValueError:
-            return None
-        return value if isinstance(value, dict) else None
 
     @staticmethod
     def _http_error(payload: dict[str, Any] | None, status: int, mutation: bool) -> BridgeError:
@@ -506,7 +455,7 @@ class BackendClient:
 
     def _observe(self, values: dict[str, Any], deadline: float) -> dict[str, Any]:
         state, _ = self._claim(values["context_ref"])
-        if not self._observation_lock.acquire(timeout=_remaining(deadline)):
+        if not self._observation_lock.acquire(timeout=remaining(deadline)):
             raise BridgeError("MEDIA_UNAVAILABLE", "前一条观察还在提交，这条没有发送。", 504, False)
         try:
             stream = self._observation_stream
