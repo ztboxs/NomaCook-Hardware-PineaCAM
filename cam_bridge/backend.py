@@ -22,7 +22,11 @@ LOG = logging.getLogger("nomacook.cam_bridge")
 
 MAX_CONTEXTS = 16
 MAX_RESPONSE_BYTES = 256 * 1024
+MAX_TITLE_CHARS = 200
+MAX_PROMPT_CHARS = 500
 UNKNOWN = "ACTION_RESULT_UNKNOWN"
+# 动作接口会用 5xx 返回的明确拒绝。其余 5xx 都无法确定动作是否已经生效。
+REJECTED_5XX = {"DEVICE_OFFLINE"}
 
 # 工具名 -> (Backend 动作, confirmation, 口播里的叫法)
 ACTIONS = {
@@ -185,11 +189,12 @@ class BackendClient:
         source = data if isinstance(data, dict) and data.get("accepted") is False else error
         source = source if isinstance(source, dict) else {}
         code = source.get("error_code") or source.get("code")
-        # Backend 把未归类的内部错误都映射成 503 MEDIA_UNAVAILABLE，其中包括动作已经生效、
-        # 但保存回执失败的情况，所以它不能当作明确拒绝。
-        if mutation and status >= 500 and code in (None, "", "MEDIA_UNAVAILABLE"):
+        if not isinstance(code, str):
+            code = ""
+        # 动作已经生效但保存回执失败时，Backend 也会返回 503 MEDIA_UNAVAILABLE。
+        if mutation and status >= 500 and code not in REJECTED_5XX:
             return _unknown()
-        if not isinstance(code, str) or not code:
+        if not code:
             code = {
                 401: "DEVICE_UNAUTHENTICATED",
                 403: "DEVICE_FORBIDDEN",
@@ -238,7 +243,9 @@ class BackendClient:
             focus_goal_id=str(graph.get("focus_goal_id") or ""),
             # Backend 在步骤版本为 0 时省略这个字段。
             stage_revision=self._int(graph, "stage_revision", 0),
-            step_title=str(guidance.get("title") or "") if isinstance(guidance, dict) else "",
+            step_title=str(guidance.get("title") or "")[:MAX_TITLE_CHARS]
+            if isinstance(guidance, dict)
+            else "",
         )
 
     @staticmethod
@@ -247,7 +254,6 @@ class BackendClient:
         guidance = snapshot.get("guidance")
         if isinstance(guidance, dict):
             keys = (
-                "focus_goal_id",
                 "stage_index",
                 "stage_count",
                 "title",
@@ -287,8 +293,12 @@ class BackendClient:
             parts.insert(0, "做菜已暂停")
         return "".join(f"{part.rstrip('。')}。" for part in parts if part)
 
-    def _fit(self, result: dict[str, Any], short_speech: str) -> dict[str, Any]:
-        """超长时依次去掉次要信息，步骤标题、说明和完成提示始终保留。"""
+    def _fits(self, result: dict[str, Any]) -> bool:
+        raw = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        return len(raw) <= self.config.max_result_chars
+
+    def _fit(self, result: dict[str, Any], short_speech: str) -> bool:
+        """超长时依次去掉次要信息，不改动步骤标题、说明和完成提示。返回是否放得下。"""
         context = result["context"]
         trims = (
             lambda: context.get("guidance", {}).pop("preparation", None),
@@ -296,12 +306,46 @@ class BackendClient:
             lambda: context.pop("wait_timer", None),
             lambda: context.pop("correctable_goals", None),
         )
-        for trim in (lambda: None, *trims):
+        for trim in trims:
+            if self._fits(result):
+                return True
             trim()
-            raw = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-            if len(raw) <= self.config.max_result_chars:
-                return result
-        raise BridgeError("MEDIA_UNAVAILABLE", "当前步骤内容过长，无法返回。", 502, False)
+        return self._fits(result)
+
+    def _truncate(
+        self, result: dict[str, Any], unknown: UnknownAction | None, state: ContextState
+    ) -> None:
+        """步骤本身就放不下时截短说明，保证引用、状态和标题能返回。"""
+        context = result["context"]
+        guidance = context.setdefault("guidance", {})
+        guidance["title"] = state.step_title
+        guidance["completion_prompt"] = str(guidance.get("completion_prompt") or "")[
+            :MAX_PROMPT_CHARS
+        ]
+        result["content_truncated"] = True
+        result["speech"] = (
+            self._step_speech(context, full=False) + "这一步的内容太长，我没有读全。"
+        )
+        self._add_previous_action(result, unknown, state)
+        instructions = guidance.get("instructions") or []
+
+        def cut(limit: int) -> None:
+            guidance["instructions"] = kept = []
+            for text in instructions:
+                if limit <= 0:
+                    break
+                kept.append(text[:limit])
+                limit -= len(kept[-1])
+
+        low, high = 0, sum(len(text) for text in instructions)
+        while low < high:
+            middle = (low + high + 1) // 2
+            cut(middle)
+            if self._fits(result):
+                low = middle
+            else:
+                high = middle - 1
+        cut(low)
 
     # 引用
 
@@ -360,7 +404,8 @@ class BackendClient:
             short = {"speech": self._step_speech(context, full=False)}
             self._add_previous_action(short, unknown, state)
             self._add_previous_action(result, unknown, state)
-            self._fit(result, short["speech"])
+            if not self._fit(result, short["speech"]):
+                self._truncate(result, unknown, state)
             self._remember(state)
         with self._lock:
             if self._unknown_action is unknown:
@@ -418,12 +463,10 @@ class BackendClient:
                 elif newly_claimed:
                     state.used_by = ""
             raise
-        replayed = bool(result.get("replayed"))
         with self._lock:
-            unknown = self._unknown_action
-            if unknown and (not replayed or unknown.request_id == request_id):
+            if self._unknown_action and self._unknown_action.request_id == request_id:
                 self._unknown_action = None
-        return self._action_result(state, action, result, replayed)
+        return self._action_result(state, action, result, result["replayed"])
 
     def _action_result(
         self, state: ContextState, action: str, result: dict[str, Any], replayed: bool
@@ -448,7 +491,8 @@ class BackendClient:
                 "context": context,
                 "speech": speech,
             }
-            self._fit(full, message)
+            if not self._fit(full, message):
+                raise ValueError("result too long")
             self._remember(new_state)
             return full
         except Exception as exc:
@@ -554,6 +598,7 @@ class BackendClient:
             result.get("accepted") is not True
             or result.get("request_id") != request_id
             or result.get("action") != action
+            or not isinstance(result.get("replayed"), bool)
         ):
             raise _unknown()
         return result

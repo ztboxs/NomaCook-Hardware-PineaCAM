@@ -142,6 +142,8 @@ class Session:
         if payload["source_type"] != "vision" or payload["availability"] != "available":
             raise Reject(400, "CONTRACT_INVALID")
         key = (self.generation, payload["stream_id"])
+        if payload["stream_sequence"] <= self.cursors.get(key, 0):
+            raise Reject(409, "IDEMPOTENCY_CONFLICT")
         if payload["stream_sequence"] != self.cursors.get(key, 0) + 1:
             raise Reject(409, "REVISION_CONFLICT")
         self.cursors[key] = payload["stream_sequence"]
@@ -272,6 +274,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, {"data": {**data, "request_id": "other"}})
         elif fault == "http_504":
             self._send(504, b"<html>gateway timeout</html>")
+        elif fault == "http_504_coded":
+            self._json(504, {"error": {"code": "GATEWAY_TIMEOUT", "message": "upstream timeout"}})
+        elif fault == "http_500_coded":
+            self._json(500, {"error": {"code": "INTERNAL_ERROR", "message": "internal"}})
+        elif fault == "no_replayed":
+            self._json(200, {"data": {k: v for k, v in data.items() if k != "replayed"}})
+        elif fault == "null_replayed":
+            self._json(200, {"data": {**data, "replayed": None}})
+        elif fault == "text_replayed":
+            self._json(200, {"data": {**data, "replayed": "false"}})
         elif fault == "http_503_unavailable":
             rejected = {**data, "accepted": False, "error_code": "MEDIA_UNAVAILABLE"}
             self._json(503, {"data": rejected, "error": {"code": "MEDIA_UNAVAILABLE"}})

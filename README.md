@@ -96,7 +96,7 @@ Bridge 只调用以下路径，并为动作同时发送 `Authorization: Bearer <
 - `GET /api/hardware/v1/cooking-sessions/{session_id}/control-snapshot`
 - `POST /api/hardware/v1/cooking-sessions/{session_id}/cam-actions`
 
-每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
+每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。这个时限不覆盖 DNS 解析和响应头逐字节缓慢到达。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
 
 Bridge 不调用 `/api/ai/v1`、MAP 图像 API 或 NomaCook LiveKit，不启动 AI Worker，也不复制 Backend 状态机。`report_observation` 固定使用 `source_type=vision` 和 `availability=available`，每个会话和生成号使用独立的 `stream_id`，序号从 1 开始，在 Backend 接受后递增。结果未知时换新的 `stream_id`，不重试旧观察。
 

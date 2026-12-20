@@ -104,6 +104,48 @@ class ContextTest(BridgeCase):
         self.assertEqual(guidance["instructions"], ["长" * 2500])
         self.assertEqual(guidance["completion_prompt"], "准备好后告诉我。")
 
+    def test_long_step_can_be_reread_and_continued(self) -> None:
+        ref = self.ref()
+        self.backend.session.instructions = ["长" * 3500]
+        self.assertTrue(self.call("submit_step_confirmation", context_ref=ref)["accepted"])
+        result = self.call("get_cooking_context")
+        self.assertLessEqual(size(result), MAX_CHARS)
+        self.assertEqual(result["context"]["guidance"]["instructions"], ["长" * 3500])
+        self.assertNotIn("content_truncated", result)
+        self.assertTrue(self.call("pause_cooking", context_ref=result["context_ref"])["accepted"])
+
+    def test_oversized_step_is_truncated_and_continued(self) -> None:
+        ref = self.ref()
+        instructions = ["先" * 1000, '换行\n和"引号"' * 1000]
+        self.backend.session.instructions = instructions
+        self.backend.fault = "closed"
+        self.fails("submit_step_confirmation", context_ref=ref)
+        self.backend.fault = ""
+        result = self.call("get_cooking_context")
+        self.assertLessEqual(size(result), MAX_CHARS)
+        self.assertIs(result["content_truncated"], True)
+        self.assertEqual(result["context"]["status"], "cooking")
+        guidance = result["context"]["guidance"]
+        self.assertEqual(guidance["title"], "炒制与调味")
+        self.assertEqual(guidance["completion_prompt"], "确认熟度和口味都合适后告诉我。")
+        self.assertEqual(guidance["instructions"][0], instructions[0])
+        self.assertTrue(instructions[1].startswith(guidance["instructions"][1]))
+        self.assertGreater(size(result), MAX_CHARS - 10)
+        self.assertIn("没有读全", result["speech"])
+        self.assertIn("可能已经生效", result["speech"])
+        self.call("submit_step_confirmation", context_ref=result["context_ref"])
+        self.assertEqual(self.backend.session.step, 2)
+
+    def test_oversized_title_and_prompt_still_return_ref(self) -> None:
+        snapshot = self.backend.session.snapshot()
+        snapshot["guidance"].update(title="题" * 5000, completion_prompt="问" * 5000)
+        self.backend.session.snapshot = lambda: snapshot
+        result = self.call("get_cooking_context")
+        self.assertLessEqual(size(result), MAX_CHARS)
+        self.assertIs(result["content_truncated"], True)
+        self.assertTrue(result["context"]["guidance"]["title"].startswith("题"))
+        self.assertTrue(result["context_ref"])
+
     def test_no_active_session(self) -> None:
         self.backend.session = None
         result = self.call("get_cooking_context")
@@ -205,6 +247,11 @@ class UnknownResultTest(BridgeCase):
         "mismatch",
         "http_504",
         "http_503_unavailable",
+        "http_504_coded",
+        "http_500_coded",
+        "no_replayed",
+        "null_replayed",
+        "text_replayed",
         "closed",
     )
 
@@ -279,6 +326,26 @@ class UnknownResultTest(BridgeCase):
         self.assertEqual(self.backend.session.step, 1)
         self.assertNotIn("previous_action", self.call("get_cooking_context"))
 
+    def test_replay_without_flag_is_not_reported_as_success(self) -> None:
+        ref = self.ref()
+        second = self.call("submit_step_confirmation", context_ref=ref)["context_ref"]
+        self.call("submit_step_confirmation", context_ref=second)
+        self.backend.fault = "no_replayed"
+        error = self.fails("submit_step_confirmation", context_ref=ref)
+        self.assertEqual(error.code, "ACTION_RESULT_UNKNOWN")
+        self.assertFalse(error.retryable)
+        self.assertEqual(self.backend.session.step, 2)
+
+    def test_unrelated_success_keeps_previous_action(self) -> None:
+        lost, other = self.ref(), self.ref()
+        self.backend.reject = (504, {})
+        self.fails("submit_step_confirmation", context_ref=lost)
+        self.backend.reject = None
+        self.call("pause_cooking", context_ref=other)
+        previous = self.call("get_cooking_context")["previous_action"]
+        self.assertEqual(previous["action"], "confirm_stage")
+        self.assertNotIn("previous_action", self.call("get_cooking_context"))
+
     def test_valid_response_framings_are_accepted(self) -> None:
         for framing in ("chunked_close", "until_close"):
             with self.subTest(framing=framing):
@@ -323,7 +390,7 @@ class ObservationTest(BridgeCase):
         self.assertEqual([item["stream_sequence"] for item in self.payloads()], [1, 1])
 
     def test_unknown_result_starts_new_stream(self) -> None:
-        for fault in ("closed", "http_503_unavailable"):
+        for fault in ("closed", "http_503_unavailable", "http_504_coded"):
             with self.subTest(fault=fault):
                 ref = self.ref()
                 self.backend.fault = fault
