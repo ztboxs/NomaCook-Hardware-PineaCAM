@@ -1,475 +1,235 @@
 {
-  "tools": [
-    {
-      "name": "get_cooking_context",
-      "description": "读取当前设备绑定的做菜会话、步骤和控制版本。",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {}
-      }
-    },
-    {
-      "name": "submit_step_confirmation",
-      "description": "在用户明确确认后提交当前步骤确认。",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "session_id",
-          "request_id",
-          "input_turn_ref",
-          "session_generation",
-          "base_world_model_version",
-          "base_goal_graph_version",
-          "base_control_revision",
-          "focus_goal_id",
-          "stage_revision"
-        ],
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+  "tools": {
+    "custom": {
+      "http": [
+        {
+          "name": "get_cooking_context",
+          "description": "读取当前设备绑定的做菜会话、当前步骤和提交所需版本。",
+          "url": "http://127.0.0.1:8765/tools/get_cooking_context",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {},
+            "required": []
           },
-          "request_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 10,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "submit_step_confirmation",
+          "description": "仅在用户明确说已经完成当前步骤后提交确认。画面判断不能触发此工具。",
+          "url": "http://127.0.0.1:8765/tools/submit_step_confirmation",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "context_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "context_ref"
+            ]
           },
-          "input_turn_ref": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 10,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "submit_step_correction",
+          "description": "在用户明确纠正当前步骤后提交目标步骤。",
+          "url": "http://127.0.0.1:8765/tools/submit_step_correction",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "context_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "target_goal_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "context_ref",
+              "target_goal_id"
+            ]
           },
-          "session_generation": {
-            "type": "integer",
-            "minimum": 1
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 10,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "report_observation",
+          "description": "记录视觉观察，不推进步骤，不代表用户确认。",
+          "url": "http://127.0.0.1:8765/tools/report_observation",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "context_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "observable_name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "observed_value": {
+                "type": "object"
+              },
+              "availability": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "unavailable_reason": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "evidence_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "maxItems": 16
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "tool_version": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "context_ref",
+              "observable_name",
+              "observed_value",
+              "availability",
+              "tool_version"
+            ]
           },
-          "base_world_model_version": {
-            "type": "integer",
-            "minimum": 0
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 10,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "set_wait_timer",
+          "description": "在用户明确要求等待后设置等待计时。",
+          "url": "http://127.0.0.1:8765/tools/set_wait_timer",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "context_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "duration_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400
+              }
+            },
+            "required": [
+              "context_ref",
+              "duration_seconds"
+            ]
           },
-          "base_goal_graph_version": {
-            "type": "integer",
-            "minimum": 0
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 10,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "pause_cooking",
+          "description": "暂停当前做菜会话。",
+          "url": "http://127.0.0.1:8765/tools/pause_cooking",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "context_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "context_ref"
+            ]
           },
-          "base_control_revision": {
-            "type": "integer",
-            "minimum": 0
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 10,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "resume_cooking",
+          "description": "继续当前做菜会话。",
+          "url": "http://127.0.0.1:8765/tools/resume_cooking",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "context_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "context_ref"
+            ]
           },
-          "focus_goal_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 10,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "finish_cooking",
+          "description": "仅在用户明确确认结束做菜后提交结束动作。",
+          "url": "http://127.0.0.1:8765/tools/finish_cooking",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "context_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "context_ref"
+            ]
           },
-          "stage_revision": {
-            "type": "integer",
-            "minimum": 0
-          }
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 10,
+          "maxResultChars": 3800
         }
-      }
-    },
-    {
-      "name": "submit_step_correction",
-      "description": "在用户明确纠正后提交步骤纠正。",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "session_id",
-          "request_id",
-          "input_turn_ref",
-          "session_generation",
-          "base_world_model_version",
-          "base_goal_graph_version",
-          "base_control_revision",
-          "focus_goal_id",
-          "stage_revision",
-          "target_goal_id"
-        ],
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "request_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "input_turn_ref": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "session_generation": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "base_world_model_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_goal_graph_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_control_revision": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "focus_goal_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "stage_revision": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "target_goal_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          }
-        }
-      }
-    },
-    {
-      "name": "report_observation",
-      "description": "记录观察结果，不推进步骤。",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "session_id",
-          "request_id",
-          "input_turn_ref",
-          "session_generation",
-          "base_world_model_version",
-          "base_goal_graph_version",
-          "base_control_revision",
-          "producer_ref",
-          "stream_id",
-          "stream_sequence",
-          "observation_id",
-          "source_type",
-          "observed_at",
-          "availability",
-          "observable_name",
-          "observed_value",
-          "tool_version"
-        ],
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "request_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "input_turn_ref": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "session_generation": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "base_world_model_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_goal_graph_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_control_revision": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "producer_ref": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "stream_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "stream_sequence": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "observation_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "source_type": {
-            "type": "string",
-            "minLength": 1
-          },
-          "observed_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "availability": {
-            "type": "string",
-            "minLength": 1
-          },
-          "unavailable_reason": {
-            "type": "string"
-          },
-          "evidence_refs": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "observable_name": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "observed_value": {
-            "type": "object"
-          },
-          "confidence": {
-            "type": "number",
-            "minimum": 0,
-            "maximum": 1
-          },
-          "tool_version": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          }
-        }
-      }
-    },
-    {
-      "name": "set_wait_timer",
-      "description": "在用户明确要求后设置等待计时。",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "session_id",
-          "request_id",
-          "input_turn_ref",
-          "session_generation",
-          "base_world_model_version",
-          "base_goal_graph_version",
-          "base_control_revision",
-          "focus_goal_id",
-          "duration_seconds",
-          "mode"
-        ],
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "request_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "input_turn_ref": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "session_generation": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "base_world_model_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_goal_graph_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_control_revision": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "focus_goal_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "duration_seconds": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 86400
-          },
-          "mode": {
-            "const": "conversation"
-          }
-        }
-      }
-    },
-    {
-      "name": "pause_cooking",
-      "description": "暂停当前做菜会话。",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "session_id",
-          "request_id",
-          "input_turn_ref",
-          "session_generation",
-          "base_world_model_version",
-          "base_goal_graph_version",
-          "base_control_revision"
-        ],
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "request_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "input_turn_ref": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "session_generation": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "base_world_model_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_goal_graph_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_control_revision": {
-            "type": "integer",
-            "minimum": 0
-          }
-        }
-      }
-    },
-    {
-      "name": "resume_cooking",
-      "description": "继续当前做菜会话。",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "session_id",
-          "request_id",
-          "input_turn_ref",
-          "session_generation",
-          "base_world_model_version",
-          "base_goal_graph_version",
-          "base_control_revision"
-        ],
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "request_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "input_turn_ref": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "session_generation": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "base_world_model_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_goal_graph_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_control_revision": {
-            "type": "integer",
-            "minimum": 0
-          }
-        }
-      }
-    },
-    {
-      "name": "finish_cooking",
-      "description": "在用户明确确认后结束做菜。",
-      "inputSchema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "session_id",
-          "request_id",
-          "input_turn_ref",
-          "session_generation",
-          "base_world_model_version",
-          "base_goal_graph_version",
-          "base_control_revision"
-        ],
-        "properties": {
-          "session_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "request_id": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "input_turn_ref": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "session_generation": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "base_world_model_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_goal_graph_version": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "base_control_revision": {
-            "type": "integer",
-            "minimum": 0
-          }
-        }
-      }
+      ]
     }
-  ]
+  }
 }

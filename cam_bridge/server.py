@@ -25,11 +25,11 @@ class BridgeService:
             raise BridgeError("CONTRACT_INVALID", "参数无效：" + "、".join(errors[:3]), 400)
         if tool == "get_cooking_context":
             return self.client.context()
-        return self.client.action(values["session_id"], tool, values)
+        return self.client.action(tool, values)
 
 
 class RequestHandler(BaseHTTPRequestHandler):
-    server_version = "NomaCookCAMBridge/0.1"
+    server_version = "NomaCookCAMBridge/0.2"
     protocol_version = "HTTP/1.1"
 
     @property
@@ -45,8 +45,19 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(raw)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
+
+    def _drain_and_close(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if 0 <= length <= 65536:
+                self.rfile.read(length)
+        except (TypeError, ValueError):
+            pass
+        self.close_connection = True
 
     def do_GET(self) -> None:  # noqa: N802
         if urlsplit(self.path).path == "/health":
@@ -57,12 +68,15 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
         if not path.startswith("/tools/"):
+            self._drain_and_close()
             self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "speech": "没有找到这个工具。"})
             return
         tool = path.removeprefix("/tools/")
         if tool not in TOOL_SCHEMAS:
+            self._drain_and_close()
             self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "speech": "没有找到这个工具。"})
             return
+        values: dict[str, Any] = {}
         try:
             length = int(self.headers.get("Content-Length", "-1"))
             if length < 0 or length > 65536:
@@ -74,17 +88,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             result = self.service.call(tool, values)
             self._write(200, result)
         except BridgeError as exc:
-            request_id = ""
-            try:
-                request_id = values.get("request_id", "")  # type: ignore[union-attr]
-            except (NameError, AttributeError):
-                pass
-            self._write(exc.status if 400 <= exc.status < 600 else 502, exc.as_result(request_id))
+            self._write(200, exc.as_result(values.get("request_id", "")))
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            self._write(400, BridgeError("CONTRACT_INVALID", "请求体不是有效 JSON。", 400).as_result())
+            self._write(200, BridgeError("CONTRACT_INVALID", "请求体不是有效 JSON。", 400).as_result())
         except Exception:
             LOG.exception("tool request failed")
-            self._write(502, BridgeError("MEDIA_UNAVAILABLE", "做菜服务暂时不可用。", 502, True).as_result())
+            self._write(200, BridgeError("MEDIA_UNAVAILABLE", "做菜服务暂时不可用。", 502, True).as_result())
 
 
 def build_server(config: Config) -> ThreadingHTTPServer:
