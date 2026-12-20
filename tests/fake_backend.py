@@ -1,0 +1,325 @@
+"""有状态的假 Backend。
+
+返回结构来自 tests/fixtures/backend_ea98a3d.json（真实 handler 抓取后脱敏），
+版本推进、幂等重放、话轮和观察序号规则对照 Backend ea98a3d 实现。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+FIXTURE = json.loads(
+    (Path(__file__).parent / "fixtures" / "backend_ea98a3d.json").read_text(encoding="utf-8")
+)
+STEPS = ("prepare", "cook", "plate")
+MESSAGES = {
+    "confirm_stage": "已确认当前步骤",
+    "correct_stage": "已按纠正回到指定步骤",
+    "report_observation": "已记录观察",
+    "set_wait_timer": "已设置等待计时",
+    "pause": "已暂停做菜",
+    "resume": "已继续做菜",
+    "finish": "已结束做菜",
+}
+
+
+class Reject(Exception):
+    def __init__(self, status: int, code: str) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+class Session:
+    def __init__(self, generation: int = 2) -> None:
+        self.id = str(uuid.uuid4())
+        self.generation = generation
+        self.world = self.graph = self.stage_revision = 0
+        self.control = 1
+        self.step = 0
+        self.status = "cooking"
+        self.timer = None
+        self.receipts: dict[str, tuple[str, dict]] = {}
+        self.turns: set[str] = set()
+        self.cursors: dict[tuple[int, str], int] = {}
+        self.instructions: list[str] | None = None
+
+    def snapshot(self) -> dict:
+        done = self.step >= len(STEPS)
+        value = copy.deepcopy(FIXTURE["snapshots"][STEPS[min(self.step, 2)]])
+        value.update(
+            session_id=self.id,
+            session_generation=self.generation,
+            world_model_version=self.world,
+            goal_graph_version=self.graph,
+            control_revision=self.control,
+            status=self.status,
+            wait_timer=copy.deepcopy(self.timer),
+        )
+        graph = value["goal_graph"]
+        for index, node in enumerate(graph["nodes"]):
+            node["state"] = (
+                "satisfied" if index < self.step else "active" if index == self.step else "pending"
+            )
+        # 与 Go 的 omitempty 一致：0 和空字符串不出现在 goal_graph 里。
+        for key in ("focus_goal_id", "stage_revision"):
+            graph.pop(key, None)
+        graph["focus_goal_id"] = STEPS[min(self.step, 2)]
+        if self.stage_revision:
+            graph["stage_revision"] = self.stage_revision
+        guidance = value["guidance"]
+        guidance["stage_revision"] = self.stage_revision
+        guidance["awaiting_confirmation"] = self.status == "cooking" and not done
+        guidance["status"] = {
+            "paused": "paused",
+            "forced_stopped": "stopped",
+            "completed": "completed",
+        }.get(self.status, "active")
+        if self.instructions is not None:
+            guidance["instructions"] = self.instructions
+        return value
+
+    def apply(self, body: dict, raw: str) -> dict:
+        request_id, action, payload = body["request_id"], body["action"], body["payload"]
+        if request_id in self.receipts:
+            previous, response = self.receipts[request_id]
+            if previous != raw:
+                raise Reject(409, "IDEMPOTENCY_CONFLICT")
+            return {**response, "replayed": True}
+        if body["session_generation"] != self.generation:
+            raise Reject(409, "GENERATION_STALE")
+        if (
+            body["base_world_model_version"],
+            body["base_goal_graph_version"],
+            body["base_control_revision"],
+        ) != (self.world, self.graph, self.control) or body["input_turn_ref"] in self.turns:
+            raise Reject(409, "REVISION_CONFLICT")
+        if action in {"confirm_stage", "correct_stage"} and (
+            payload["focus_goal_id"] != STEPS[self.step]
+            or payload["stage_revision"] != self.stage_revision
+        ):
+            raise Reject(409, "REVISION_CONFLICT")
+        getattr(self, "_" + action)(payload)
+        self.turns.add(body["input_turn_ref"])
+        response = {
+            "contract_version": "nomacook.cam-tools.v1",
+            "schema_version": "1.0",
+            "request_id": request_id,
+            "accepted": True,
+            "replayed": False,
+            "action": action,
+            "message": MESSAGES[action],
+            "session_snapshot": self.snapshot(),
+        }
+        self.receipts[request_id] = (raw, response)
+        return response
+
+    def _move(self, step: int) -> None:
+        self.step = step
+        self.world += 1
+        self.graph += 1
+        self.control += 1
+        self.stage_revision += 1
+
+    def _confirm_stage(self, _payload: dict) -> None:
+        self._move(self.step + 1)
+        if self.step == len(STEPS):
+            self.status = "completed"
+
+    def _correct_stage(self, payload: dict) -> None:
+        target = payload["target_goal_id"]
+        if target not in STEPS or STEPS.index(target) > self.step:
+            raise Reject(400, "CONTRACT_INVALID")
+        self._move(STEPS.index(target))
+
+    def _report_observation(self, payload: dict) -> None:
+        if payload["source_type"] != "vision" or payload["availability"] != "available":
+            raise Reject(400, "CONTRACT_INVALID")
+        key = (self.generation, payload["stream_id"])
+        if payload["stream_sequence"] != self.cursors.get(key, 0) + 1:
+            raise Reject(409, "REVISION_CONFLICT")
+        self.cursors[key] = payload["stream_sequence"]
+
+    def _set_wait_timer(self, payload: dict) -> None:
+        if payload["mode"] != "conversational":
+            raise Reject(400, "CONTRACT_INVALID")
+        if self.timer is not None:
+            raise Reject(409, "TIMER_ALREADY_ACTIVE")
+        self.timer = {**FIXTURE["wait_timer"], "step_ref": payload["focus_goal_id"]}
+        self.status = "waiting_conversation"
+        self.control += 1
+
+    def _pause(self, _payload: dict) -> None:
+        self.status = "paused"
+        self.control += 1
+
+    def _resume(self, _payload: dict) -> None:
+        if self.status != "paused":
+            raise Reject(409, "SESSION_NOT_ACTIVE")
+        self.status = "waiting_conversation" if self.timer else "cooking"
+        self.control += 1
+
+    def _finish(self, _payload: dict) -> None:
+        self.status = "forced_stopped"
+        self.control += 1
+
+
+class FakeBackend:
+    """fault 在动作已经生效之后破坏响应；reject 在动作生效之前拒绝。"""
+
+    def __init__(self) -> None:
+        self.session: Session | None = Session()
+        self.calls: list[tuple[str, dict | None, dict[str, str]]] = []
+        self.fault = ""
+        self.reject: tuple[int, dict] | None = None
+        self.delay = 0.0
+        self.lock = threading.Lock()
+        backend = self
+
+        class Handler(_Handler):
+            pass
+
+        Handler.backend = backend
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.httpd.server_port}"
+        threading.Thread(target=self.httpd.serve_forever, args=(0.02,), daemon=True).start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    @property
+    def posts(self) -> list[dict]:
+        return [body for _path, body, _headers in self.calls if body is not None]
+
+
+class _Handler(BaseHTTPRequestHandler):
+    backend: FakeBackend
+
+    def log_message(self, *_args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:  # noqa: N802
+        backend = self.backend
+        backend.calls.append((self.path, None, dict(self.headers)))
+        time.sleep(backend.delay)
+        session = backend.session
+        if self.path == "/api/hardware/v1/cooking-session-assignments/current":
+            if session is None or session.status in {"forced_stopped", "completed"}:
+                self._send(204, b"")
+                return
+            prefix = f"/api/hardware/v1/cooking-sessions/{session.id}"
+            value = {
+                **FIXTURE["assignment"],
+                "session": session.snapshot(),
+                "control_snapshot_url": prefix + "/control-snapshot",
+            }
+        elif session and self.path.endswith(f"/{session.id}/control-snapshot"):
+            value = session.snapshot()
+        else:
+            self._json(404, {"error": {"code": "RESOURCE_NOT_FOUND", "message": "missing"}})
+            return
+        self._json(200, {"request_id": "", "data": value})
+
+    def do_POST(self) -> None:  # noqa: N802
+        backend = self.backend
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8")
+        body = json.loads(raw)
+        backend.calls.append((self.path, body, dict(self.headers)))
+        time.sleep(backend.delay)
+        if backend.reject is not None:
+            self._json(*backend.reject)
+            return
+        session = backend.session
+        if session is None or self.path != f"/api/hardware/v1/cooking-sessions/{session.id}/cam-actions":
+            self._json(404, {"error": {"code": "RESOURCE_NOT_FOUND", "message": "missing"}})
+            return
+        try:
+            with backend.lock:
+                data = session.apply(body, raw)
+        except Reject as exc:
+            data = {
+                **FIXTURE["rejection"]["data"],
+                "request_id": body["request_id"],
+                "action": body["action"],
+                "error_code": exc.code,
+            }
+            self._json(exc.status, {"data": data, "error": {"code": exc.code, "message": ""}})
+            return
+        self._reply(data)
+
+    def _reply(self, data: dict) -> None:
+        fault = self.backend.fault
+        good = json.dumps({"request_id": "", "data": data}).encode()
+        if fault == "empty":
+            self._send(200, b"")
+        elif fault == "truncated":
+            self._send(200, good[: len(good) // 2])
+        elif fault == "bad_utf8":
+            self._send(200, b'{"data": "\xff\xfe"}')
+        elif fault == "no_data":
+            self._json(200, {"request_id": ""})
+        elif fault == "empty_data":
+            self._json(200, {"data": {}})
+        elif fault == "mismatch":
+            self._json(200, {"data": {**data, "request_id": "other"}})
+        elif fault == "http_504":
+            self._send(504, b"<html>gateway timeout</html>")
+        elif fault == "http_503_unavailable":
+            rejected = {**data, "accepted": False, "error_code": "MEDIA_UNAVAILABLE"}
+            self._json(503, {"data": rejected, "error": {"code": "MEDIA_UNAVAILABLE"}})
+        elif fault == "closed":
+            self.close_connection = True
+        elif fault == "redirect":
+            self.send_response(302)
+            self.send_header("Location", self.backend.url + "/elsewhere")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif fault == "huge_snapshot":
+            data["session_snapshot"]["guidance"]["instructions"] = ["长" * 9000]
+            self._json(200, {"data": data})
+        elif fault == "broken_snapshot":
+            self._json(200, {"data": {**data, "session_snapshot": {"status": "cooking"}}})
+        elif fault in {"chunked_close", "until_close"}:
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            if fault == "chunked_close":
+                self.send_header("Transfer-Encoding", "chunked")
+                good = b"%x\r\n%s\r\n0\r\n\r\n" % (len(good), good)
+            self.end_headers()
+            self.wfile.write(good)
+        elif fault in {"slow_body", "stalled_body"}:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(good)))
+            self.end_headers()
+            try:
+                for offset in range(0, len(good), 50):
+                    self.wfile.write(good[offset : offset + 50])
+                    self.wfile.flush()
+                    time.sleep(0.05 if fault == "slow_body" else 5)
+            except OSError:
+                pass
+        else:
+            self._json(200, {"request_id": "", "data": data})
+
+    def _json(self, status: int, value: dict) -> None:
+        self._send(status, json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+    def _send(self, status: int, raw: bytes) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except OSError:
+            pass

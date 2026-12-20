@@ -37,13 +37,9 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             **_CONTEXT,
             "observable_name": {"type": "string", "minLength": 1, "maxLength": 128},
             "observed_value": {"type": "object"},
-            "availability": {"type": "string", "minLength": 1, "maxLength": 64},
-            "unavailable_reason": {"type": "string", "maxLength": 256},
-            "evidence_refs": {"type": "array", "items": {"type": "string", "maxLength": 256}, "maxItems": 16},
             "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-            "tool_version": {"type": "string", "minLength": 1, "maxLength": 128},
         },
-        required=["context_ref", "observable_name", "observed_value", "availability", "tool_version"],
+        required=["context_ref", "observable_name", "observed_value"],
     ),
 }
 
@@ -88,8 +84,6 @@ def validate_tool_input(tool: str, value: Any) -> list[str]:
         ):
             errors.append(f"invalid field: {name}")
         elif kind == "object" and not isinstance(item, dict):
-            errors.append(f"invalid field: {name}")
-        elif kind == "array" and (not isinstance(item, list) or len(item) > rule.get("maxItems", 10**9)):
             errors.append(f"invalid field: {name}")
         if "const" in rule and item != rule["const"]:
             errors.append(f"invalid field: {name}")

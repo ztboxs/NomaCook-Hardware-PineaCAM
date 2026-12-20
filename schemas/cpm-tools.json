@@ -4,7 +4,7 @@
       "http": [
         {
           "name": "get_cooking_context",
-          "description": "读取当前设备绑定的做菜会话、当前步骤和提交所需版本。",
+          "description": "读取当前做菜步骤、说明、可纠正的目标和计时，返回提交动作要用的 context_ref。",
           "url": "http://127.0.0.1:8765/tools/get_cooking_context",
           "parameters": {
             "type": "object",
@@ -14,7 +14,7 @@
           },
           "foreground": true,
           "background": false,
-          "timeoutSeconds": 10,
+          "timeoutSeconds": 15,
           "maxResultChars": 3800
         },
         {
@@ -37,12 +37,12 @@
           },
           "foreground": true,
           "background": false,
-          "timeoutSeconds": 10,
+          "timeoutSeconds": 15,
           "maxResultChars": 3800
         },
         {
           "name": "submit_step_correction",
-          "description": "在用户明确纠正当前步骤后提交目标步骤。",
+          "description": "在用户明确要求回到某一步后提交。target_goal_id 只能取 correctable_goals 里的 goal_id。",
           "url": "http://127.0.0.1:8765/tools/submit_step_correction",
           "parameters": {
             "type": "object",
@@ -66,12 +66,12 @@
           },
           "foreground": true,
           "background": false,
-          "timeoutSeconds": 10,
+          "timeoutSeconds": 15,
           "maxResultChars": 3800
         },
         {
           "name": "report_observation",
-          "description": "记录视觉观察，不推进步骤，不代表用户确认。",
+          "description": "记录看清楚的画面内容，不推进步骤，不代表用户确认。看不清就不要调用。",
           "url": "http://127.0.0.1:8765/tools/report_observation",
           "parameters": {
             "type": "object",
@@ -90,45 +90,21 @@
               "observed_value": {
                 "type": "object"
               },
-              "availability": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 64
-              },
-              "unavailable_reason": {
-                "type": "string",
-                "maxLength": 256
-              },
-              "evidence_refs": {
-                "type": "array",
-                "items": {
-                  "type": "string",
-                  "maxLength": 256
-                },
-                "maxItems": 16
-              },
               "confidence": {
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1
-              },
-              "tool_version": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 128
               }
             },
             "required": [
               "context_ref",
               "observable_name",
-              "observed_value",
-              "availability",
-              "tool_version"
+              "observed_value"
             ]
           },
           "foreground": true,
           "background": false,
-          "timeoutSeconds": 10,
+          "timeoutSeconds": 15,
           "maxResultChars": 3800
         },
         {
@@ -157,7 +133,7 @@
           },
           "foreground": true,
           "background": false,
-          "timeoutSeconds": 10,
+          "timeoutSeconds": 15,
           "maxResultChars": 3800
         },
         {
@@ -180,7 +156,7 @@
           },
           "foreground": true,
           "background": false,
-          "timeoutSeconds": 10,
+          "timeoutSeconds": 15,
           "maxResultChars": 3800
         },
         {
@@ -203,7 +179,7 @@
           },
           "foreground": true,
           "background": false,
-          "timeoutSeconds": 10,
+          "timeoutSeconds": 15,
           "maxResultChars": 3800
         },
         {
@@ -226,7 +202,7 @@
           },
           "foreground": true,
           "background": false,
-          "timeoutSeconds": 10,
+          "timeoutSeconds": 15,
           "maxResultChars": 3800
         }
       ]

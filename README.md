@@ -21,7 +21,15 @@ Bridge 提供以下工具。
 - `resume_cooking`
 - `finish_cooking`
 
-模型只接收 `context_ref` 和业务参数。`request_id`、`input_turn_ref`、`observation_id`、`stream_sequence`、`observed_at`、版本字段、焦点和步骤版本由 Bridge 生成或从上下文保存。Bridge 进程重启后旧 `context_ref` 失效，模型必须重新调用 `get_cooking_context`。
+模型只接收 `context_ref` 和业务参数。编号、版本、焦点、步骤版本和观察元数据都由 Bridge 生成或保存。
+
+`context_ref` 的规则如下。
+
+- `get_cooking_context` 返回步骤说明、可纠正的目标、计时和一个 `context_ref`。
+- 动作成功后返回新的 `context_ref` 和新步骤，下一个动作用新的。观察不改变步骤，原引用继续有效。
+- 用过的引用只能原样重放同一个动作，其他动作会被 Bridge 拒绝。重放返回 `replayed=true`，不代表当前状态。
+- 返回 `reread_required=true`、`CONTEXT_REQUIRED`，或者 Bridge 重启、换了做菜会话时，都要重新读取。
+- 动作结果未知后，下一次 `get_cooking_context` 会附上 `previous_action`，写明动作、提交时的步骤和状态是否已变化。
 
 ### taskPrompt
 
@@ -32,7 +40,13 @@ Bridge 提供以下工具。
 
 只有用户明确说出已经完成当前步骤、确认继续、纠正步骤、需要等待、暂停、继续或结束时，才调用对应工具。confirmation=explicit 由 Bridge 固定发送。只有用户明确说完成才允许调用 submit_step_confirmation，画面判断、你的猜测或用户只说“看起来可以”都不算明确确认。画面判断只能用于回答，或调用 report_observation。report_observation 不会推进步骤。
 
-每次动作都使用最近一次 get_cooking_context 返回的 context_ref。context_ref 失效时先重新读取上下文，不要自行生成编号、版本、会话 ID 或幂等键。动作结果显示 accepted=true 且与当前操作匹配时才播报成功。收到结果未知、冲突、离线或服务不可用时，明确告诉用户，并先重新读取当前步骤，不要自动重试会改变状态的动作。
+每次动作都使用最新的 context_ref，它来自最近一次 get_cooking_context 或最近一次成功的动作。不要自行生成编号、版本或会话 ID。返回 reread_required=true 或 CONTEXT_REQUIRED 时，先重新读取上下文。
+
+accepted=true 且 replayed=false 时才播报操作成功。replayed=true 表示这个操作之前已经提交过，要重新读取后再说当前步骤。
+
+收到冲突、离线或服务不可用时，明确告诉用户操作没有成功，并重新读取当前步骤。结果未知时，告诉用户不确定是否成功，然后重新读取一次。返回里有 previous_action 时，把它的情况告诉用户。不得把用户的同一句确认再次提交，必须等用户知道当前步骤后重新明确表示完成。
+
+只有看清楚画面时才调用 report_observation，看不清就直接告诉用户，不要调用。纠正步骤时，target_goal_id 只能取 correctable_goals 里的值。
 ```
 
 ## 主机测试
@@ -50,6 +64,8 @@ python -m compileall -q cam_bridge tests
 git diff --check
 ```
 
+假 Backend 的返回结构来自 `tests/fixtures/backend_ea98a3d.json`，由 Backend `ea98a3d` 的真实 handler 抓取后脱敏。
+
 运行时只有 Python 标准库依赖。若当前主机未安装开发工具，应明确记录未运行结果，不要把它们标记为通过。
 
 ## 配置和运行
@@ -65,13 +81,12 @@ export NOMACOOK_BACKEND_URL=https://backend.example.test
 export NOMACOOK_DEVICE_TOKEN_FILE=/var/lib/nomacook-cam-bridge/device_access_token
 export NOMACOOK_BRIDGE_HOST=127.0.0.1
 export NOMACOOK_BRIDGE_PORT=8765
-export NOMACOOK_BACKEND_TIMEOUT=8
-export NOMACOOK_CONTEXT_TIMEOUT=12
+export NOMACOOK_TOOL_TIMEOUT=10
 nomacook-cam-bridge --check-config
 nomacook-cam-bridge
 ```
 
-`NOMACOOK_BACKEND_URL` 使用 HTTPS 时允许受控 Backend 主机。主机测试可以使用精确的 `http://127.0.0.1` 或 `http://localhost`。`http://localhost.evil.example` 和 `http://127.0.0.1.evil.example` 会被拒绝。Bridge 只监听回环地址。
+`NOMACOOK_BACKEND_URL` 只能写协议、主机和端口，不能带路径。使用 HTTPS 时允许受控 Backend 主机。主机测试可以使用精确的 `http://127.0.0.1` 或 `http://localhost`。`http://localhost.evil.example` 和 `http://127.0.0.1.evil.example` 会被拒绝。Bridge 只监听回环地址，连接 Backend 时不使用系统代理。
 
 ## Backend 调用
 
@@ -81,9 +96,9 @@ Bridge 只调用以下路径，并为动作同时发送 `Authorization: Bearer <
 - `GET /api/hardware/v1/cooking-sessions/{session_id}/control-snapshot`
 - `POST /api/hardware/v1/cooking-sessions/{session_id}/cam-actions`
 
-上下文读取有 12 秒总时限，包含派发和控制快照两次请求。动作网络超时会返回“操作结果暂不确定，我先读取当前步骤”，不会标记可安全重试。Bridge 禁止 HTTP 重定向，不会把设备令牌发送到另一个主机。
+每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
 
-Bridge 不调用 `/api/ai/v1`、MAP 图像 API 或 NomaCook LiveKit，不启动 AI Worker，也不复制 Backend 状态机。`report_observation` 固定使用 `source_type=vision`，每次启动生成新的 `stream_id`，序号从 1 开始，在 Backend 接受后递增。
+Bridge 不调用 `/api/ai/v1`、MAP 图像 API 或 NomaCook LiveKit，不启动 AI Worker，也不复制 Backend 状态机。`report_observation` 固定使用 `source_type=vision` 和 `availability=available`，每个会话和生成号使用独立的 `stream_id`，序号从 1 开始，在 Backend 接受后递增。结果未知时换新的 `stream_id`，不重试旧观察。
 
 ## 板端步骤（待负责人批准的测试环境）
 

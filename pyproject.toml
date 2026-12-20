@@ -17,6 +17,9 @@ dev = [
 [project.scripts]
 nomacook-cam-bridge = "cam_bridge.server:main"
 
+[tool.setuptools]
+packages = ["cam_bridge"]
+
 [tool.ruff]
 line-length = 100
 

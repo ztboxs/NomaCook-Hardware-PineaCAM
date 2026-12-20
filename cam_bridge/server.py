@@ -76,7 +76,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._drain_and_close()
             self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "speech": "没有找到这个工具。"})
             return
-        values: dict[str, Any] = {}
         try:
             length = int(self.headers.get("Content-Length", "-1"))
             if length < 0 or length > 65536:
@@ -88,7 +87,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             result = self.service.call(tool, values)
             self._write(200, result)
         except BridgeError as exc:
-            self._write(200, exc.as_result(values.get("request_id", "")))
+            self._write(200, exc.as_result())
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             self._write(200, BridgeError("CONTRACT_INVALID", "请求体不是有效 JSON。", 400).as_result())
         except Exception:

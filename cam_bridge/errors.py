@@ -9,10 +9,10 @@ _SPEECH = {
     "DEVICE_OFFLINE": "设备当前离线，请检查网络连接。",
     "RESOURCE_NOT_FOUND": "没有找到当前做菜会话。",
     "CONTRACT_INVALID": "工具参数无效，请重新说明操作。",
-    "REVISION_CONFLICT": "步骤已变化，我先重新读取当前步骤。",
+    "REVISION_CONFLICT": "和当前状态有冲突，我先重新读取。",
     "GENERATION_STALE": "做菜会话已更新，我先重新读取当前步骤。",
     "IDEMPOTENCY_CONFLICT": "这次操作已经提交过，我先读取当前状态。",
-    "SESSION_NOT_ACTIVE": "当前做菜会话已经不在进行中。",
+    "SESSION_NOT_ACTIVE": "当前状态下不能执行这个操作，我先重新读取。",
     "MEDIA_NOT_ALLOWED": "当前会话不允许此设备操作。",
     "TIMER_ALREADY_ACTIVE": "当前已经有等待计时。",
     "MEDIA_UNAVAILABLE": "做菜服务暂时不可用。",
@@ -39,7 +39,3 @@ class BridgeError(Exception):
             "speech": speech,
             "retryable": self.retryable,
         }
-
-
-def speech_for(code: str, fallback: str = "") -> str:
-    return _SPEECH.get(code, fallback or "做菜服务暂时不可用。")

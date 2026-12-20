@@ -1,0 +1,893 @@
+{
+ "_source": "NomaCook-Backend ea98a3d 真实 handler 的返回，编号和时间已替换",
+ "assignment": {
+  "contract_version": "cooking.contract.v5",
+  "control_events_url": "/api/hardware/v1/cooking-sessions/00000000-0000-4000-8000-000000000001/control-events",
+  "control_snapshot_url": "/api/hardware/v1/cooking-sessions/00000000-0000-4000-8000-000000000001/control-snapshot",
+  "endpoint_events_url": "/api/hardware/v1/cooking-sessions/00000000-0000-4000-8000-000000000001/endpoint-events",
+  "schema_version": "cooking.core.v5",
+  "session": {
+   "checkpoint_version": 0,
+   "contract_version": "cooking.contract.v5",
+   "control_revision": 1,
+   "created_at": "2026-01-01T00:00:00Z",
+   "dish_id": "sauteed_broccoli",
+   "goal_graph": {
+    "active_goal_ids": [
+     "prepare"
+    ],
+    "based_on_world_model_version": 0,
+    "blocked_goal_ids": null,
+    "dish_id": "sauteed_broccoli",
+    "focus_goal_id": "prepare",
+    "goal_graph_version": 0,
+    "nodes": [
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "setup_confirmed"
+      ],
+      "completion_evidence_ids": null,
+      "dependencies": null,
+      "goal_id": "prepare",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "state": "active"
+     },
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "cooking_confirmed"
+      ],
+      "completion_evidence_ids": null,
+      "dependencies": [
+       "prepare"
+      ],
+      "goal_id": "cook",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "state": "pending"
+     },
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "transfer_finished"
+      ],
+      "completion_evidence_ids": null,
+      "dependencies": [
+       "cook"
+      ],
+      "goal_id": "plate",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "state": "pending"
+     }
+    ],
+    "skill_version": "0.1.0-design",
+    "transition_reason": "initialization"
+   },
+   "goal_graph_version": 0,
+   "guidance": {
+    "kind": "guidance",
+    "schema_version": "cooking-guidance.v2",
+    "dish_id": "sauteed_broccoli",
+    "skill_version": "0.1.0-design",
+    "plan_ref": "plan-00000000-0000-4000-8000-000000000002",
+    "plan_revision": 1,
+    "content_version": "broccoli-guidance.1",
+    "focus_goal_id": "prepare",
+    "stage_revision": 0,
+    "stage_index": 1,
+    "stage_count": 3,
+    "title": "准备食材",
+    "instructions": [
+     "清洗并处理好西兰花，备齐工具。"
+    ],
+    "completion_prompt": "准备好后告诉我。",
+    "preparation": [
+     "这是用于检查协议结构的第二菜谱样例，尚未进行视觉或真实烹饪验证。"
+    ],
+    "awaiting_confirmation": true,
+    "status": "active"
+   },
+   "initialization": {
+    "attempt_id": "initialization-camera-binding",
+    "state": "ready",
+    "remaining_ms": 0,
+    "required_capabilities": [
+     "voice"
+    ],
+    "admission_control_revision": 1,
+    "failure_stage": null,
+    "failure_code": null
+   },
+   "limits": {
+    "control_stream_timeout_ms": 15000,
+    "initialization_timeout_ms": 30000,
+    "max_buffered_audio_ms": 1000,
+    "max_control_message_bytes": 65536,
+    "max_evidence_age_ms": 15000,
+    "max_evidence_bytes": 8388608,
+    "max_inflight_evidence": 2,
+    "media_release_timeout_ms": 3000
+   },
+   "media_contract_version": "selfhost-media.contract.v6",
+   "media_endpoint": {
+    "kind": "hardware",
+    "endpoint_ref": "hw-00000000000000000000000000000000"
+   },
+   "media_epoch": 1,
+   "media_policy": {
+    "connect_allowed": true,
+    "capture_allowed": true,
+    "visual_allowed": true,
+    "model_input_allowed": true
+   },
+   "media_state": "connected",
+   "plan_binding": {
+    "plan_ref": "plan-00000000-0000-4000-8000-000000000002",
+    "plan_revision": 1,
+    "dish_id": "sauteed_broccoli",
+    "skill_version": "0.1.0-design"
+   },
+   "playback": null,
+   "projection_version": 4,
+   "ready_at": "2026-01-01T00:00:00Z",
+   "resumed_at": "2026-01-01T00:00:00Z",
+   "schema_version": "cooking.core.v5",
+   "session_generation": 2,
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "skill_version": "0.1.0-design",
+   "started_at": "2026-01-01T00:00:00Z",
+   "status": "cooking",
+   "timer_help": null,
+   "visual_config": {
+    "profile": "demo",
+    "policy_version": "visual-policy.v1"
+   },
+   "voice_binding": {
+    "binding_ref": "camera-binding",
+    "agent_name": "agent-test",
+    "agent_participant_ref": "agent-camera",
+    "state": "connecting",
+    "readiness": {
+     "transport_ready": false,
+     "model_ready": false,
+     "scripted_speech_ready": false
+    },
+    "camera": {
+     "requested": false,
+     "camera_epoch": 0,
+     "state": "off",
+     "track_sid": null,
+     "endpoint_released": null,
+     "observer_released": null,
+     "error_code": null
+    }
+   },
+   "wait_reason": null,
+   "wait_suggestion": null,
+   "wait_timer": null,
+   "world_model": {
+    "availability": {
+     "audio": "unavailable",
+     "device": "available",
+     "generation": 2,
+     "network": "available",
+     "speech": "unavailable",
+     "updated_at": "0001-01-01T00:00:00Z",
+     "visual": "unavailable"
+    },
+    "confirmed_facts": [],
+    "evidence_lineage": {},
+    "inferred_states": [],
+    "unresolved_questions": null,
+    "user_corrections": [],
+    "world_model_version": 0
+   },
+   "world_model_version": 0
+  }
+ },
+ "snapshots": {
+  "prepare": {
+   "actions": [],
+   "checkpoint_version": 0,
+   "contract_version": "cooking.contract.v5",
+   "control_event_cursor": 5,
+   "control_revision": 1,
+   "created_at": "2026-01-01T00:00:00Z",
+   "dish_id": "sauteed_broccoli",
+   "goal_graph": {
+    "active_goal_ids": [
+     "prepare"
+    ],
+    "based_on_world_model_version": 0,
+    "blocked_goal_ids": null,
+    "dish_id": "sauteed_broccoli",
+    "focus_goal_id": "prepare",
+    "goal_graph_version": 0,
+    "nodes": [
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "setup_confirmed"
+      ],
+      "completion_evidence_ids": null,
+      "dependencies": null,
+      "goal_id": "prepare",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "state": "active"
+     },
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "cooking_confirmed"
+      ],
+      "completion_evidence_ids": null,
+      "dependencies": [
+       "prepare"
+      ],
+      "goal_id": "cook",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "state": "pending"
+     },
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "transfer_finished"
+      ],
+      "completion_evidence_ids": null,
+      "dependencies": [
+       "cook"
+      ],
+      "goal_id": "plate",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "state": "pending"
+     }
+    ],
+    "skill_version": "0.1.0-design",
+    "transition_reason": "initialization"
+   },
+   "goal_graph_version": 0,
+   "guidance": {
+    "kind": "guidance",
+    "schema_version": "cooking-guidance.v2",
+    "dish_id": "sauteed_broccoli",
+    "skill_version": "0.1.0-design",
+    "plan_ref": "plan-00000000-0000-4000-8000-000000000002",
+    "plan_revision": 1,
+    "content_version": "broccoli-guidance.1",
+    "focus_goal_id": "prepare",
+    "stage_revision": 0,
+    "stage_index": 1,
+    "stage_count": 3,
+    "title": "准备食材",
+    "instructions": [
+     "清洗并处理好西兰花，备齐工具。"
+    ],
+    "completion_prompt": "准备好后告诉我。",
+    "preparation": [
+     "这是用于检查协议结构的第二菜谱样例，尚未进行视觉或真实烹饪验证。"
+    ],
+    "awaiting_confirmation": true,
+    "status": "active"
+   },
+   "initialization": {
+    "attempt_id": "initialization-camera-binding",
+    "state": "ready",
+    "remaining_ms": 0,
+    "required_capabilities": [
+     "voice"
+    ],
+    "admission_control_revision": 1,
+    "failure_stage": null,
+    "failure_code": null
+   },
+   "limits": {
+    "control_stream_timeout_ms": 15000,
+    "initialization_timeout_ms": 30000,
+    "max_buffered_audio_ms": 1000,
+    "max_control_message_bytes": 65536,
+    "max_evidence_age_ms": 15000,
+    "max_evidence_bytes": 8388608,
+    "max_inflight_evidence": 2,
+    "media_release_timeout_ms": 3000
+   },
+   "media_contract_version": "selfhost-media.contract.v6",
+   "media_endpoint": {
+    "kind": "hardware",
+    "endpoint_ref": "hw-00000000000000000000000000000000"
+   },
+   "media_epoch": 1,
+   "media_policy": {
+    "connect_allowed": true,
+    "capture_allowed": true,
+    "visual_allowed": true,
+    "model_input_allowed": true
+   },
+   "media_state": "connected",
+   "plan_binding": {
+    "plan_ref": "plan-00000000-0000-4000-8000-000000000002",
+    "plan_revision": 1,
+    "dish_id": "sauteed_broccoli",
+    "skill_version": "0.1.0-design"
+   },
+   "playback": null,
+   "projection_version": 4,
+   "ready_at": "2026-01-01T00:00:00Z",
+   "resumed_at": "2026-01-01T00:00:00Z",
+   "schema_version": "cooking.core.v5",
+   "session_generation": 2,
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "skill_version": "0.1.0-design",
+   "started_at": "2026-01-01T00:00:00Z",
+   "status": "cooking",
+   "timer_help": null,
+   "visual_config": {
+    "profile": "demo",
+    "policy_version": "visual-policy.v1"
+   },
+   "voice_binding": {
+    "binding_ref": "camera-binding",
+    "agent_name": "agent-test",
+    "agent_participant_ref": "agent-camera",
+    "state": "connecting",
+    "readiness": {
+     "transport_ready": false,
+     "model_ready": false,
+     "scripted_speech_ready": false
+    },
+    "camera": {
+     "requested": false,
+     "camera_epoch": 0,
+     "state": "off",
+     "track_sid": null,
+     "endpoint_released": null,
+     "observer_released": null,
+     "error_code": null
+    }
+   },
+   "wait_reason": null,
+   "wait_suggestion": null,
+   "wait_timer": null,
+   "world_model": {
+    "availability": {
+     "audio": "unavailable",
+     "device": "available",
+     "generation": 2,
+     "network": "available",
+     "speech": "unavailable",
+     "updated_at": "0001-01-01T00:00:00Z",
+     "visual": "unavailable"
+    },
+    "confirmed_facts": [],
+    "evidence_lineage": {},
+    "inferred_states": [],
+    "unresolved_questions": null,
+    "user_corrections": [],
+    "world_model_version": 0
+   },
+   "world_model_version": 0
+  },
+  "cook": {
+   "checkpoint_version": 0,
+   "contract_version": "cooking.contract.v5",
+   "control_revision": 2,
+   "created_at": "2026-01-01T00:00:00Z",
+   "dish_id": "sauteed_broccoli",
+   "goal_graph": {
+    "active_goal_ids": [
+     "cook"
+    ],
+    "based_on_world_model_version": 1,
+    "blocked_goal_ids": null,
+    "dish_id": "sauteed_broccoli",
+    "focus_goal_id": "cook",
+    "goal_graph_version": 1,
+    "nodes": [
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "setup_confirmed"
+      ],
+      "completion_evidence_ids": [
+       "t2"
+      ],
+      "dependencies": null,
+      "goal_id": "prepare",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "satisfied_world_version": 1,
+      "state": "satisfied"
+     },
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "cooking_confirmed"
+      ],
+      "completion_evidence_ids": null,
+      "dependencies": [
+       "prepare"
+      ],
+      "goal_id": "cook",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "state": "active"
+     },
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "transfer_finished"
+      ],
+      "completion_evidence_ids": null,
+      "dependencies": [
+       "cook"
+      ],
+      "goal_id": "plate",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "state": "pending"
+     }
+    ],
+    "skill_version": "0.1.0-design",
+    "stage_revision": 1,
+    "transition_observation_ids": [
+     "t2"
+    ],
+    "transition_reason": "user_confirmation"
+   },
+   "goal_graph_version": 1,
+   "guidance": {
+    "kind": "guidance",
+    "schema_version": "cooking-guidance.v2",
+    "dish_id": "sauteed_broccoli",
+    "skill_version": "0.1.0-design",
+    "plan_ref": "plan-00000000-0000-4000-8000-000000000002",
+    "plan_revision": 1,
+    "content_version": "broccoli-guidance.1",
+    "focus_goal_id": "cook",
+    "stage_revision": 1,
+    "stage_index": 2,
+    "stage_count": 3,
+    "title": "炒制与调味",
+    "instructions": [
+     "按所选做法炒制，并确认熟度和口味。"
+    ],
+    "completion_prompt": "确认熟度和口味都合适后告诉我。",
+    "preparation": [
+     "这是用于检查协议结构的第二菜谱样例，尚未进行视觉或真实烹饪验证。"
+    ],
+    "awaiting_confirmation": true,
+    "status": "active"
+   },
+   "initialization": {
+    "attempt_id": "initialization-camera-binding",
+    "state": "ready",
+    "remaining_ms": 0,
+    "required_capabilities": [
+     "voice"
+    ],
+    "admission_control_revision": 1,
+    "failure_stage": null,
+    "failure_code": null
+   },
+   "limits": {
+    "control_stream_timeout_ms": 15000,
+    "initialization_timeout_ms": 30000,
+    "max_buffered_audio_ms": 1000,
+    "max_control_message_bytes": 65536,
+    "max_evidence_age_ms": 15000,
+    "max_evidence_bytes": 8388608,
+    "max_inflight_evidence": 2,
+    "media_release_timeout_ms": 3000
+   },
+   "media_contract_version": "selfhost-media.contract.v6",
+   "media_endpoint": {
+    "kind": "hardware",
+    "endpoint_ref": "hw-00000000000000000000000000000000"
+   },
+   "media_epoch": 1,
+   "media_policy": {
+    "connect_allowed": true,
+    "capture_allowed": true,
+    "visual_allowed": true,
+    "model_input_allowed": true
+   },
+   "media_state": "connected",
+   "plan_binding": {
+    "plan_ref": "plan-00000000-0000-4000-8000-000000000002",
+    "plan_revision": 1,
+    "dish_id": "sauteed_broccoli",
+    "skill_version": "0.1.0-design"
+   },
+   "playback": null,
+   "projection_version": 6,
+   "ready_at": "2026-01-01T00:00:00Z",
+   "resumed_at": "2026-01-01T00:00:00Z",
+   "schema_version": "cooking.core.v5",
+   "session_generation": 2,
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "skill_version": "0.1.0-design",
+   "started_at": "2026-01-01T00:00:00Z",
+   "status": "cooking",
+   "timer_help": null,
+   "visual_config": {
+    "profile": "demo",
+    "policy_version": "visual-policy.v1"
+   },
+   "voice_binding": {
+    "binding_ref": "camera-binding",
+    "agent_name": "agent-test",
+    "agent_participant_ref": "agent-camera",
+    "state": "connecting",
+    "readiness": {
+     "transport_ready": false,
+     "model_ready": false,
+     "scripted_speech_ready": false
+    },
+    "camera": {
+     "requested": false,
+     "camera_epoch": 0,
+     "state": "off",
+     "track_sid": null,
+     "endpoint_released": null,
+     "observer_released": null,
+     "error_code": null
+    }
+   },
+   "wait_reason": null,
+   "wait_suggestion": null,
+   "wait_timer": null,
+   "world_model": {
+    "availability": {
+     "audio": "unavailable",
+     "device": "available",
+     "generation": 2,
+     "network": "available",
+     "speech": "unavailable",
+     "updated_at": "0001-01-01T00:00:00Z",
+     "visual": "unavailable"
+    },
+    "confirmed_facts": [
+     {
+      "assertion_id": "guidance-confirmation/t2",
+      "created_in_version": 1,
+      "evidence_ids": [
+       "t2"
+      ],
+      "name": "guidance/prepare",
+      "source_kind": "user_confirmation",
+      "validity": "current",
+      "value": {
+       "focus_goal_id": "prepare",
+       "input_turn_ref": "t2",
+       "intent": "complete_stage"
+      }
+     }
+    ],
+    "evidence_lineage": {
+     "guidance/prepare": [
+      "t2"
+     ]
+    },
+    "inferred_states": [],
+    "unresolved_questions": null,
+    "user_corrections": [],
+    "world_model_version": 1
+   },
+   "world_model_version": 1
+  },
+  "plate": {
+   "checkpoint_version": 0,
+   "contract_version": "cooking.contract.v5",
+   "control_revision": 3,
+   "created_at": "2026-01-01T00:00:00Z",
+   "dish_id": "sauteed_broccoli",
+   "goal_graph": {
+    "active_goal_ids": [
+     "plate"
+    ],
+    "based_on_world_model_version": 2,
+    "blocked_goal_ids": null,
+    "dish_id": "sauteed_broccoli",
+    "focus_goal_id": "plate",
+    "goal_graph_version": 2,
+    "nodes": [
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "setup_confirmed"
+      ],
+      "completion_evidence_ids": [
+       "t2"
+      ],
+      "dependencies": null,
+      "goal_id": "prepare",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "satisfied_world_version": 2,
+      "state": "satisfied"
+     },
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "cooking_confirmed"
+      ],
+      "completion_evidence_ids": [
+       "t3"
+      ],
+      "dependencies": [
+       "prepare"
+      ],
+      "goal_id": "cook",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "satisfied_world_version": 2,
+      "state": "satisfied"
+     },
+     {
+      "allowed_recovery_paths": [
+       "clarify",
+       "retry",
+       "user_correction"
+      ],
+      "completion_conditions": [
+       "transfer_finished"
+      ],
+      "completion_evidence_ids": null,
+      "dependencies": [
+       "cook"
+      ],
+      "goal_id": "plate",
+      "goal_type": "cooking_step",
+      "pending_confirmation": false,
+      "state": "active"
+     }
+    ],
+    "skill_version": "0.1.0-design",
+    "stage_revision": 2,
+    "transition_observation_ids": [
+     "t3"
+    ],
+    "transition_reason": "user_confirmation"
+   },
+   "goal_graph_version": 2,
+   "guidance": {
+    "kind": "guidance",
+    "schema_version": "cooking-guidance.v2",
+    "dish_id": "sauteed_broccoli",
+    "skill_version": "0.1.0-design",
+    "plan_ref": "plan-00000000-0000-4000-8000-000000000002",
+    "plan_revision": 1,
+    "content_version": "broccoli-guidance.1",
+    "focus_goal_id": "plate",
+    "stage_revision": 2,
+    "stage_index": 3,
+    "stage_count": 3,
+    "title": "盛入成品盘",
+    "instructions": [
+     "将炒好的西兰花盛入成品盘。"
+    ],
+    "completion_prompt": "允许视觉跟进的条件经验证后，观察盛出过程；否则请明确告诉我已盛好。",
+    "preparation": [
+     "这是用于检查协议结构的第二菜谱样例，尚未进行视觉或真实烹饪验证。"
+    ],
+    "awaiting_confirmation": true,
+    "status": "active"
+   },
+   "initialization": {
+    "attempt_id": "initialization-camera-binding",
+    "state": "ready",
+    "remaining_ms": 0,
+    "required_capabilities": [
+     "voice"
+    ],
+    "admission_control_revision": 1,
+    "failure_stage": null,
+    "failure_code": null
+   },
+   "limits": {
+    "control_stream_timeout_ms": 15000,
+    "initialization_timeout_ms": 30000,
+    "max_buffered_audio_ms": 1000,
+    "max_control_message_bytes": 65536,
+    "max_evidence_age_ms": 15000,
+    "max_evidence_bytes": 8388608,
+    "max_inflight_evidence": 2,
+    "media_release_timeout_ms": 3000
+   },
+   "media_contract_version": "selfhost-media.contract.v6",
+   "media_endpoint": {
+    "kind": "hardware",
+    "endpoint_ref": "hw-00000000000000000000000000000000"
+   },
+   "media_epoch": 1,
+   "media_policy": {
+    "connect_allowed": true,
+    "capture_allowed": true,
+    "visual_allowed": true,
+    "model_input_allowed": true
+   },
+   "media_state": "connected",
+   "plan_binding": {
+    "plan_ref": "plan-00000000-0000-4000-8000-000000000002",
+    "plan_revision": 1,
+    "dish_id": "sauteed_broccoli",
+    "skill_version": "0.1.0-design"
+   },
+   "playback": null,
+   "projection_version": 8,
+   "ready_at": "2026-01-01T00:00:00Z",
+   "resumed_at": "2026-01-01T00:00:00Z",
+   "schema_version": "cooking.core.v5",
+   "session_generation": 2,
+   "session_id": "00000000-0000-4000-8000-000000000001",
+   "skill_version": "0.1.0-design",
+   "started_at": "2026-01-01T00:00:00Z",
+   "status": "cooking",
+   "timer_help": null,
+   "visual_config": {
+    "profile": "demo",
+    "policy_version": "visual-policy.v1"
+   },
+   "voice_binding": {
+    "binding_ref": "camera-binding",
+    "agent_name": "agent-test",
+    "agent_participant_ref": "agent-camera",
+    "state": "connecting",
+    "readiness": {
+     "transport_ready": false,
+     "model_ready": false,
+     "scripted_speech_ready": false
+    },
+    "camera": {
+     "requested": false,
+     "camera_epoch": 0,
+     "state": "off",
+     "track_sid": null,
+     "endpoint_released": null,
+     "observer_released": null,
+     "error_code": null
+    }
+   },
+   "wait_reason": null,
+   "wait_suggestion": null,
+   "wait_timer": null,
+   "world_model": {
+    "availability": {
+     "audio": "unavailable",
+     "device": "available",
+     "generation": 2,
+     "network": "available",
+     "speech": "unavailable",
+     "updated_at": "0001-01-01T00:00:00Z",
+     "visual": "unavailable"
+    },
+    "confirmed_facts": [
+     {
+      "assertion_id": "guidance-confirmation/t2",
+      "created_in_version": 1,
+      "evidence_ids": [
+       "t2"
+      ],
+      "name": "guidance/prepare",
+      "source_kind": "user_confirmation",
+      "validity": "current",
+      "value": {
+       "focus_goal_id": "prepare",
+       "input_turn_ref": "t2",
+       "intent": "complete_stage"
+      }
+     },
+     {
+      "assertion_id": "guidance-confirmation/t3",
+      "created_in_version": 2,
+      "evidence_ids": [
+       "t3"
+      ],
+      "name": "guidance/cook",
+      "source_kind": "user_confirmation",
+      "validity": "current",
+      "value": {
+       "focus_goal_id": "cook",
+       "input_turn_ref": "t3",
+       "intent": "complete_stage"
+      }
+     }
+    ],
+    "evidence_lineage": {
+     "guidance/cook": [
+      "t3"
+     ],
+     "guidance/prepare": [
+      "t2"
+     ]
+    },
+    "inferred_states": [],
+    "unresolved_questions": null,
+    "user_corrections": [],
+    "world_model_version": 2
+   },
+   "world_model_version": 2
+  }
+ },
+ "wait_timer": {
+  "cancellation_reason": null,
+  "checkpoint_version": 0,
+  "due_at": "2026-01-01T00:00:00Z",
+  "elapsed_at": null,
+  "mode": "conversational",
+  "notification_targets": [],
+  "reminder_active": true,
+  "started_at": "2026-01-01T00:00:00Z",
+  "status": "scheduled",
+  "step_ref": "cook",
+  "timer_id": "00000000-0000-4000-8000-000000000003",
+  "timer_revision": 1
+ },
+ "rejection": {
+  "request_id": "",
+  "data": {
+   "contract_version": "nomacook.cam-tools.v1",
+   "schema_version": "1.0",
+   "request_id": "r7",
+   "accepted": false,
+   "replayed": false,
+   "action": "resume",
+   "message": "",
+   "error_code": "SESSION_NOT_ACTIVE",
+   "suggestion": "请先确认做菜会话仍处于可控状态"
+  },
+  "error": {
+   "code": "SESSION_NOT_ACTIVE",
+   "message": "请先确认做菜会话仍处于可控状态"
+  }
+ }
+}
