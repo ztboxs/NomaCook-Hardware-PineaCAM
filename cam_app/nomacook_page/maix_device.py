@@ -39,7 +39,7 @@ class MaixCanvas(Canvas):
             self.img = base
         else:
             self.img = image.Image(WIDTH, HEIGHT, image.Format.FMT_RGB888)
-        self.has_base = base is not None
+        self.picture = None if overlay else base is not None
         self._colors: dict[Color, object] = {}
         self._font = ""
         self.failed: Exception | None = None  # 界面层上画图出错：这张作废，设备退回单层
@@ -78,7 +78,7 @@ class MaixCanvas(Canvas):
 
     def fill(self, color: Color) -> None:
         if self._skip(color):
-            if not self.overlay and not self.has_base:
+            if not self.overlay and not self.picture:
                 self.img.draw_rect(0, 0, WIDTH, HEIGHT, self._color(UNDER), thickness=-1)
             return
         self._paint(lambda: self.img.draw_rect(0, 0, WIDTH, HEIGHT, self._color(color), thickness=-1))
@@ -198,8 +198,8 @@ class MaixDevice:
             except Exception as exc:
                 self._drop_ui(exc)
         # 单层：每次重画都从画面重新放大出一张新图，旧界面不会残留。
-        img = self._image(self.base) if self.base is not None else None
-        return MaixCanvas(self.image, self.fonts, base=img.resize(WIDTH, HEIGHT) if img is not None else None)
+        base = self._image(self.base, full=True) if self.base is not None else None
+        return MaixCanvas(self.image, self.fonts, base=base)
 
     def show(self, canvas: MaixCanvas) -> bool:
         """上屏。界面层出错时退回单层并返回 False：这一帧没上屏，调用方马上按单层重画。"""
@@ -226,9 +226,12 @@ class MaixDevice:
             self._solid[color] = img
         return img
 
-    def _image(self, frame):  # noqa: ANN001, ANN202
+    def _image(self, frame, full: bool = False):  # noqa: ANN001, ANN202
+        """画面转成图像，full 时放大到全屏（单层用）。转不了返回 None。"""
         try:
             img = self.image.from_bytes(frame.width, frame.height, self.image.Format.FMT_RGB888, frame.data)
+            if full:
+                img = img.resize(WIDTH, HEIGHT)
             self._picture_ok = True
             return img
         except Exception as exc:
@@ -242,11 +245,15 @@ class MaixDevice:
         if self.screen is None:
             return False
         if self.ui is None:
-            self.base = frame  # 单层：下次重画界面时并进去，成不成看上一张
+            self.base = frame  # 单层：下次重画界面时并进去，先看上一张成不成，画界面时以实际为准
             return self._picture_ok
         img = self._image(frame) if frame is not None else None
         try:
-            self.screen.show(img if img is not None else self._solid_image(color), fit=self.image.Fit.FIT_COVER)
+            shown = self.screen.show(img if img is not None else self._solid_image(color), fit=self.image.Fit.FIT_COVER)
+            # MaixPy 的 show 返回 err.Err，出错时可能不抛异常。
+            code = getattr(shown, "name", "ERR_NONE")
+            if code != "ERR_NONE":
+                raise RuntimeError(code)
         except Exception as exc:
             # 底层推不上去不影响界面层和做菜，只提示一次。
             self._report_once(f"底层画面推不上去（{type(exc).__name__}），界面照常")

@@ -6,14 +6,14 @@ import http.client
 import json
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from cam_bridge.backend import BackendClient
 from cam_bridge.config import Config
 from cam_bridge.errors import BridgeError
 from cam_bridge.server import BridgeService, build_server
-from cam_bridge.status import StatusMonitor
-from tests.fake_backend import Session
+from cam_bridge.status import StatusMonitor, _epoch
+from tests.fake_backend import Session, go_time
 from tests.test_bridge import BridgeCase
 from tests.test_recovery import SUCCESS_WORDS
 
@@ -115,6 +115,30 @@ class StatusContentTest(StatusCase):
         timer = self.status()["session"]["timer"]
         self.assertTrue(timer["elapsed"])
         self.assertEqual(timer["remaining_seconds"], 0)
+
+    def test_due_time_with_any_fraction_counts_down(self) -> None:
+        # Backend 按毫秒存到点时间，Go 序列化时省掉小数末尾的零：.1Z、.12Z、.123Z、整秒都会出现。
+        self.call("set_wait_timer", context_ref=self.ref(), duration_seconds=90)
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        wrong = []
+        for ms in range(1000):
+            text = go_time(start + timedelta(milliseconds=ms))
+            if _epoch(text) != DUE + ms / 1000:
+                wrong.append(text)
+        self.assertEqual(wrong, [])
+        for text, left in (("2026-01-01T00:00:00.1Z", 10), ("2026-01-01T08:00:00.123456789+08:00", 10)):
+            self.backend.session.timer["due_at"] = text
+            self.backend.session.control += 1
+            self.now = DUE + 0.1 - 10 + 0.05
+            self.assertEqual(self.status()["session"]["timer"]["remaining_seconds"], left, text)
+            self.now = DUE + 1
+            self.assertEqual(self.monitor.status()["session"]["timer"]["remaining_seconds"], 0, text)
+
+    def test_bad_or_zoneless_time_is_refused(self) -> None:
+        for text in (None, 5, "", "Z", "2026-01-01", "2026-01-01T00:00:00", "2026-01-01T00:00:00.1",
+                     "2026-01-01T00:00:00.Z", "2026-13-01T00:00:00Z", "2026-01-01T00:00:00.1ZZ", "2026-01-01T00:00:00Z\n"):
+            with self.subTest(text=text):
+                self.assertIsNone(_epoch(text))
 
     def test_cancelled_timer_leaves_the_screen(self) -> None:
         # 到点前取消：Backend 标 cancelled。到点后取消：仍是 elapsed，只有 reminder_active 变 false。

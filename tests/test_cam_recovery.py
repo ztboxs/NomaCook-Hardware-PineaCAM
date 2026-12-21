@@ -697,6 +697,32 @@ class PreviewPageTest(Case):
         app.next_frame = 0
         self.assertIn("没有摄像头画面", text())
 
+    def test_single_layer_judges_picture_by_this_frame(self) -> None:
+        # 单层：画面在取画布时才并进来。推的时候说行、这一帧却没并进来，就按没有画面画。
+        now = [100.0]
+        device = FakeDevice()
+        app = self.app(device, now)
+        app.link.status = {**SESSION, "session": {**SESSION["session"], "state": "not_started", "buttons": []}}
+        app.controller.voice.link, app.controller.voice.ever_ready = "ready", True
+        real_canvas = device.canvas
+        on_canvas = [False]
+
+        def canvas():  # noqa: ANN202
+            value = real_canvas()
+            value.picture = on_canvas[0]
+            return value
+
+        device.canvas = canvas  # type: ignore[method-assign]
+        device.open()
+        preview.write(self.paths.preview, preview.Frame(2, 1, 3, b"abcdef"))
+        app.frame()
+        self.assertIn("没有摄像头画面", device.canvases[-1].all_text())
+        self.assertEqual([b.name for b in app.controller.buttons], ["exit"])
+        on_canvas[0] = True
+        now[0] += 0.6
+        app.frame()
+        self.assertIn("都要在画面里", device.canvases[-1].all_text())
+
     def test_no_base_frames_once_exiting(self) -> None:
         now = [100.0]
         device = FakeDevice()

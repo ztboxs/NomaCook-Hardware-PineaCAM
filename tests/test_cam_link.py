@@ -10,6 +10,7 @@ from pathlib import Path
 
 from cam_bridge.config import Config
 from cam_bridge.server import build_server
+from tests.fake_backend import go_time
 from tests.test_bridge import BridgeCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "cam_app"))
@@ -91,12 +92,34 @@ class LinkTest(BridgeCase):
         self.wait(lambda: "没有提交" in self.frame()[1])
         self.assertEqual(self.backend.session.step, 1)
 
-    def start_timer(self, seconds: float) -> None:
-        """样例里的到点时间是固定的过去时间，这里改成从现在算起。"""
+    def start_timer(self, seconds: float, microsecond: int | None = None) -> None:
+        """样例里的到点时间是固定的过去时间，这里改成从现在算起。microsecond 指定秒的小数部分。"""
         self.call("set_wait_timer", context_ref=self.ref(), duration_seconds=10)
         due = datetime.now(timezone.utc) + timedelta(seconds=seconds)
-        self.backend.session.timer["due_at"] = due.isoformat().replace("+00:00", "Z")
+        if microsecond is not None:
+            due = due.replace(microsecond=microsecond) + timedelta(seconds=1)
+        self.backend.session.timer["due_at"] = go_time(due)
         self.backend.session.control += 1
+
+    def test_one_digit_fraction_counts_down_to_time_up(self) -> None:
+        # 到点时间以 .1Z 结尾：照样有倒计时，照样本机到点。
+        self.start_timer(1.0, microsecond=100_000)
+        self.assertTrue(self.backend.session.timer["due_at"].endswith(".1Z"))
+        self.wait(lambda: self.frame()[0] == "timer")
+        self.wait(lambda: self.frame()[0] == "timeup")
+        self.assertEqual(self.backend.session.timer["status"], "scheduled")
+
+    def test_time_up_while_backend_is_down(self) -> None:
+        # 倒计时中断网，跨过到点：先是断网页，到点后提醒时间到，写明没同步，不能提交。
+        self.start_timer(7.5)
+        self.wait(lambda: self.frame()[0] == "timer")
+        self.backend.close()
+        self.wait(lambda: self.frame()[0] == "offline", timeout=8)
+        self.wait(lambda: self.frame()[0] == "timeup", timeout=8)
+        self.assertIn("网络断了", self.frame()[1])
+        self.assertIn("还没同步", self.frame()[1])
+        self.assertEqual([b.name for b in self.controller.buttons], ["exit"])
+        self.assertEqual(self.backend.session.step, 0)
 
     def test_countdown_reaches_zero_before_backend_marks_it(self) -> None:
         # Backend 还没标到点：屏幕自己倒数到零就提醒，但不提交任何动作，步骤不动。

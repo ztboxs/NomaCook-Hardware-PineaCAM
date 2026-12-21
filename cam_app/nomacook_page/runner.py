@@ -74,6 +74,9 @@ class App:
 
     def _launch_harness(self) -> None:
         """启动 Harness 并等摄像头就绪。等的时候屏幕还没打开。"""
+        if self._should_exit():
+            self.request_exit()  # 重启前的检查要几秒，这期间可能已经要求退出：不再启动
+            return
         if self.device.is_open:
             self.device.close()
         self.follower = LogFollower(self.paths.log)
@@ -91,6 +94,9 @@ class App:
             if self._check_harness() is not None:
                 break  # 立刻记下退出和有没有收干净：还没画过一帧就要退出时，收尾照样能提示
             self.sleep(0.1)
+        if self._should_exit() and self.controller.harness_clean:
+            self.request_exit()  # 等摄像头时就要求退出了：不开屏，直接收尾
+            return
         if not self._open_screen():
             self.request_exit()  # 屏幕打不开：照常收尾退出
         self.dirty = True
@@ -185,6 +191,8 @@ class App:
 
     def _draw(self, now: float, exiting: bool = False) -> None:
         canvas = self.device.canvas()
+        if canvas.picture is not None:
+            self.controller.picture = canvas.picture  # 单层：以这一帧实际并进来没有为准
         page = self.controller.page(now)
         self.controller.show(page, draw(canvas, page))
         if not exiting and (self.controller.stop or self.exit_requested):

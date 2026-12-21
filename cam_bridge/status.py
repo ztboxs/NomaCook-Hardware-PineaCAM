@@ -17,6 +17,7 @@ from typing import Any, Callable
 from . import __version__
 from .backend import BackendClient, ContextState
 from .errors import BridgeError
+from .times import parse_time
 
 LOG = logging.getLogger("nomacook.cam_bridge")
 
@@ -44,15 +45,8 @@ def _iso(seconds: float) -> str:
 
 
 def _epoch(value: Any) -> float | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if moment.tzinfo is None:
-        return None
-    return moment.timestamp()
+    moment = parse_time(value)
+    return None if moment is None else moment.timestamp()
 
 
 @dataclass

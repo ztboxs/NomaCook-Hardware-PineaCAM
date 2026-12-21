@@ -142,6 +142,17 @@ def samples() -> dict[str, Controller]:
         "3-timer-collapsed": collapse(controller(status(timer=timer, step=third))),
         "4-timeup": settled(controller(status(timer=elapsed, step=third))),
         "4-timeup-flash": controller(status(timer=elapsed, step=third)),
+        "4-timeup-paused": settled(controller(
+            status(timer=elapsed, step=third, state="paused", buttons=["resume"], backend_status="paused")
+        )),
+        "4-timeup-offline": settled(controller(
+            status(timer=elapsed, step=third, backend_reachable=False, refresh_age_seconds=12)
+        )),
+        "4-timeup-bridge-down": settled(controller(status(timer=elapsed, step=third), bridge_failed_since=NOW - 60)),
+        "4-timeup-waiting-restart": settled(controller(
+            status(timer=elapsed, step=third, backend_reachable=False, refresh_age_seconds=12), harness_exit=1
+        )),
+        "4-timeup-unclean": settled(controller(status(timer=elapsed, step=third), harness_exit=1, harness_clean=False)),
         "3-timer-subtitle-long": controller(status(timer=timer, step=third), READY + [LONG_TURN]),
         "4-timeup-subtitle-long": settled(controller(status(timer=elapsed, step=third), READY + [LONG_TURN])),
         "4-timeup-subtitle": settled(controller(

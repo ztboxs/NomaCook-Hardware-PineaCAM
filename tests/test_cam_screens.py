@@ -157,6 +157,141 @@ class ScreenChoiceTest(unittest.TestCase):
         # 闪的时候按钮照常在原位。
         self.assertEqual([b.name for b in render(c, NOW + 150)[2]], ["exit", "pause", "confirm"])
 
+    def counting(self, left: int, **extra: object) -> Controller:
+        """当前步骤的计时还剩 left 秒，屏幕收起着。"""
+        c = make(status(timer={**TIMER, "remaining_seconds": left}, **extra))
+        render(c)
+        c.collapsed = True
+        return c
+
+    def down(self, left: int, age: float = 30) -> dict:
+        """Bridge 连不上 Backend 时的 /status：会话是最后一次读到的，剩余时间照常按到点时间算。"""
+        return {**status(timer={**TIMER, "remaining_seconds": left}), "backend_reachable": False, "refresh_age_seconds": age}
+
+    def test_time_up_while_offline(self) -> None:
+        # 三种断法：Bridge 连不上 Backend；屏幕连不上 Bridge；断网时 Bridge 重启过，/status 里没有会话了。
+        def backend(c: Controller) -> None:
+            c.update_status(self.down(4), NOW + 6, None)
+
+        def bridge(c: Controller) -> None:
+            c.update_status(c.status, NOW, NOW + 1)
+
+        def restarted(c: Controller) -> None:
+            c.update_status({**STATUS, "session": None, "backend_reachable": False, "refresh_age_seconds": None}, NOW + 6, None)
+
+        for heading, cut in (("网络断了", backend), ("屏幕连不上 NomaCook", bridge), ("网络断了", restarted)):
+            with self.subTest(cut.__name__):
+                c = self.counting(10)
+                cut(c)
+                self.assertEqual(render(c, NOW + 9.9)[0], "offline")  # 没到点：只是断网页
+                screen, canvas, buttons = render(c, NOW + 10)
+                self.assertEqual(screen, "timeup")
+                text = canvas.all_text().replace("\n", "")
+                for words in ("时间到", heading, "还没同步", "第 2 / 5 步", "手机上继续"):
+                    self.assertIn(words, text)
+                self.assertTrue(any(r[:4] == (0, 0, WIDTH, HEIGHT) for r in canvas.rects))  # 同样整屏闪
+                self.assertEqual([b.name for b in buttons], ["exit"])
+                for x in range(0, WIDTH, 40):
+                    self.assertIsNone(c.tap(x, BUTTON_Y + 40, NOW + 10))  # 没有能提交的按钮
+                self.assertEqual(render(c, NOW + 600)[0], "timeup")
+                # 误触退出仍要再点一次，提示看得到。
+                self.assertIsNone(c.tap(580, 40, NOW + 600))
+                self.assertIn("再点一次", render(c, NOW + 600)[1].all_text())
+
+    def test_offline_time_up_follows_newest_snapshot_after_recovery(self) -> None:
+        same = {**TIMER, "remaining_seconds": 0}
+        cases = {
+            "取消": (status(timer=None), "main"),
+            "延长": (status(timer={**TIMER, "remaining_seconds": 60}), "timer"),
+            "换步": (status(step={**STEP, "index": 3, "title": "炒番茄"}, timer={**same, "for_current_step": False}), "main"),
+            "会话没了": ({**STATUS, "active": False, "session": None}, "idle"),
+            "还是到点": (status(timer={**same, "elapsed": True}), "timeup"),
+        }
+        for name, (value, expected) in cases.items():
+            with self.subTest(name):
+                c = self.counting(10)
+                c.update_status(self.down(0), NOW + 11, None)
+                self.assertEqual(render(c, NOW + 11)[0], "timeup")
+                c.update_status(value, NOW + 40, None)
+                screen, canvas, buttons = render(c, NOW + 40)
+                self.assertEqual(screen, expected)
+                self.assertNotIn("还没同步", canvas.all_text())
+                if expected == "timeup":
+                    self.assertEqual([b.name for b in buttons], ["exit", "pause", "confirm"])
+                    self.assertFalse(any(r[:4] == (0, 0, WIDTH, HEIGHT) for r in canvas.rects))  # 已经提醒过，不再闪
+                # 之后再断网：旧提醒不会回来。
+                gone = {**value, "backend_reachable": False, "refresh_age_seconds": 30}
+                c.update_status(gone, NOW + 41, None)
+                self.assertEqual(render(c, NOW + 41)[0], "timeup" if expected == "timeup" else "offline")
+
+    def test_offline_without_due_timer_is_unchanged(self) -> None:
+        due = {**TIMER, "remaining_seconds": 0}
+        values = {
+            "别的步骤的计时": status(timer={**due, "for_current_step": False}),
+            "没有计时": status(timer=None),
+            "已结束": status(state="stopped", buttons=[], timer=due),
+            "还没开始": status(state="not_started", buttons=[], timer=due),
+        }
+        for name, value in values.items():
+            with self.subTest(name):
+                c = make({**value, "backend_reachable": False, "refresh_age_seconds": 30})
+                self.assertEqual(render(c, NOW + 5)[0], "offline")
+
+    def test_time_up_while_voice_is_reconnecting(self) -> None:
+        # 只有语音断了：步骤状态是新的，不说没同步。
+        c = self.counting(10)
+        c.voice.apply(Event("link", "reconnecting"), NOW + 1)
+        screen, canvas, buttons = render(c, NOW + 10)
+        self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit"]))
+        self.assertIn("语音连接恢复后", canvas.all_text())
+        self.assertNotIn("还没同步", canvas.all_text())
+
+    def test_time_up_while_waiting_to_restart_voice(self) -> None:
+        c = self.counting(10)
+        c.harness_exited(1)
+        c.update_status(self.down(4), NOW + 6, None)
+        self.assertEqual(render(c, NOW + 9)[0], "notice")
+        screen, canvas, buttons = render(c, NOW + 10)
+        self.assertEqual(screen, "timeup")
+        for words in ("时间到", "语音助手停了", "还没同步", "网络恢复后会自动重启一次"):
+            self.assertIn(words, canvas.all_text())
+        self.assertEqual([b.name for b in buttons], ["exit", "restart"])
+        self.assertEqual(c.tap(320, BUTTON_Y + 40, NOW + 10), ("restart",))
+        self.assertFalse(c.auto_restart_due(NOW + 10))
+        # 网络恢复：以新快照为准，照常自动重启；重启后开屏再闪一遍。
+        c.update_status(status(timer={**TIMER, "elapsed": True}), NOW + 60, None)
+        self.assertTrue(c.auto_restart_due(NOW + 60))
+        _, canvas, buttons = render(c, NOW + 60)
+        self.assertIn("正在自动重启", canvas.all_text())
+        self.assertNotIn("还没同步", canvas.all_text())
+        self.assertEqual([b.name for b in buttons], ["exit"])
+        c.harness_restarted(auto=True)
+        c.voice.apply(Event("link", "ready"), NOW + 70)
+        screen, canvas, buttons = render(c, NOW + 70)
+        self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit", "pause", "confirm"]))
+        self.assertTrue(any(r[:4] == (0, 0, WIDTH, HEIGHT) for r in canvas.rects))
+
+    def test_time_up_keeps_unclean_and_used_up_notices(self) -> None:
+        for clean, used, words in ((False, False, "后台还有语音程序没退出"), (True, True, "已经重启过")):
+            with self.subTest(words):
+                c = self.counting(0)
+                c.restart_used = used
+                c.harness_exited(1, clean)
+                screen, canvas, buttons = render(c, NOW + 1)
+                self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit"]))
+                self.assertIn(words, canvas.all_text())
+
+    def test_time_up_while_paused_says_resume_first(self) -> None:
+        c = make(status(state="paused", buttons=["resume"], timer={**TIMER, "remaining_seconds": 0}))
+        c.voice.apply(Event("speech", "时间到了，好了就告诉我。"), NOW - 10)
+        screen, canvas, buttons = render(c)
+        self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit", "resume"]))
+        self.assertIn("已暂停", canvas.all_text())
+        self.assertIn("先点继续，再确认这一步", canvas.all_text())
+        self.assertNotIn("好了就", canvas.all_text())
+        c.voice.apply(Event("speech", "我在说话"), NOW)  # 正在说的话照常显示
+        self.assertIn("我在说话", render(c)[1].all_text())
+
     def test_completed_and_stopped_in_session(self) -> None:
         for state, words in (("completed", "做好了"), ("stopped", "已结束")):
             with self.subTest(state=state):

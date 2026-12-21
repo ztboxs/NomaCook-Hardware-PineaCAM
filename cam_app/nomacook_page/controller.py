@@ -6,6 +6,8 @@
 - 连不上本机 Bridge 超过 3 秒、Bridge 连不上 Backend、或语音连接断开后在重连 → 断网屏；
 - 没有进行中的会话：30 分钟内刚做完 → 做完屏，否则 → 待机屏；
 - 会话还没在手机上开始 → 摆放确认屏；做完或被结束 → 做完屏；
+- 断网、或语音停了等重启时，最近一次读到的当前步骤计时在本机倒数到零 → 也是时间到屏，写明断网或
+  语音停了的原因，状态没同步时写明，没有提交按钮；恢复后以最新状态为准；
 - 当前步骤的计时已到点 → 时间到屏（本机倒数到零就算，不等 Backend 标记）；计时进行中 → 计时屏；
   其余（含暂停）→ 做菜中屏。时间到只是提醒，步骤仍要用户确认。
 
@@ -19,7 +21,7 @@ from __future__ import annotations
 from typing import Any
 
 from .logs import Voice
-from .screens import AMBER, CORAL, GREEN, MUTED, SAGE, Button, Line, Page
+from .screens import AMBER, CORAL, GREEN, MUTED, OFFLINE_TEXT, SAGE, Button, Line, Page
 
 BRIDGE_GRACE = 3.0
 BACKEND_GRACE = 5.0
@@ -55,6 +57,9 @@ class Controller:
         self.status: dict[str, Any] | None = None
         self.fetched_at = 0.0
         self.bridge_failed_since: float | None = None
+        # 最近一次有效的会话和取到它的时刻。断网时 Bridge 重启过，/status 里会没有会话，靠它继续倒计时。
+        self._known: dict[str, Any] | None = None
+        self._known_at = 0.0
         self.notice: tuple[str, str] | None = None
         self.harness_exit: int | None = None
         # Harness 退出后它留下的进程是否都收干净了。没收干净时不能重启。
@@ -86,6 +91,8 @@ class Controller:
     def update_status(self, status: dict[str, Any] | None, fetched_at: float, failed_since: float | None) -> None:
         self.status, self.fetched_at, self.bridge_failed_since = status, fetched_at, failed_since
         session = self._session()
+        if session is not None or (status or {}).get("backend_reachable") is True:
+            self._known, self._known_at = session, fetched_at
         step = (session.get("step") or {}) if session else {}
         key = None if session is None else (session.get("dish_id"), step.get("index"), step.get("title"))
         if key != self._step_key:
@@ -109,6 +116,7 @@ class Controller:
         else:
             self.restart_used = True
         self.voice = Voice()
+        self._screen = ""  # 重启时关过屏：重新开屏后，时间到要再闪一遍
 
     def _can_auto_restart(self) -> bool:
         return self.harness_exit is not None and self.harness_clean and not (self.auto_restart_used or self.restart_used)
@@ -221,7 +229,10 @@ class Controller:
             else:
                 detail = "网络恢复后会自动重启一次。也可以现在手动重启，或在手机上继续。"
                 buttons = ["restart"]
-            return Page("notice", heading="语音助手停了", detail=detail, buttons=buttons, pending=self.pending)
+            heading = "语音助手停了"
+            if self._time_up(now):
+                return self._blocked_timeup(heading, detail, buttons)
+            return Page("notice", heading=heading, detail=detail, buttons=buttons, pending=self.pending)
         session = self._session()
         line = self._line(now, session)
         base = self._base(session)
@@ -233,6 +244,12 @@ class Controller:
         base.speaking = self.voice.speaking(now)
         offline = self._offline(now)
         if offline is not None:
+            if self._time_up(now):
+                detail = (offline[1] or OFFLINE_TEXT).replace("\n", "") + "恢复后再确认这一步。"
+                page = self._blocked_timeup(offline[0], detail, [])
+                page.exit_armed = armed
+                page.line = line if line is not None and line.kind == "toast" else None
+                return page
             base.screen, base.heading, base.detail = "offline", offline[0], offline[1]
             base.buttons = []
             if line is not None and line.kind == "hint":
@@ -260,20 +277,44 @@ class Controller:
         if state in {"completed", "stopped"}:
             base.screen, base.variant = "done", str(state)
             return base
-        timer = session.get("timer")
-        if isinstance(timer, dict) and timer.get("for_current_step"):
-            remaining = timer.get("remaining_seconds")
-            left = remaining - (now - self.fetched_at) if isinstance(remaining, int) else None
-            # 本机倒数到零就提醒：Backend 每 5 秒才扫一次到点，再加上拉取间隔，等它标记会停在 00:00。
-            if timer.get("elapsed") or (left is not None and left <= 0):
-                base.screen = "timeup"
-                return base
-            if left is not None:
-                base.screen = "timer"
-                base.timer = clock_text(left)
-                return base
-        base.screen = "main"
+        left = self._time_left(session, self.fetched_at, now)
+        if left is None:
+            base.screen = "main"
+        elif left <= 0:
+            base.screen = "timeup"
+        else:
+            base.screen, base.timer = "timer", clock_text(left)
         return base
+
+    @staticmethod
+    def _time_left(session: dict[str, Any], fetched_at: float, now: float) -> float | None:
+        """当前步骤的计时还剩几秒，到点了不大于 0，没有计时是 None。
+
+        本机倒数到零就算到点：Backend 每 5 秒才扫一次到点，再加上拉取间隔，等它标记会停在 00:00。
+        """
+        timer = session.get("timer")
+        if not isinstance(timer, dict) or not timer.get("for_current_step"):
+            return None
+        if timer.get("elapsed"):
+            return 0.0
+        remaining = timer.get("remaining_seconds")
+        return remaining - (now - fetched_at) if isinstance(remaining, int) else None
+
+    def _time_up(self, now: float) -> bool:
+        """最近一次有效状态里，当前步骤的计时到点没有。断网、等重启时用。"""
+        session = self._known
+        if session is None or session.get("state") not in {"in_progress", "paused"}:
+            return False
+        left = self._time_left(session, self._known_at, now)
+        return left is not None and left <= 0
+
+    def _blocked_timeup(self, heading: str, detail: str, buttons: list[str]) -> Page:
+        """断网或语音停了时的时间到：保留原因，没有暂停、继续和确认按钮。"""
+        page = self._base(self._known)
+        page.screen, page.blocked, page.detail, page.buttons = "timeup", heading, detail, buttons
+        if not self._online():
+            page.blocked += " · 步骤状态还没同步"
+        return page
 
     def _stale_subtitle(self, now: float) -> bool:
         """这句是不是换步骤之前说的、该让开了。"""
@@ -333,7 +374,7 @@ class Controller:
         return None
 
     def _exit(self, now: float) -> tuple[str, ...] | None:
-        session = self._session()
+        session = self._known
         cooking = session is not None and session.get("state") in {"in_progress", "paused"}
         if cooking and self.notice is None and self.harness_exit is None and now >= self.exit_armed_until:
             # 做菜中误触退出会停掉语音，先要求再点一次。

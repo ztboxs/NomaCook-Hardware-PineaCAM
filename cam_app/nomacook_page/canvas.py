@@ -46,6 +46,8 @@ def flat(color: Color, under: Color = UNDER) -> Color:
 class Canvas:
     width = WIDTH
     height = HEIGHT
+    # 取景画面有没有并进这张图。None：画面不在这张图上（两层显示，或电脑上渲染）。
+    picture: bool | None = None
 
     # 由实现提供
 

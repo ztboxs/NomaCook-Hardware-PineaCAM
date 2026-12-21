@@ -55,6 +55,8 @@ FAKE_HARNESS = textwrap.dedent(
     line("12:00:00 INFO o5.session: 连接 wss://example.invalid（mode=omni）")
     if mode == "crash_early":
         sys.exit(1)  # 摄像头就绪之前就退出
+    while mode == "quiet":
+        time.sleep(0.05)  # 一直没等到摄像头
     line("12:00:01 INFO o5.camera: feeder_camera 子进程已启动：640x480")
     line("12:00:01 INFO o5.session: state -> Ready (会话就绪)")
     if mode == "crash":
@@ -702,6 +704,44 @@ class RunnerTest(Fixture):
                 self.assertEqual(self.starts(), 1)
                 self.assertFalse(app.controller.auto_restart_used)
                 self.assertFalse(Path(self.paths.busy).exists())
+
+    def test_exit_requested_during_restart_checks(self) -> None:
+        # 重启前停 Harness 的那几秒里要求退出：不再启动第二次、不再开屏。
+        for how in ("signal", "need_exit"):
+            with self.subTest(how):
+                (Path(self.paths.app_dir) / "starts.log").unlink(missing_ok=True)
+                self.mode("crash")
+                device = FakeDevice(frames=20_000)
+                app, _ = self.app(device)
+                real_stop = app.harness.stop
+                asked: list[int] = []
+
+                def stop(app=app, real_stop=real_stop, asked=asked, how=how) -> bool:  # noqa: ANN001
+                    clean = real_stop()
+                    asked.append(1)
+                    if how == "signal":
+                        app.request_exit()
+                    return clean
+
+                app.harness.stop = stop  # type: ignore[method-assign]
+                device.until = lambda asked=asked, how=how: bool(asked) and how == "need_exit"
+                app.run()
+                self.assertEqual(self.starts(), 1)
+                self.assertEqual(device.opened, 1)
+                self.assertEqual(device.trace[-2:], ["black", "close"])
+                self.assertFalse(Path(self.paths.busy).exists())
+                self.assertFalse(Path(self.paths.owner).exists())
+
+    def test_exit_while_waiting_for_camera_does_not_open_screen(self) -> None:
+        self.mode("quiet")
+        device = FakeDevice(frames=20_000)
+        app, link = self.app(device)
+        device.until = lambda: self.starts() == 1
+        app.run()
+        self.assertEqual(device.trace, [])
+        self.assertFalse(link.started)
+        self.assertIsNone(app.harness.process)
+        self.assertFalse(Path(self.paths.busy).exists())
 
     def test_auto_restart_waits_until_network_is_back(self) -> None:
         self.mode("crash")

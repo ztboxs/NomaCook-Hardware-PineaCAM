@@ -40,6 +40,7 @@ TITLE_W = FOLD_X - 12 - LEFT
 # 右上角只有「退出」的屏：顶部文字到 512 为止，离「退出」的热区（从 524 起）还有 12px。
 TOP_W = 512 - LEFT
 SOFT: Color = (225, 225, 232)
+OFFLINE_TEXT = "先关小火。网络恢复后会回到这一步，\n也可以在手机上继续。"
 FOLDABLE = {"main", "timer"}  # 收起成步骤角标的屏；摆放页也能收起，由 draw_placement 自己画
 # 摆放页的取景角标：每边长、粗细、深色衬边。
 MARK, MARK_T, MARK_EDGE = 56, 6, 2
@@ -84,6 +85,7 @@ class Page:
     chips: list[tuple[str, bool]] = field(default_factory=list)
     heading: str = ""
     detail: str = ""
+    blocked: str = ""  # 时间到屏：断网或语音停了的原因；有它就不能提交
     variant: str = ""
     status: Line | None = None  # 语音状态（line 是触摸结果时，状态在这里）
     subtitle: str = ""
@@ -392,13 +394,35 @@ def draw_timeup(c: Canvas, page: Page) -> list[Button]:
     buttons = [glass_exit(c, page)]
     bell(c, LEFT, 72, WHITE)
     c.text(LEFT + 90, 54, "时间到", WHITE, 88, bold=True)
-    if said(page) is not None:
+    if page.blocked:
+        return buttons + blocked_reason(c, page)
+    toast = page.line is not None and page.line.kind == "toast"
+    if page.paused and not page.speaking and not toast:
+        # 暂停时只有「继续」：点它只是恢复会话，不是确认这一步。
+        panel(c, ["现在已暂停", "先点继续，再确认这一步"], PANEL_TOP, TIMEUP, 200)
+    elif said(page) is not None:
         subtitle_panel(c, page, TIMEUP, 200, dot=True)
     else:
         prompt = page.prompt or "看看这一步好了没有。"
         rows = [c.fit(prompt, SUBTITLE_SIZE, RIGHT - LEFT), "好了就说“好了”，或点下面。"]
         panel(c, rows, PANEL_TOP, TIMEUP, 200)
     return buttons + cooking_buttons(c, page, "light", TIMEUP)
+
+
+def blocked_reason(c: Canvas, page: Page) -> list[Button]:
+    """时间到，但断网或语音停了：说明原因，最多只有「重新启动语音」，不能提交步骤。"""
+    if page.line is not None:
+        subtitle_panel(c, page, TIMEUP, 200)  # 「再点一次退出」等提示
+    else:
+        rows = c.wrap(page.detail, 26, RIGHT - LEFT, 3)
+        c.round_rect(LEFT - 8, 206, RIGHT - LEFT + 16, 56 + 36 * len(rows), 18, glass(INK, SCRIM))
+        size = 30 if c.measure(page.blocked, 30) <= RIGHT - LEFT else 26
+        c.text(LEFT, 212, c.fit(page.blocked, size, RIGHT - LEFT), WHITE, size, bold=True)
+        for i, row in enumerate(rows):
+            c.text(LEFT, 254 + i * 36, row, SOFT, 26)
+    if "restart" in page.buttons:
+        return [glass_button(c, page, "restart", LEFT, RIGHT - LEFT, "light", TIMEUP)]
+    return []
 
 
 def corner_marks(c: Canvas) -> None:
@@ -499,7 +523,7 @@ def draw_offline(c: Canvas, page: Page) -> list[Button]:
     buttons = [glass_exit(c, page)]
     alert_badge(c, LEFT, 104)
     c.text(LEFT, 202, c.fit(page.heading or "网络断了", 52, RIGHT - LEFT), WHITE, 52, bold=True)
-    detail = page.detail or "先关小火。网络恢复后会回到这一步，\n也可以在手机上继续。"
+    detail = page.detail or OFFLINE_TEXT
     rows = c.wrap(detail, 28, RIGHT - LEFT, 2)
     for i, row in enumerate(rows):
         c.text(LEFT, 284 + i * 40, row, SOFT, 28)

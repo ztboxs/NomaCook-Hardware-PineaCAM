@@ -15,6 +15,7 @@ from nomacook_page.canvas import CLEAR, UNDER, glass  # noqa: E402
 from nomacook_page.preview import Frame  # noqa: E402
 
 
+RESULT: list = []  # screen.show 的返回值；空的就没有返回值
 FAIL: set[str] = set()  # 测试里让哪一步失败：bgra（建 BGRA 图）、rgba（from_rgba）、ui_show（推界面层）
 
 
@@ -35,6 +36,8 @@ class FakeImage:
         self.ops.append(("text", x, y, s, color))
 
     def resize(self, width: int, height: int) -> "FakeImage":
+        if "resize" in FAIL:
+            raise RuntimeError("resize failed")
         return FakeImage(width, height, self.format, source=self)
 
 
@@ -56,12 +59,13 @@ class FakeDisplay:
         self.log.append(("add_channel",))
         return FakeDisplay(self.log, "ui")
 
-    def show(self, img, fit=None) -> None:  # noqa: ANN001
+    def show(self, img, fit=None):  # noqa: ANN001, ANN201
         if self.name == "ui" and "ui_show" in FAIL:
             raise RuntimeError("ui show failed")
         if self.show_error and fit is not None:
             raise TypeError("unexpected keyword")
         self.log.append(("show", self.name, img, fit))
+        return RESULT[0] if RESULT else None
 
     def close(self) -> None:
         self.log.append(("close", self.name))
@@ -105,6 +109,7 @@ FRAME = Frame(256, 192, 3, bytes(256 * 192 * 3))
 class MaixDeviceTest(unittest.TestCase):
     def device(self, **kwargs):  # noqa: ANN003, ANN201
         self.addCleanup(FAIL.clear)
+        self.addCleanup(RESULT.clear)
         self.log: list = []
         sys.modules["maix"] = fake_maix(self.log, **kwargs)
         self.addCleanup(sys.modules.pop, "maix", None)
@@ -192,8 +197,31 @@ class MaixDeviceTest(unittest.TestCase):
         device = self.device(channel_error=True, from_bytes_error=True)
         with redirect_stderr(self.err):
             device.show_base(FRAME)
-            device.canvas()  # 单层在重画界面时才转换
+            self.assertIs(device.canvas().picture, False)  # 单层在重画界面时才转换：这一帧就是深色底
             self.assertIs(device.show_base(FRAME), False)
+
+    def test_canvas_says_whether_picture_is_in_it(self) -> None:
+        self.assertIsNone(self.device().canvas().picture)  # 两层：画面不在界面这张图上
+        device = self.device(channel_error=True)
+        self.assertIs(device.canvas().picture, False)
+        device.show_base(FRAME)
+        self.assertIs(device.canvas().picture, True)
+        FAIL.add("resize")  # 放大失败：深色底，页面不退出
+        from contextlib import redirect_stderr
+
+        with redirect_stderr(self.err):
+            self.assertIs(device.canvas().picture, False)
+
+    def test_base_show_error_code_counts_as_failure(self) -> None:
+        from contextlib import redirect_stderr
+
+        device = self.device()
+        with redirect_stderr(self.err):
+            for name, shown in (("ERR_NONE", True), ("ERR_RUNTIME", False), ("ERR_NOT_READY", False)):
+                with self.subTest(name):
+                    RESULT[:] = [types.SimpleNamespace(name=name)]
+                    self.assertIs(device.show_base(FRAME), shown)
+        self.assertEqual(self.err.getvalue().count("底层画面推不上去"), 1)
 
     def test_base_layer_failure_does_not_stop_the_page(self) -> None:
         from contextlib import redirect_stderr

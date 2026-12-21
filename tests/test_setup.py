@@ -221,6 +221,15 @@ class CommandTest(SetupCase):
         self.assertRegex(output, r"剩余有效时间：4 分 5\d 秒")
         self.assertEqual(self.files(), before)
 
+    def test_claim_accepts_any_fraction_of_a_second(self) -> None:
+        # Go 省掉小数末尾的零：.1Z、.12Z、9 位小数都是正常的过期时间。
+        register(self.config)
+        for microsecond in (0, 100_000, 120_000, 123_000, 123_456):
+            with self.subTest(microsecond=microsecond):
+                self.device.claim_microsecond = microsecond
+                _, token, expires_at = create_claim(self.config)
+                self.assertEqual((token, expires_at.microsecond), ("synthetic-claim", microsecond))
+
     def test_claim_does_not_guess_when_clock_is_wrong(self) -> None:
         register(self.config)
         self.device.claim_seconds = 4000
