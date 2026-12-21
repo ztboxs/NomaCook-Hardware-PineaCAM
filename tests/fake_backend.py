@@ -30,6 +30,17 @@ MESSAGES = {
 }
 
 
+# Backend 4cef12e camErrorSuggestion 的原文。
+SUGGESTIONS = {
+    "REVISION_CONFLICT": "请重新读取 control-snapshot 后再提交动作",
+    "GENERATION_STALE": "请重新读取 control-snapshot 后再提交动作",
+    "IDEMPOTENCY_CONFLICT": "请保留原 request_id 或生成新的 request_id",
+    "SESSION_NOT_ACTIVE": "请先确认做菜会话仍处于可控状态",
+    "TIMER_ALREADY_ACTIVE": "请重新读取当前计时状态后再操作",
+    "CONTRACT_INVALID": "请按 nomacook.cam-tools.v1 契约修正请求",
+}
+
+
 class Reject(Exception):
     def __init__(self, status: int, code: str) -> None:
         super().__init__(code)
@@ -177,7 +188,8 @@ class Session:
     def _set_wait_timer(self, payload: dict) -> None:
         if payload["mode"] != "conversational":
             raise Reject(400, "CONTRACT_INVALID")
-        if self.timer is not None:
+        # 与 Backend ApplyTimerOperation 一致：只有计时还在进行时才拒绝。
+        if self.timer is not None and self.timer.get("status") == "scheduled":
             raise Reject(409, "TIMER_ALREADY_ACTIVE")
         self.timer = {**FIXTURE["wait_timer"], "step_ref": payload["focus_goal_id"]}
         self.status = "waiting_conversation"
@@ -273,6 +285,11 @@ class FakeBackend:
         self.snapshot_status = 200
         # 每次收到动作时先执行，用来模拟动作之间别处改了状态。
         self.before_action = None
+        # 动作生效之后、回复之前的延迟，用来模拟动作已落地但响应超时。
+        self.reply_delay = 0.0
+        # 合并进拒绝回执的字段，用来模拟不属于这次请求的回执。
+        self.rejection_override: dict = {}
+        self.active = 0
         self.delay = 0.0
         self.device = FakeDevice()
         self.lock = threading.Lock()
@@ -290,6 +307,13 @@ class FakeBackend:
     def close(self) -> None:
         self.httpd.shutdown()
         self.httpd.server_close()
+
+    def wait_idle(self, timeout: float = 3.0) -> None:
+        """等服务端处理完所有已收到的请求，再检查状态。"""
+        end = time.monotonic() + timeout
+        while self.active and time.monotonic() < end:
+            time.sleep(0.01)
+        assert not self.active, "fake backend still busy"
 
     @property
     def posts(self) -> list[dict]:
@@ -366,10 +390,22 @@ class _Handler(BaseHTTPRequestHandler):
             return
         body = json.loads(raw)
         backend.calls.append((self.path, body, dict(self.headers)))
-        time.sleep(backend.delay)
-        if backend.reject is not None:
-            self._json(*backend.reject)
-            return
+        # 注入的行为在请求到达时固定，测试之后改动不影响已经收到的请求。
+        reject, delay, reply_delay = backend.reject, backend.delay, backend.reply_delay
+        with backend.lock:
+            backend.active += 1
+        try:
+            time.sleep(delay)
+            if reject is not None:
+                self._json(*reject)
+                return
+            self._action(body, raw, reply_delay)
+        finally:
+            with backend.lock:
+                backend.active -= 1
+
+    def _action(self, body: dict, raw: str, reply_delay: float) -> None:
+        backend = self.backend
         session = backend.session
         if session is None or self.path != f"/api/hardware/v1/cooking-sessions/{session.id}/cam-actions":
             self._json(404, {"error": {"code": "RESOURCE_NOT_FOUND", "message": "missing"}})
@@ -385,11 +421,14 @@ class _Handler(BaseHTTPRequestHandler):
                 "request_id": body["request_id"],
                 "action": body["action"],
                 "error_code": exc.code,
+                "suggestion": SUGGESTIONS.get(exc.code, "请稍后重试并重新读取当前会话状态"),
+                **backend.rejection_override,
             }
             if backend.conflict_snapshot and exc.code in {"REVISION_CONFLICT", "GENERATION_STALE"}:
                 data["session_snapshot"] = session.snapshot()
             self._json(exc.status, {"data": data, "error": {"code": exc.code, "message": ""}})
             return
+        time.sleep(reply_delay)
         self._reply(data)
 
     def _reply(self, data: dict) -> None:

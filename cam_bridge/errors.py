@@ -39,7 +39,7 @@ class BridgeError(Exception):
         return _SPEECH.get(self.code, self.message)
 
     def as_result(self, request_id: str = "") -> dict:
-        return {
+        result = {
             "ok": False,
             "request_id": request_id,
             "error_code": self.code,
@@ -48,3 +48,7 @@ class BridgeError(Exception):
             "retryable": self.retryable,
             **self.extra,
         }
+        # 动作失败时给模型的说明和口播一致，不带 Backend 的“再提交”建议。
+        if "speech" in self.extra:
+            result["message"] = result["speech"]
+        return result
