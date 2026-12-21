@@ -178,6 +178,17 @@ class FeederProcessTest(unittest.TestCase):
         self.assertTrue(gone(official), "official feeder left running")
         self.assertFalse(os.path.exists(self.preview))
 
+    def test_log_number_not_inherited_does_not_touch_frame_stream(self) -> None:
+        # 板上 Harness 若关掉多余描述符，环境变量里的号码在 feeder 里就是空的；这个号码可能正好
+        # 是 feeder 给帧流挪的备用描述符（这里是 3）。提示不能写进送给 Harness 的帧流。
+        for number in ("3", "4", "1", "0"):
+            with self.subTest(number=number):
+                process = self.start("exit", str(W), str(H), FAKE_PREVIEW="/nonexistent-dir/preview.rgb",
+                                     **{feeder.STDERR_ENV: number})
+                out, _ = process.communicate(timeout=20)
+                self.assertEqual(out, expected_stream())
+                self.assertEqual(process.returncode, 0)
+
     def test_notices_go_to_the_page_stderr(self) -> None:
         # Harness 的 stderr 指向 /dev/null；页面经环境变量交给它一个指向自己 stderr 的描述符，
         # 转发 feeder 的提示写到那里（板上就是 last_run.log）。只有提示，没有画面。

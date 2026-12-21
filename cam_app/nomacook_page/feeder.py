@@ -39,9 +39,11 @@ STDERR_ENV = "NOMACOOK_FEEDER_STDERR"
 
 
 def _notices() -> None:
-    """有页面交来的描述符就把 stderr 换成它（官方 feeder 由 close_fds 启动，拿不到）。"""
+    """有页面交来的描述符就把 stderr 换成它（官方 feeder 由 close_fds 启动，拿不到）。
+    必须在挪帧流之前调用：Harness 若没把描述符传下来，这个号码此时是空的（dup2 失败、不换）；
+    挪完帧流后同一个号码可能就是帧流，提示会写进送给 Harness 的帧流。0–2 不可能是页面交来的。"""
     value = os.environ.pop(STDERR_ENV, "")
-    if value.isdigit():
+    if value.isdigit() and int(value) > 2:
         try:
             os.dup2(int(value), 2)
             os.close(int(value))
@@ -123,6 +125,7 @@ def forward(src, out: int, width: int, height: int, path: str) -> bool:  # noqa:
 
 
 def main(argv: list[str], *, official: str = OFFICIAL, path: str = preview.PATH) -> int:
+    _notices()  # 先于挪帧流，见 _notices
     # 帧流管道挪到备用描述符，fd 1 指向 /dev/null：本进程任何意外输出都不会混进帧流。
     out = os.dup(1)
     null = os.open(os.devnull, os.O_WRONLY)
@@ -130,7 +133,6 @@ def main(argv: list[str], *, official: str = OFFICIAL, path: str = preview.PATH)
     os.close(null)
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, _stop)
-    _notices()
     width, height = frame_size(argv)
     say(f"转发 {width}x{height}，取景画面每 {EVERY} 帧写一次")
     child = subprocess.Popen(
