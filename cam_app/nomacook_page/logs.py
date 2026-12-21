@@ -80,28 +80,33 @@ def parse_line(line: str) -> Event | None:
     return None
 
 
-def reset_log(path: str) -> None:
-    """启动 Harness 前清空它的日志，只跟随这次启动之后的内容，也不留旧字幕。"""
+def reset_log(path: str) -> int:
+    """启动 Harness 前清空它的日志，只跟随这次启动之后的内容，也不留旧字幕。返回文件的 inode。"""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
         # 已有的文件保留原来的权限，这里收紧：日志里有口播文字。
         os.fchmod(fd, 0o600)
+        return os.fstat(fd).st_ino
     finally:
         os.close(fd)
 
 
-def remove_log(path: str) -> None:
-    """退出时删除这次的 Harness 日志（里面有口播文字）。只删普通文件，不跟随链接。"""
+def remove_log(path: str, inode: int | None = None) -> None:
+    """删除 Harness 日志（里面有口播文字）。只删普通文件，不跟随链接。
+
+    给了 inode 时只删这一个文件：同名的新文件（别的实例建的）不动。
+    """
     try:
         info = os.lstat(path)
     except OSError:
         return
-    if stat.S_ISREG(info.st_mode):
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+    if not stat.S_ISREG(info.st_mode) or (inode is not None and info.st_ino != inode):
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 class LogFollower:

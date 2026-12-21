@@ -133,6 +133,7 @@ class StatusMonitor:
     def refresh(self) -> None:
         deadline = time.monotonic() + self.client.config.timeout_seconds
         try:
+            seq = self.client.next_read()
             found = self.client.read_session(deadline)
             ended = state = None
             with self._lock:
@@ -159,7 +160,7 @@ class StatusMonitor:
                     self._ended = {**ended, "ended_at": now}
                 return
             view = self._remember(state, found[1])
-            self.client.observe(state)
+            self.client.observe(state, seq)
             self._view = view
             if view.state.status in {"completed", "forced_stopped"}:
                 self._ended = {**self._summary(view), "ended_at": now}

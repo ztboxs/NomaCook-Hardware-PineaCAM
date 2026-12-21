@@ -13,6 +13,8 @@ from .bridge import BridgeLink
 from .controller import Controller
 from .harness import Busy, Harness, Notice, Paths, preflight
 from .logs import LogFollower, remove_log
+from .home import Home
+from .owner import OwnerRecord, recover
 from .screens import draw
 
 FRAME = 0.5  # 没有变化时每 0.5 秒重画一次（计时每秒变）
@@ -30,6 +32,7 @@ class App:
         *,
         harness: Harness | None = None,
         link: BridgeLink | None = None,
+        home: Home | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -37,9 +40,11 @@ class App:
         self.paths = paths or Paths()
         self.harness = harness or Harness(self.paths)
         self.link = link or BridgeLink()
+        self.home = home or Home()
         self.clock = clock
         self.sleep = sleep
         self.busy = Busy(self.paths.busy)
+        self.owner = OwnerRecord(self.paths)
         self.controller = Controller(clock())
         self.follower = LogFollower(self.paths.log)
         self.pressed = False
@@ -65,6 +70,7 @@ class App:
         self.follower = LogFollower(self.paths.log)
         self.harness_started = True
         self.harness.start()
+        self.owner.update(log_inode=self.harness.log_inode, **self.harness.record())
         deadline = self.clock() + CAMERA_WAIT
         while self.clock() < deadline and not self._should_exit():
             lines = self.follower.lines()
@@ -101,7 +107,10 @@ class App:
         self._apply(self.follower.lines())
         code = self.harness.exited()
         if code is not None and controller.harness_exit is None:
-            controller.harness_exited(code)
+            controller.harness_exited(code, self.harness.clean)
+            if not self.harness.clean:
+                # 记下没收干净的进程：本应用之后被强杀时，下次启动的恢复会接手。
+                self.owner.update(**self.harness.record())
             self.dirty = True
         while not self.link.results.empty():
             op, result = self.link.results.get_nowait()
@@ -136,7 +145,11 @@ class App:
 
     def _restart(self) -> None:
         """重启前和第一次打开一样重新检查：别的 Harness、绑定、配置，以及 busy 仍是自己的。"""
-        self.harness.stop()
+        if not self.harness.stop():
+            self.owner.update(**self.harness.record())
+            self.controller.harness_exited(self.controller.harness_exit or 0, False)
+            self.dirty = True
+            return
         try:
             preflight(self.paths)
             if not self.busy.owned():
@@ -153,8 +166,11 @@ class App:
     def run(self) -> None:
         try:
             try:
+                recover(self.paths, self.harness.term_wait, self.harness.GONE_WAIT)
                 preflight(self.paths)
-                self.busy.claim()
+                self._claim()
+                # 启动 Harness 之前先脱离首页服务，否则 Harness 杀首页时 systemd 会把本应用一起清掉。
+                self.home.leave_launcher()
             except Notice as notice:
                 self._notice(notice)
                 return
@@ -168,17 +184,47 @@ class App:
         finally:
             self._shutdown()
 
+    def _claim(self) -> None:
+        """先写运行记录，再占 busy：被强杀在两步之间也能核实。占不到就删掉自己的记录。"""
+        self.owner.write(self.busy.pid)
+        try:
+            self.busy.claim()
+        except Notice:
+            self.owner.remove()
+            raise
+        if self.busy.skipped:
+            self.owner.update(busy=None)
+
     def _shutdown(self) -> None:
-        """每一项各自收尾：前一项出错也照样停 Harness、归还自己的 busy、关屏幕和触摸、删日志。"""
-        steps = [self.link.stop, self.harness.stop, self.busy.release, self.device.close]
-        if self.harness_started:
-            steps.append(lambda: remove_log(self.paths.log))
-        errors = []
-        for step in steps:
+        """收尾。每一项各自执行，前一项出错不影响后面。
+
+        先停 Harness、关屏幕和触摸、删这次的日志（这时仍持有 busy，别的实例起不来）；
+        Harness 和它留下的进程都收干净了，才核对归属并归还 busy、删运行记录。
+        没收干净（或停的时候出错）就留着 busy 和记录，屏幕上已经如实提示，下次启动的恢复接手。
+        """
+        errors: list[Exception] = []
+
+        def attempt(step) -> bool:  # noqa: ANN001
             try:
                 step()
+                return True
             except Exception as exc:
                 errors.append(exc)
+                return False
+
+        attempt(self.link.stop)
+        clean = [False]
+        attempt(lambda: clean.__setitem__(0, self.harness.stop()))
+        attempt(self.device.close)
+        if self.harness_started:
+            attempt(lambda: remove_log(self.paths.log, self.harness.log_inode))
+        if clean[0]:
+            attempt(self.busy.release)
+            attempt(self.owner.remove)
+        else:
+            attempt(lambda: self.owner.update(**self.harness.record()))
+        # 最后把首页拉回来（本次杀过它，或它不在运行）。后台执行，不等。
+        attempt(self.home.restore)
         if errors:
             raise errors[0]
 

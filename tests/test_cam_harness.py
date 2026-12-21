@@ -42,7 +42,7 @@ FAKE_HARNESS = textwrap.dedent(
     def line(text):
         with open(log, "a", encoding="utf-8") as f:
             f.write(text + "\\n")
-    if mode == "stubborn":
+    if mode in ("stubborn", "stubborn_helper"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     line("12:00:00 INFO o5.session: 连接 wss://example.invalid（mode=omni）")
     line("12:00:01 INFO o5.camera: feeder_camera 子进程已启动：640x480")
@@ -55,7 +55,16 @@ FAKE_HARNESS = textwrap.dedent(
         helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         with open("helper.pid", "w") as f:
             f.write(str(helper.pid))
+        time.sleep(0.5)  # 给测试一点时间把辅助进程写进模拟的 /proc
         sys.exit(1)
+    if mode == "stubborn_helper":
+        # 不理 SIGTERM，还带一个同样不理 SIGTERM 的辅助进程。
+        import subprocess
+        helper = subprocess.Popen(
+            [sys.executable, "-c", "import signal, time; signal.signal(15, signal.SIG_IGN); time.sleep(60)"]
+        )
+        with open("helper.pid", "w") as f:
+            f.write(str(helper.pid))
     while True:
         time.sleep(0.05)
     """
@@ -63,13 +72,22 @@ FAKE_HARNESS = textwrap.dedent(
 
 
 def write_proc(
-    proc: Path, pid: int, comm: str, ppid: int, start: int, argv0: str = "", group: int = 0, session: int = 0
+    proc: Path,
+    pid: int,
+    comm: str,
+    ppid: int,
+    start: int,
+    argv0: str = "",
+    group: int = 0,
+    session: int = 0,
+    cmdline: list[str] | None = None,
 ) -> None:
     """模拟 /proc/<pid>：stat 里进程名之后依次是状态、父进程、进程组、会话，第 20 个是启动时间。"""
     folder = proc / str(pid)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "comm").write_text(comm + "\n")
-    (folder / "cmdline").write_bytes((argv0 or comm).encode() + b"\0--headless\0")
+    args = cmdline or [argv0 or comm, "--headless"]
+    (folder / "cmdline").write_bytes("\0".join(args).encode() + b"\0")
     fields = ["S", str(ppid), str(group), str(session)] + ["0"] * 15 + [str(start)] + ["0"] * 5
     (folder / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields))
 
@@ -96,8 +114,23 @@ class Fixture(unittest.TestCase):
             log=str(base / "o5.log"),
             busy=str(base / "modelbest" / "run" / "busy"),
             binding=str(base / "binding.json"),
+            owner=str(base / "owner.json"),
             proc=str(base / "proc"),
         )
+        # 本测试进程就是“页面”：写进模拟的 /proc，运行记录里才有可核实的启动时间。
+        write_proc(base / "proc", os.getpid(), "python3", os.getppid(), 4242,
+                   group=os.getpgid(0), session=os.getsid(0))
+        boot = base / "proc" / "sys" / "kernel" / "random"
+        boot.mkdir(parents=True)
+        (boot / "boot_id").write_text("boot-a\n")
+
+    def live(self) -> int:
+        """一个真实在运行的进程号（模拟别人的程序），测试结束时收掉。"""
+        import subprocess
+
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
+        return sleeper.pid
 
     def mode(self, value: str) -> None:
         (Path(self.paths.app_dir) / "mode").write_text(value)
@@ -108,16 +141,23 @@ class PreflightTest(Fixture):
         preflight(self.paths)
 
     def test_running_harness_blocks_without_killing(self) -> None:
-        write_proc(self.base / "proc", 812, "o5-harness-rs", 1, 100)
+        other = self.live()
+        write_proc(self.base / "proc", other, "o5-harness-rs", 1, 100)
         with self.assertRaises(Notice) as caught:
             preflight(self.paths)
         self.assertEqual(caught.exception.title, "请先退出 O5 Harness")
-        self.assertTrue((self.base / "proc" / "812").exists())
+        os.kill(other, 0)  # 还活着
 
     def test_running_harness_found_by_path(self) -> None:
-        write_proc(self.base / "proc", 9, "o5-harness", 1, 1, "/maixapp/x/o5-harness-rs")
-        write_proc(self.base / "proc", 10, "python3", 1, 1)
-        self.assertEqual(harness_pids(str(self.base / "proc")), [9])
+        harness, other = self.live(), self.live()
+        write_proc(self.base / "proc", harness, "o5-harness", 1, 1, "/maixapp/x/o5-harness-rs")
+        write_proc(self.base / "proc", other, "python3", 1, 1)
+        self.assertEqual(harness_pids(str(self.base / "proc")), [harness])
+
+    def test_exited_harness_is_not_running(self) -> None:
+        # 进程号没人用了（或是僵尸）：不算有别的 Harness 在运行。
+        write_proc(self.base / "proc", 999_201, "o5-harness-rs", 1, 100)
+        self.assertEqual(harness_pids(str(self.base / "proc")), [])
 
     def test_missing_binding(self) -> None:
         (self.base / "binding.json").unlink()
@@ -533,10 +573,11 @@ class RunnerTest(Fixture):
 
     def test_restart_checks_other_harness_again(self) -> None:
         proc = self.base / "proc"
-        app, device = self.crash_then_restart(lambda: write_proc(proc, 812, "o5-harness-rs", 1, 100))
+        other = self.live()
+        app, device = self.crash_then_restart(lambda: write_proc(proc, other, "o5-harness-rs", 1, 100))
         self.assertEqual(self.starts(), 1)
         self.assertTrue(any("请先退出 O5 Harness" in c.all_text() for c in device.canvases))
-        self.assertTrue((proc / "812").exists())
+        os.kill(other, 0)  # 别人的 Harness 没被动
         self.assertFalse(Path(self.paths.busy).exists())
 
     def test_restart_checks_busy_is_still_ours(self) -> None:
@@ -569,7 +610,9 @@ class RunnerTest(Fixture):
         app.harness.stop = broken_stop  # type: ignore[method-assign]
         with self.assertRaises(RuntimeError):
             app.run()
-        self.assertFalse(Path(self.paths.busy).exists())
+        # 停 Harness 出错：不知道收没收干净，busy 和运行记录留给下次启动的恢复；其余照样收尾。
+        self.assertTrue(Path(self.paths.busy).exists())
+        self.assertTrue(Path(self.paths.owner).exists())
         self.assertFalse(device.is_open)
         self.assertTrue(link.stopped)
         self.assertFalse(Path(self.paths.log).exists())
@@ -605,11 +648,11 @@ class SignalTest(Fixture):
         real_stop = app.harness.stop
         process: list = []
 
-        def stop() -> None:
+        def stop() -> bool:
             process.append(app.harness.process)
             for delay in (0.2, 0.4):
                 threading.Timer(delay, os.kill, (os.getpid(), signal.SIGTERM)).start()
-            real_stop()
+            return real_stop()
 
         app.harness.stop = stop  # type: ignore[method-assign]
         app.run()

@@ -388,6 +388,51 @@ class TouchTest(StatusCase):
         self.assertTrue(self.call("submit_step_confirmation", context_ref=voice)["accepted"])
         self.assertEqual(self.backend.session.step, 1)
 
+    def held_poll(self) -> tuple[threading.Thread, threading.Event]:
+        """后台拉取已经读到旧状态，但晚一点才登记（读取和登记之间被别的线程插队）。"""
+        client = self.service.client
+        real = client.read_session
+        release, read = threading.Event(), threading.Event()
+
+        def slow(deadline: float):  # noqa: ANN202
+            found = real(deadline)
+            read.set()
+            release.wait(5)
+            return found
+
+        client.read_session = slow  # type: ignore[method-assign]
+        worker = threading.Thread(target=self.monitor.refresh)
+        worker.start()
+        self.assertTrue(read.wait(5))
+        return worker, release
+
+    def test_late_poll_of_older_generation_keeps_voice_ref(self) -> None:
+        self.status()
+        worker, release = self.held_poll()
+        self.backend.session.phone_pause_resume()
+        self.service.client.read_session = type(self.service.client).read_session.__get__(self.service.client)  # type: ignore[method-assign]
+        voice = self.ref()  # 语音读到继续之后的新一代引用
+        release.set()
+        worker.join()
+        result = self.touch("confirm", self.monitor.status()["session"]["view_ref"])
+        self.assertFalse(result["ok"])
+        self.assertIn("做菜刚刚继续过", result["message"])
+        self.assertEqual(self.actions("confirm_stage"), [])
+        self.assertTrue(self.call("submit_step_confirmation", context_ref=voice)["accepted"])
+
+    def test_late_poll_of_older_session_keeps_voice_ref(self) -> None:
+        self.status()
+        worker, release = self.held_poll()
+        self.backend.session = Session()
+        self.service.client.read_session = type(self.service.client).read_session.__get__(self.service.client)  # type: ignore[method-assign]
+        voice = self.ref()
+        release.set()
+        worker.join()
+        result = self.touch("confirm", self.monitor.status()["session"]["view_ref"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.actions("confirm_stage"), [])
+        self.assertTrue(self.call("pause_cooking", context_ref=voice)["accepted"])
+
     def test_stale_view_of_older_session_keeps_voice_ref(self) -> None:
         old = self.status()["session"]["view_ref"]
         self.backend.session = Session()

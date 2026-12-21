@@ -23,6 +23,7 @@ TOAST_FAIL = 7.0
 EXIT_CONFIRM = 3.0
 # 按下后一直没有结果时，按钮恢复可点（Bridge 每个动作最长 12 秒）。
 PENDING_LIMIT = 16.0
+UNKNOWN_TEXT = "没有等到结果，不确定有没有生效，请看手机上的步骤。"
 READ_TOOLS = {"get_cooking_context"}
 
 
@@ -42,6 +43,8 @@ class Controller:
         self.bridge_failed_since: float | None = None
         self.notice: tuple[str, str] | None = None
         self.harness_exit: int | None = None
+        # Harness 退出后它留下的进程是否都收干净了。没收干净时不能重启。
+        self.harness_clean = True
         self.restart_used = False
         self.toast: tuple[str, bool, float] | None = None
         # 正在等结果的那一笔：按钮名给屏幕显示，编号用来认领结果。
@@ -59,8 +62,9 @@ class Controller:
     def update_status(self, status: dict[str, Any] | None, fetched_at: float, failed_since: float | None) -> None:
         self.status, self.fetched_at, self.bridge_failed_since = status, fetched_at, failed_since
 
-    def harness_exited(self, code: int) -> None:
+    def harness_exited(self, code: int, clean: bool = True) -> None:
         self.harness_exit = code
+        self.harness_clean = clean
         self.pending = ""
 
     def harness_restarted(self) -> None:
@@ -68,8 +72,15 @@ class Controller:
         self.restart_used = True
         self.voice = Voice()
 
+    def _expire(self, now: float) -> None:
+        """等结果超过 PENDING_LIMIT：结算和画屏用同一个截止时间，超时就明说结果未知。"""
+        if self.pending and now - self.pending_since > PENDING_LIMIT:
+            self.pending = ""
+            self.toast = (UNKNOWN_TEXT, False, now + TOAST_FAIL)
+
     def touch_result(self, op: int, result: dict[str, Any], now: float) -> None:
-        """只结算正在等的那一笔。重启语音、等太久之后才回来的旧结果直接丢弃。"""
+        """只结算正在等的那一笔。重启语音、超时之后才回来的旧结果直接丢弃。"""
+        self._expire(now)
         if not self.pending or op != self.pending_op:
             return
         self.pending = ""
@@ -119,13 +130,15 @@ class Controller:
         return Line("在听", GREEN)
 
     def page(self, now: float) -> Page:
-        if self.pending and now - self.pending_since > PENDING_LIMIT:
-            self.pending = ""
+        self._expire(now)
         armed = now < self.exit_armed_until
         if self.notice is not None:
             return Page("notice", heading=self.notice[0], detail=self.notice[1], exit_armed=armed)
         if self.harness_exit is not None:
-            if self.restart_used:
+            if not self.harness_clean:
+                detail = "后台还有语音程序没退出，不能重启。请退出 NomaCook，等一会儿再打开；还不行就重启设备。"
+                buttons = []
+            elif self.restart_used:
                 detail = "已经重启过一次。请退出后重新打开 NomaCook，或在手机上继续。"
                 buttons: list[str] = []
             else:
@@ -207,7 +220,7 @@ class Controller:
             if button.name == "exit":
                 return self._exit(now)
             if button.name == "restart":
-                if self.harness_exit is None or self.restart_used:
+                if self.harness_exit is None or self.restart_used or not self.harness_clean:
                     return None
                 return ("restart",)
             if self.pending:

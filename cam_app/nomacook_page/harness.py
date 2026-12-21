@@ -12,6 +12,8 @@ from pathlib import Path
 
 from .logs import reset_log
 
+LAUNCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launch.py")
+
 NAME = "o5-harness-rs"
 
 
@@ -23,6 +25,9 @@ class Paths:
     busy: str = "/maixapp/modelbest/run/busy"
     # 预装 map_demos/binding.py 的默认位置。只检查是否存在，不读内容。
     binding: str = "/root/.config/modelbest/binding.json"
+    # 只属于 NomaCook 的运行记录：页面和 Harness 的进程号、启动时间，用来在下次启动时核实 busy 归属。
+    # 不放在 OTA 管理的 /maixapp/modelbest/ 下（那里只写 busy）。
+    owner: str = "/root/nomacook_cam_owner.json"
     proc: str = "/proc"
 
     @property
@@ -67,7 +72,8 @@ def harness_pids(proc: str = "/proc") -> list[int]:
     for pid in _pids(proc):
         comm = _read(f"{proc}/{pid}/comm").strip()
         argv0 = _read(f"{proc}/{pid}/cmdline").split("\0", 1)[0]
-        if comm == NAME or os.path.basename(argv0) == NAME:
+        if (comm == NAME or os.path.basename(argv0) == NAME) and running(proc, pid, process_identity(proc, pid)):
+            # 已退出（僵尸）或刚消失的不算在运行。
             found.append(pid)
     return sorted(found)
 
@@ -115,14 +121,54 @@ def group_members(proc: str, leader: int) -> list[tuple[int, str]]:
     return found
 
 
-def _die_with_parent() -> None:
-    """Linux：本应用意外被杀时，内核给 Harness 发 SIGTERM，不留下没人管的 Harness。"""
-    try:
-        import ctypes
+def boot_id(proc: str) -> str:
+    """本次开机的编号。换了一次开机，旧记录里的进程号和启动时间就都不算数。"""
+    return _read(f"{proc}/sys/kernel/random/boot_id").strip()
 
-        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
-    except Exception:
-        pass
+
+def uses_our_config(proc: str, pid: int, config: str) -> bool:
+    """命令行带 --config <NomaCook 专用配置> 的进程。首页 O5 Harness 用的是 /root/o5_config.json。"""
+    args = _read(f"{proc}/{pid}/cmdline").split("\0")
+    return any(args[i] == "--config" and args[i + 1] == config for i in range(len(args) - 1)) or (
+        f"--config={config}" in args
+    )
+
+
+def running(proc: str, pid: int, identity: str | None) -> bool:
+    """进程号还是那个进程（启动时间一致，没有退出成僵尸）且还在。"""
+    if identity is None or process_identity(proc, pid) != identity:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def terminate(proc: str, targets: dict[int, str], term_wait: float, kill_wait: float) -> dict[int, str]:
+    """先 SIGTERM，term_wait 秒后仍在再 SIGKILL，再等 kill_wait 秒。返回仍然活着的进程。
+
+    只给启动时间仍然一致的进程发信号。
+    """
+    alive = {pid: identity for pid, identity in targets.items() if running(proc, pid, identity)}
+    for sig, wait in ((signal.SIGTERM, term_wait), (signal.SIGKILL, kill_wait)):
+        for pid, identity in list(alive.items()):
+            if process_identity(proc, pid) == identity:
+                try:
+                    os.kill(pid, sig)
+                except OSError:
+                    pass
+        deadline = time.monotonic() + wait
+        while alive:
+            alive = {pid: identity for pid, identity in alive.items() if running(proc, pid, identity)}
+            if not alive or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        if not alive:
+            break
+    return alive
 
 
 def preflight(paths: Paths) -> None:
@@ -190,10 +236,21 @@ class Harness:
     TRACK_EVERY = 1.0
     GONE_WAIT = 2.0
 
-    def __init__(self, paths: Paths, popen=subprocess.Popen, term_wait: float = 5.0) -> None:
+    def __init__(
+        self,
+        paths: Paths,
+        popen=subprocess.Popen,
+        term_wait: float = 5.0,
+        guard: bool | None = None,
+    ) -> None:
         self.paths = paths
         self.popen = popen
         self.term_wait = term_wait
+        # Linux 上经 launch.py 启动，设父进程死亡信号。
+        self.guard = sys.platform.startswith("linux") if guard is None else guard
+        # 清理后仍然活着的进程（进程号 → 启动时间）。不为空时不能重启，也不能让出 busy。
+        self.survivors: dict[int, str] = {}
+        self.log_inode: int | None = None
         self.process: subprocess.Popen | None = None
         self.stopping = False
         self.code: int | None = None
@@ -211,22 +268,30 @@ class Harness:
             self.paths.log,
         ]
 
+    @property
+    def clean(self) -> bool:
+        """上一次清理是否把它留下的进程都收干净了。"""
+        return not self.survivors
+
     def start(self) -> None:
-        reset_log(self.paths.log)
+        if self.survivors:
+            raise Notice("上次的语音程序还没退出", "请退出 NomaCook，等一会儿再打开；还不行就重启设备。")
+        self.log_inode = reset_log(self.paths.log)
         self.stopping = False
         self.code = None
         self.owned = {}
+        argv = self.command()
+        if self.guard:
+            argv = [sys.executable, "-I", LAUNCHER, str(os.getpid()), *argv]
         # 必须在程序目录启动：Harness 每次连接调用同目录的 map_sign.py 签名。
-        options = {"preexec_fn": _die_with_parent} if sys.platform.startswith("linux") else {}
         self.process = self.popen(
-            self.command(),
+            argv,
             cwd=self.paths.app_dir,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
             start_new_session=True,
-            **options,
         )
         self.identity = _start_time(self.paths.proc, self.process.pid)
         self._next_track = 0.0
@@ -270,22 +335,29 @@ class Harness:
         targets.pop(process.pid, None)
         return targets
 
-    def _cleanup(self) -> None:
-        """SIGKILL Harness 留下的进程，等它们真正退出。"""
+    def _cleanup(self) -> bool:
+        """SIGKILL Harness 留下的进程，等它们真正退出。
+
+        到时还活着的进程（信号发不出去、退出慢）记在 survivors 里，不当成已经清完。
+        """
         proc = self.paths.proc
-        alive = {pid: identity for pid, identity in self._targets().items()
-                 if process_identity(proc, pid) == identity}
-        for pid in alive:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+        targets = {**self._targets(), **self.survivors}
+        alive = {pid: identity for pid, identity in targets.items() if running(proc, pid, identity)}
+        for pid, identity in alive.items():
+            if process_identity(proc, pid) == identity:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
         deadline = time.monotonic() + self.GONE_WAIT
-        while alive and time.monotonic() < deadline:
-            alive = {pid: identity for pid, identity in alive.items() if _running(proc, pid, identity)}
-            if alive:
-                time.sleep(0.05)
-        self.owned = {}
+        while alive:
+            alive = {pid: identity for pid, identity in alive.items() if running(proc, pid, identity)}
+            if not alive or time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        self.survivors = dict(alive)
+        self.owned = dict(alive)
+        return not alive
 
     # 退出
 
@@ -332,11 +404,16 @@ class Harness:
         self.code = self.process.returncode if self.process.returncode is not None else status
         return self.code
 
-    def stop(self) -> None:
-        """先 SIGTERM，等 term_wait 秒仍在再 SIGKILL；再清掉它留下的进程，最后回收。"""
+    def stop(self) -> bool:
+        """先 SIGTERM，等 term_wait 秒仍在再 SIGKILL；再清掉它留下的进程，最后回收。
+
+        返回是否全部收干净。没收干净时保留进程句柄和 survivors，不当成已停。
+        """
         process = self.process
         if process is None:
-            return
+            if self.survivors:
+                self._retry()
+            return self.clean
         self.track()
         self.stopping = True
         if self._status() is None:
@@ -354,17 +431,22 @@ class Harness:
         try:
             process.wait(self.GONE_WAIT)
         except subprocess.TimeoutExpired:
-            pass
+            # 根进程 SIGKILL 后仍没退出：保留句柄和身份，交给下一次清理或下次启动的恢复。
+            if self.identity is not None:
+                self.survivors[process.pid] = self.identity
+            return False
         self.process = None
+        return self.clean
 
+    def _retry(self) -> None:
+        proc = self.paths.proc
+        self.survivors = terminate(proc, self.survivors, 0.0, self.GONE_WAIT)
+        self.owned = dict(self.survivors)
 
-def _running(proc: str, pid: int, identity: str) -> bool:
-    if process_identity(proc, pid) != identity:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True
-    return True
+    def record(self) -> dict:
+        """写进运行记录的 Harness 身份和没收干净的进程。"""
+        process = self.process
+        return {
+            "harness": [process.pid, self.identity] if process is not None and self.identity else None,
+            "survivors": sorted([pid, identity] for pid, identity in self.survivors.items()),
+        }

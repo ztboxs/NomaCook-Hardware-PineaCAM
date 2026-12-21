@@ -325,8 +325,9 @@ class TapTest(unittest.TestCase):
         first = self.tap(c, "confirm")[3]
         c.page(NOW + 20)  # 等太久，按钮恢复可点
         self.assertEqual(c.pending, "")
+        self.assertEqual(c.toast[:2], ("没有等到结果，不确定有没有生效，请看手机上的步骤。", False))
         c.touch_result(first, {"ok": True, "accepted": True, "message": "已确认当前步骤。"}, NOW + 21)
-        self.assertIsNone(c.toast)
+        self.assertEqual(c.toast[:2], ("没有等到结果，不确定有没有生效，请看手机上的步骤。", False))
 
     def test_restart_once(self) -> None:
         c = make()

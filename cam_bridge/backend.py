@@ -118,8 +118,11 @@ class BackendClient:
         self.config = config
         self._lock = threading.Lock()
         self._contexts: OrderedDict[str, ContextState] = OrderedDict()
-        # 最近从 Backend 读到的 (会话, 会话代数)，语音读取和后台拉取都会更新。
+        # 最近从 Backend 读到的 (会话, 会话代数) 和读取序号，语音读取和后台拉取都会更新。
+        # 同一会话的代数只增不减；换会话时按读取开始的先后，晚到的旧读取不覆盖。
         self._latest_key: tuple[str, int] | None = None
+        self._latest_seq = 0
+        self._seq = 0
         self._unknown_action: UnknownAction | None = None
         self._flights: dict[str, Flight] = {}
         self._observation_lock = threading.Lock()
@@ -361,14 +364,41 @@ class BackendClient:
 
     # 引用
 
-    def observe(self, state: ContextState) -> None:
+    def next_read(self) -> int:
+        """读取开始前取一个序号，读完登记时用来判断先后。"""
+        with self._lock:
+            self._seq += 1
+            return self._seq
+
+    def observe(self, state: ContextState, seq: int) -> None:
         """后台拉取读到的会话和代数。只用来判断屏幕点按时显示的状态是否已经过时。"""
         with self._lock:
-            self._latest_key = state.session_key
+            self._note(state.session_key, seq)
 
-    def _remember(self, state: ContextState) -> None:
+    def _note(self, key: tuple[str, int], seq: int) -> bool:
+        """登记读到的 (会话, 代数)。比已知的旧（同会话代数更小，或换会话但读得更早）时返回 False。调用方持锁。"""
+        latest = self._latest_key
+        if latest is not None:
+            if key[0] == latest[0]:
+                if key[1] < latest[1]:
+                    return False
+            elif seq < self._latest_seq:
+                return False
+        self._latest_key = key
+        self._latest_seq = max(seq, self._latest_seq)
+        return True
+
+    def _remember(self, state: ContextState, seq: int | None = None) -> None:
         with self._lock:
-            self._latest_key = state.session_key
+            if seq is None:
+                self._seq += 1
+                seq = self._seq
+            if not self._note(state.session_key, seq):
+                # 晚到的旧状态：只登记它自己的引用（之后按冲突如实处理），不清掉更新的引用。
+                self._contexts[state.context_ref] = state
+                while len(self._contexts) > MAX_CONTEXTS:
+                    self._contexts.popitem(last=False)
+                return
             for ref, old in list(self._contexts.items()):
                 if old.session_key != state.session_key:
                     del self._contexts[ref]
@@ -413,6 +443,7 @@ class BackendClient:
 
     def context(self) -> dict[str, Any]:
         deadline = time.monotonic() + self.config.timeout_seconds
+        seq = self.next_read()
         found = self.read_session(deadline)
         with self._lock:
             unknown = self._unknown_action
@@ -438,7 +469,7 @@ class BackendClient:
             self._add_previous_action(result, unknown, state)
             if not self._fit(result, short["speech"]):
                 self._truncate(result, unknown, state)
-            self._remember(state)
+            self._remember(state, seq)
         with self._lock:
             if self._unknown_action is unknown:
                 self._unknown_action = None
@@ -498,16 +529,19 @@ class BackendClient:
         同一代里的计时到点仍按冲突规则重新提交一次。
         """
         label = ACTIONS[TOUCH_TOOLS[button]][2]
-        with self._lock:
-            latest = self._latest_key
-        if latest is not None and latest != view.session_key:
-            same = latest[0] == view.session_id
-            reason = "做菜刚刚继续过" if same else "做菜会话已经变了"
-            text = f"这次{label}没有提交，{reason}。屏幕已经更新，请看清后再点。"
-            raise BridgeError(STALE if same else "VIEW_STALE", text, 409, extra={"speech": text})
-        deadline = time.monotonic() + self.config.timeout_seconds
         state = replace(view, context_ref=f"ctx-{uuid.uuid4()}", used_by="")
-        self._remember(state)
+        with self._lock:
+            # 核对和登记在同一把锁里：中间不会插进语音的新读取。
+            latest = self._latest_key
+            if latest is not None and latest != view.session_key:
+                same = latest[0] == view.session_id
+                reason = "做菜刚刚继续过" if same else "做菜会话已经变了"
+                text = f"这次{label}没有提交，{reason}。屏幕已经更新，请看清后再点。"
+                raise BridgeError(STALE if same else "VIEW_STALE", text, 409, extra={"speech": text})
+            self._contexts[state.context_ref] = state
+            while len(self._contexts) > MAX_CONTEXTS:
+                self._contexts.popitem(last=False)
+        deadline = time.monotonic() + self.config.timeout_seconds
         return self._act(
             TOUCH_TOOLS[button],
             {"context_ref": state.context_ref},
