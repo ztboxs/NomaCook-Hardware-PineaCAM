@@ -118,6 +118,7 @@ class Fixture(unittest.TestCase):
             owner=str(base / "owner.json"),
             lock=str(base / "nomacook.lock"),
             proc=str(base / "proc"),
+            preview=str(base / "preview.rgb"),
         )
         # 本测试进程就是“页面”：写进模拟的 /proc，运行记录里才有可核实的启动时间。
         write_proc(base / "proc", os.getpid(), "python3", os.getppid(), 4242,
@@ -393,6 +394,8 @@ class FakeDevice:
         self.events: list[str] = []
         # 显示相关的完整顺序：open、frame（普通一帧）、black（纯黑一帧）、close。
         self.trace: list[str] = []
+        # 推到底层（取景画面层）的内容：画面序号，或没有画面时的底色。
+        self.bases: list[object] = []
 
     def open(self) -> None:
         self.is_open = True
@@ -425,6 +428,9 @@ class FakeDevice:
         canvas = RecordingCanvas()
         self.canvases.append(canvas)
         return canvas
+
+    def show_base(self, frame, color=(52, 54, 77)) -> None:  # noqa: ANN001
+        self.bases.append(frame.seq if frame is not None else color)
 
     def show(self, canvas: RecordingCanvas) -> None:
         self.shown += 1

@@ -1,0 +1,299 @@
+"""摄像头转发 feeder 和取景画面文件：逐字节转发、参数透传、原子写、各种退出时的清理、页面读取。"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CAM = ROOT / "cam_app"
+sys.path.insert(0, str(CAM))
+
+from nomacook_page import feeder, preview  # noqa: E402
+
+W, H = 8, 6
+SIZE = W * H * 3
+
+# 假的官方 feeder：记下参数和进程号，按 FAKE_MODE 输出帧后退出或一直输出。
+FAKE = textwrap.dedent(
+    """
+    import json, os, struct, sys, time
+    with open(os.environ["FAKE_ARGS"], "w") as f:
+        json.dump({"argv": sys.argv[1:], "pid": os.getpid()}, f)
+    out = os.fdopen(1, "wb", buffering=0)
+    size = int(os.environ["FAKE_SIZE"])
+    mode = os.environ["FAKE_MODE"]
+    n = 0
+    while True:
+        data = bytes((n * 7 + i) % 256 for i in range(size))
+        out.write(struct.pack("<I", size) + data)
+        n += 1
+        if mode == "exit" and n == 7:
+            out.write(struct.pack("<I", 10) + b"x" * 10)  # 长度不符的帧也原样转发
+            out.write(b"\\x05\\x00")  # 半个头
+            sys.exit(int(os.environ.get("FAKE_CODE", "0")))
+        if mode == "forever":
+            time.sleep(0.01)
+    """
+)
+
+RUN = (
+    "import os, sys; sys.path.insert(0, os.environ['CAM']); from nomacook_page import feeder; "
+    "sys.exit(feeder.main(sys.argv[1:], official=os.environ['FAKE_OFFICIAL'], path=os.environ['FAKE_PREVIEW']))"
+)
+
+
+def expected_stream(frames: int = 7) -> bytes:
+    out = b""
+    for n in range(frames):
+        out += struct.pack("<I", SIZE) + bytes((n * 7 + i) % 256 for i in range(SIZE))
+    return out + struct.pack("<I", 10) + b"x" * 10 + b"\x05\x00"
+
+
+def gone(pid: int, wait: float = 5.0) -> bool:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class FeederProcessTest(unittest.TestCase):
+    """真实子进程：Harness 一侧用管道读本 feeder 的输出。"""
+
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        base = Path(self.dir.name)
+        (base / "fake_feeder_camera.py").write_text(FAKE)
+        self.args = base / "args.json"
+        self.preview = str(base / "nomacook_preview.rgb")
+        self.env = {
+            **os.environ,
+            "CAM": str(CAM),
+            "FAKE_OFFICIAL": str(base / "fake_feeder_camera.py"),
+            "FAKE_PREVIEW": self.preview,
+            "FAKE_ARGS": str(self.args),
+            "FAKE_SIZE": str(SIZE),
+        }
+
+    def start(self, mode: str, *argv: str, **env: str) -> subprocess.Popen:
+        process = subprocess.Popen(
+            [sys.executable, "-c", RUN, *argv],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            env={**self.env, "FAKE_MODE": mode, **env},
+        )
+        self.addCleanup(self._reap, process)
+        return process
+
+    @staticmethod
+    def _reap(process: subprocess.Popen) -> None:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        if process.stdout:
+            process.stdout.close()
+
+    def child_pid(self) -> int:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                return json.loads(self.args.read_text())["pid"]
+            except (OSError, ValueError):
+                time.sleep(0.02)
+        self.fail("fake feeder did not start")
+
+    def wait_preview(self) -> None:
+        deadline = time.monotonic() + 5
+        while not os.path.exists(self.preview):
+            self.assertLess(time.monotonic(), deadline, "no preview written")
+            time.sleep(0.02)
+
+    def test_forwards_byte_for_byte_and_passes_arguments(self) -> None:
+        process = self.start("exit", str(W), str(H), "--fps", "15", "--hmirror")
+        out, _ = process.communicate(timeout=20)
+        self.assertEqual(out, expected_stream())
+        self.assertEqual(json.loads(self.args.read_text())["argv"], [str(W), str(H), "--fps", "15", "--hmirror"])
+        self.assertEqual(process.returncode, 0)
+        self.assertFalse(os.path.exists(self.preview))  # 官方 feeder 退出：跟着退出并删掉取景画面
+        self.assertFalse([name for name in os.listdir(self.dir.name) if name.endswith(".tmp")])
+
+    def test_official_failure_is_passed_on(self) -> None:
+        process = self.start("exit", str(W), str(H), FAKE_CODE="3")
+        out, _ = process.communicate(timeout=20)
+        self.assertEqual(out, expected_stream())
+        self.assertEqual(process.returncode, 1)
+
+    def test_harness_closing_pipe_stops_both(self) -> None:
+        process = self.start("forever", str(W), str(H))
+        pid = self.child_pid()
+        self.wait_preview()
+        process.stdout.read(SIZE)
+        process.stdout.close()  # Harness 停 feeder 前先关了读端
+        self.assertEqual(process.wait(timeout=10), 0)
+        self.assertTrue(gone(pid), "official feeder left running")
+        self.assertFalse(os.path.exists(self.preview))
+
+    def test_sigterm_stops_both(self) -> None:
+        process = self.start("forever", str(W), str(H))
+        pid = self.child_pid()
+        self.wait_preview()
+        process.send_signal(signal.SIGTERM)
+        process.stdout.read()  # 读空，不让写端堵住
+        self.assertEqual(process.wait(timeout=10), 128 + signal.SIGTERM)
+        self.assertTrue(gone(pid), "official feeder left running")
+        self.assertFalse(os.path.exists(self.preview))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "父进程死亡信号只在 Linux 上有")
+    def test_sigkill_of_feeder_takes_official_with_it(self) -> None:
+        process = self.start("forever", str(W), str(H))
+        pid = self.child_pid()
+        self.wait_preview()
+        process.kill()  # Harness 停 feeder 用的是 SIGKILL
+        process.wait(timeout=10)
+        self.assertTrue(gone(pid), "official feeder left running")
+
+    @unittest.skipIf(os.path.exists(feeder.OFFICIAL), "板上有官方 feeder")
+    def test_runs_as_script_like_harness_starts_it(self) -> None:
+        # Harness 用 `python3 feeder.py 宽 高` 启动：同目录导入要能用；没有官方 feeder 时如实失败退出，不输出帧。
+        process = subprocess.run(
+            [sys.executable, str(CAM / "nomacook_page" / "feeder.py"), str(W), str(H)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(process.stdout, b"")
+        self.assertEqual(process.returncode, 1)
+        self.assertNotIn(b"ImportError", process.stderr)
+
+
+class ForwardTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "preview.rgb")
+
+    def test_every_third_frame_becomes_a_half_size_preview(self) -> None:
+        written: list[preview.Frame] = []
+        real = preview.write
+        preview.write = lambda path, frame: (written.append(frame), real(path, frame))  # type: ignore[assignment]
+        self.addCleanup(setattr, preview, "write", real)
+        with tempfile.TemporaryFile() as out:
+            ended = feeder.forward(io.BytesIO(expected_stream()), out.fileno(), W, H, self.path)
+            out.seek(0)
+            self.assertEqual(out.read(), expected_stream())
+        self.assertTrue(ended)
+        self.assertEqual([frame.seq for frame in written], [0, 3, 6])
+        frame = preview.read(self.path)
+        source = bytes((6 * 7 + i) % 256 for i in range(SIZE))
+        self.assertEqual((frame.width, frame.height, frame.seq), (W // 2, H // 2, 6))
+        self.assertEqual(frame.data, preview.shrink(source, W, H)[0])
+
+    def test_preview_failure_keeps_forwarding(self) -> None:
+        bad = os.path.join(self.dir.name, "missing", "preview.rgb")
+        with tempfile.TemporaryFile() as out:
+            self.assertTrue(feeder.forward(io.BytesIO(expected_stream()), out.fileno(), W, H, bad))
+            out.seek(0)
+            self.assertEqual(out.read(), expected_stream())
+
+    def test_frame_size_like_official(self) -> None:
+        self.assertEqual(feeder.frame_size([]), (512, 384))
+        self.assertEqual(feeder.frame_size(["--fps", "15"]), (512, 384))
+        self.assertEqual(feeder.frame_size(["320", "240", "--vflip"]), (320, 240))
+
+
+class PreviewFileTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "preview.rgb")
+
+    def test_shrink_takes_every_other_pixel(self) -> None:
+        pixels = [(x, y, x * 10 + y) for y in range(3) for x in range(3)]
+        data = bytes(value for pixel in pixels for value in pixel)
+        small, w, h = preview.shrink(data, 3, 3)
+        self.assertEqual((w, h), (2, 2))
+        self.assertEqual(small, bytes([0, 0, 0, 2, 0, 20, 0, 2, 2, 2, 2, 22]))
+
+    def test_atomic_write_private_and_replaces(self) -> None:
+        preview.write(self.path, preview.Frame(2, 1, 1, b"abcdef"))
+        preview.write(self.path, preview.Frame(2, 1, 2, b"ghijkl"))
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual(preview.read(self.path), preview.Frame(2, 1, 2, b"ghijkl"))
+        self.assertEqual(os.listdir(self.dir.name), ["preview.rgb"])  # 没有留下临时文件
+
+    def test_write_goes_through_rename(self) -> None:
+        # 读的一方只会看到旧的一整帧或新的一整帧：新内容先进临时文件，改名一步替换。
+        preview.write(self.path, preview.Frame(2, 1, 1, b"abcdef"))
+        before = os.stat(self.path).st_ino
+        replaced: list[tuple[str, str]] = []
+        real = os.replace
+
+        def spy(src: str, dst: str) -> None:
+            self.assertEqual(preview.read(dst), preview.Frame(2, 1, 1, b"abcdef"))  # 改名前旧帧完整
+            self.assertEqual(preview.read(src), preview.Frame(2, 1, 2, b"ghijkl"))  # 新帧已写完
+            replaced.append((src, dst))
+            real(src, dst)
+
+        os.replace = spy  # type: ignore[assignment]
+        try:
+            preview.write(self.path, preview.Frame(2, 1, 2, b"ghijkl"))
+        finally:
+            os.replace = real  # type: ignore[assignment]
+        self.assertEqual(len(replaced), 1)
+        self.assertNotEqual(os.stat(self.path).st_ino, before)
+
+    def test_does_not_follow_link_at_temporary_name(self) -> None:
+        victim = os.path.join(self.dir.name, "victim")
+        Path(victim).write_bytes(b"keep")
+        os.symlink(victim, f"{self.path}.{os.getpid()}.tmp")
+        with self.assertRaises(OSError):
+            preview.write(self.path, preview.Frame(2, 1, 1, b"abcdef"))
+        self.assertEqual(Path(victim).read_bytes(), b"keep")
+        self.assertFalse(os.path.lexists(f"{self.path}.{os.getpid()}.tmp"))
+
+    def test_bad_files_read_as_nothing(self) -> None:
+        self.assertIsNone(preview.read(self.path))
+        Path(self.path).write_bytes(b"NCPV")
+        self.assertIsNone(preview.read(self.path))
+        Path(self.path).write_bytes(preview.HEAD.pack(b"NCPV", 2, 1, 1) + b"abc")  # 长度不符
+        self.assertIsNone(preview.read(self.path))
+        Path(self.path).write_bytes(preview.HEAD.pack(b"XXXX", 2, 1, 1) + b"abcdef")
+        self.assertIsNone(preview.read(self.path))
+
+    def test_reader_reports_new_frames_and_staleness(self) -> None:
+        reader = preview.Reader(self.path)
+        self.assertFalse(reader.poll(0.0))
+        self.assertIsNone(reader.frame)
+        preview.write(self.path, preview.Frame(2, 1, 1, b"abcdef"))
+        self.assertTrue(reader.poll(1.0))
+        self.assertEqual(reader.frame.seq, 1)
+        self.assertFalse(reader.poll(1.5))  # 没变
+        preview.write(self.path, preview.Frame(2, 1, 4, b"ghijkl"))
+        self.assertTrue(reader.poll(1.6))
+        self.assertEqual(reader.frame.seq, 4)
+        self.assertFalse(reader.poll(1.6 + preview.STALE))
+        self.assertTrue(reader.poll(1.7 + preview.STALE))  # 超过 1 秒没有新画面：当没有画面
+        self.assertIsNone(reader.frame)
+        self.assertFalse(reader.poll(5.0))
+        preview.write(self.path, preview.Frame(2, 1, 7, b"mnopqr"))
+        self.assertTrue(reader.poll(5.1))  # feeder 又写了：恢复
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,6 +31,8 @@ class Paths:
     # 运行锁：NomaCook 运行期间一直持有，两个实例的启动和恢复不会交错。
     lock: str = "/root/nomacook_cam.lock"
     proc: str = "/proc"
+    # 取景画面（feeder 写、页面读的内存文件），见 preview.py。
+    preview: str = "/dev/shm/nomacook_preview.rgb"
 
     @property
     def binary(self) -> str:
@@ -343,6 +345,13 @@ class Harness:
                 self.owned[pid] = identity
                 self.cmdlines[pid] = _read(f"{proc}/{pid}/cmdline")
                 self.changed = True
+            elif self.owned.get(pid) == identity:
+                # 同一个进程 exec 成了别的程序（nice → python3、launch.py → 官方 feeder）：命令行跟着更新，
+                # 恢复时按命令行核实才对得上。
+                line = _read(f"{proc}/{pid}/cmdline")
+                if line and line != self.cmdlines.get(pid):
+                    self.cmdlines[pid] = line
+                    self.changed = True
 
     def _targets(self) -> dict[int, str]:
         process = self.process

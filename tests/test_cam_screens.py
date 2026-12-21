@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from nomacook_page.canvas import HEIGHT, WIDTH, RecordingCanvas  # noqa: E402
 from nomacook_page.controller import BRIDGE_GRACE, Controller, clock_text  # noqa: E402
 from nomacook_page.logs import SUBTITLE_FADE, SUBTITLE_HOLD, Event  # noqa: E402
-from nomacook_page.screens import BUTTON_H, BUTTON_Y, INK, TIMEUP, draw  # noqa: E402
+from nomacook_page.screens import BUTTON_H, BUTTON_Y, draw  # noqa: E402
 
 NOW = 1000.0
 STEP = {
@@ -97,7 +97,7 @@ class ScreenChoiceTest(unittest.TestCase):
     def test_paused_shows_resume_only(self) -> None:
         screen, canvas, buttons = render(make(status(state="paused", buttons=["resume"])))
         self.assertEqual(screen, "main")
-        self.assertEqual([b.name for b in buttons], ["exit", "resume"])
+        self.assertEqual([b.name for b in buttons], ["fold", "exit", "resume"])
         self.assertIn("已暂停", canvas.all_text())
 
     def test_timer_for_other_step_is_not_shown(self) -> None:
@@ -215,15 +215,19 @@ class LineTest(unittest.TestCase):
         self.assertIn("在听", text)
         self.assertIn("鸡蛋盛出来了。", text)  # 打断不清字幕
 
-    def test_subtitle_fades_and_instructions_return(self) -> None:
+    def test_subtitle_fades_and_leaves_the_picture_clear(self) -> None:
         c = make()
         c.voice.apply(Event("speech", "鸡蛋盛出来了。"), NOW)
         end = c.voice.speaking_until
         self.assertIn("鸡蛋盛出来了。", render(c, end + SUBTITLE_HOLD - 1)[1].all_text())
-        self.assertIn("鸡蛋盛出来了。", render(c, end + SUBTITLE_HOLD + SUBTITLE_FADE / 2)[1].all_text())
-        text = render(c, end + SUBTITLE_HOLD + SUBTITLE_FADE + 0.1)[1].all_text()
-        self.assertNotIn("鸡蛋盛出来了。", text)
-        self.assertIn("把鸡蛋炒成块后盛入备用盘", text)
+        _, canvas, _ = render(c, end + SUBTITLE_HOLD + SUBTITLE_FADE / 2)
+        self.assertIn("鸡蛋盛出来了。", canvas.all_text())
+        (panel,) = [r for r in canvas.rects if r[1] == 228 and r[2] > 500]
+        self.assertLess(panel[4][3], 168)  # 淡出中：底板跟着变透明
+        _, canvas, _ = render(c, end + SUBTITLE_HOLD + SUBTITLE_FADE + 0.1)
+        self.assertNotIn("鸡蛋盛出来了。", canvas.all_text())
+        self.assertIn("在听", canvas.all_text())
+        self.assertFalse([r for r in canvas.rects if r[1] == 228])  # 字幕底板也没了，中间全是画面
 
     def test_timer_and_timeup_show_big_subtitle(self) -> None:
         for value, keep in ((status(timer=TIMER), "02:30"), (status(timer={**TIMER, "elapsed": True}), "时间到")):
@@ -257,7 +261,6 @@ class LineTest(unittest.TestCase):
         c.update_status(status(step=third), NOW + 5, None)
         text = render(c, NOW + 8)[1].all_text()
         self.assertIn("炒番茄", text)
-        self.assertIn("把番茄炒软出汁。", text)
         self.assertNotIn("把鸡蛋盛出备用。", text)
         # 新步骤里说的话照常显示。
         c.voice.apply(Event("speech", "番茄切块下锅。"), NOW + 9)
@@ -370,7 +373,7 @@ class TapTest(unittest.TestCase):
     def test_buttons_follow_bridge(self) -> None:
         c = make(status(buttons=["pause"]))
         _, _, buttons = render(c)
-        self.assertEqual([b.name for b in buttons], ["exit", "pause"])
+        self.assertEqual([b.name for b in buttons], ["fold", "exit", "pause"])
         self.assertIsNone(c.tap(400, 400, NOW))
 
     def test_exit_needs_second_tap_while_cooking(self) -> None:
@@ -448,8 +451,112 @@ class TapTest(unittest.TestCase):
         self.assertIsNone(c.tap(320, 150, NOW))
 
 
+class ViewfinderTest(unittest.TestCase):
+    """取景式：界面层半透明盖在画面上；做菜、计时可收起；需要处理的屏收起也弹出。"""
+
+    @staticmethod
+    def tap_button(c: Controller, name: str, now: float = NOW):  # noqa: ANN205
+        (button,) = [b for b in c.buttons if b.name == name]
+        return c.tap(button.x + button.w // 2, button.y + button.h // 2, now)
+
+    def test_expanded_by_default_and_translucent(self) -> None:
+        screen, canvas, buttons = render(make())
+        self.assertEqual(screen, "main")
+        self.assertEqual([b.name for b in buttons], ["fold", "exit", "pause", "confirm"])
+        self.assertEqual(canvas.fills, [(0, 0, 0, 0)])  # 界面层先清成全透明，露出画面
+        self.assertIn("收起", canvas.all_text())
+        bar = canvas.rects[0]
+        self.assertEqual(bar[:4], (0, 0, WIDTH, 110))
+        self.assertLess(bar[4][3], 255)  # 顶栏半透明
+        # 没有字幕：顶栏和按钮之间只有一行状态，其余全是画面（没有任何底板）。
+        middle = [r for r in canvas.rects if r[1] < BUTTON_Y - 56 and r[1] + r[3] > 110]
+        self.assertEqual(middle, [])
+
+    def test_fold_collapses_to_badge_and_back(self) -> None:
+        c = make()
+        render(c)
+        self.assertIsNone(self.tap_button(c, "fold"))  # 收起不提交任何东西
+        screen, canvas, buttons = render(c)
+        self.assertEqual(screen, "main")
+        self.assertEqual([b.name for b in buttons], ["fold"])
+        text = canvas.all_text()
+        self.assertIn("2 / 5", text)
+        self.assertIn("展开", text)
+        for gone in ("退出", "这一步好了", "炒鸡蛋并盛出"):
+            self.assertNotIn(gone, text)
+        self.assertIsNone(c.tap(400, 420, NOW))  # 收起后原来按钮的位置点了没反应
+        self.tap_button(c, "fold")
+        self.assertEqual([b.name for b in render(c)[2]], ["fold", "exit", "pause", "confirm"])
+
+    def test_collapsed_badge_dot_follows_speaking(self) -> None:
+        def dot(canvas) -> tuple:  # noqa: ANN001
+            (found,) = [color for x, y, r, color in canvas.circles if (x, y, r) == (36, 40, 7)]
+            return found
+
+        c = make(collapsed=True)
+        self.assertEqual(dot(render(c)[1]), (107, 159, 122))  # 在听：绿
+        c.voice.apply(Event("speech", "鸡蛋盛出来了。"), NOW)
+        _, canvas, _ = render(c)
+        self.assertEqual(dot(canvas), (224, 122, 95))  # 在说：珊瑚色
+        self.assertNotIn("鸡蛋盛出来了。", canvas.all_text())  # 收起时不显示字幕
+
+    def test_timer_start_pops_up_and_can_collapse_again(self) -> None:
+        c = make(collapsed=True)
+        render(c)
+        c.update_status(status(timer=TIMER), NOW, None)
+        screen, canvas, buttons = render(c)
+        self.assertEqual(screen, "timer")
+        self.assertIn("02:30", canvas.all_text())
+        self.assertIn("exit", [b.name for b in buttons])  # 开始计时：自动展开
+        self.tap_button(c, "fold")
+        _, canvas, buttons = render(c, NOW + 10)
+        self.assertEqual([b.name for b in buttons], ["fold"])
+        self.assertIn("2 / 5 · 计时 02:20", canvas.all_text())  # 再收起：角标显示倒计时
+        self.assertEqual([b.name for b in render(c, NOW + 11)[2]], ["fold"])  # 计时中不会反复弹出
+
+    def test_attention_screens_ignore_collapse(self) -> None:
+        idle = {**STATUS, "active": False, "session": None}
+        values = {
+            "timeup": status(timer={**TIMER, "elapsed": True}),
+            "placement": status(state="not_started", buttons=[]),
+            "offline": {**STATUS, "backend_reachable": False, "refresh_age_seconds": 30},
+            "idle": idle,
+            "done": {**idle, "ended": {"state": "completed", "stage_count": 5}},
+        }
+        for expected, value in values.items():
+            c = make(value, collapsed=True)
+            with self.subTest(screen=expected):
+                screen, canvas, buttons = render(c)
+                self.assertEqual(screen, expected)
+                self.assertIn("exit", [b.name for b in buttons])
+                self.assertNotIn("fold", [b.name for b in buttons])
+        c = make(collapsed=True, notice=("设备正忙", "另一个应用正在使用摄像头。"))
+        self.assertEqual(render(c)[0], "notice")
+        self.assertNotIn("fold", [b.name for b in render(c)[2]])
+        # 回到做菜：仍是用户收起的样子。
+        c = make(collapsed=True)
+        self.assertEqual([b.name for b in render(c)[2]], ["fold"])
+
+    def test_touch_result_pops_up(self) -> None:
+        c = make()
+        render(c)
+        self.tap_button(c, "confirm")
+        self.tap_button(c, "fold")
+        c.touch_result(1, {"ok": False, "accepted": False, "message": "这一步还没确认"}, NOW + 1)
+        _, canvas, buttons = render(c, NOW + 1)
+        self.assertIn("这一步还没确认", canvas.all_text())
+        self.assertIn("exit", [b.name for b in buttons])
+
+    def test_fold_and_exit_touch_areas_do_not_overlap(self) -> None:
+        _, _, buttons = render(make())
+        fold, exit_ = [b for b in buttons if b.name in {"fold", "exit"}]
+        for x in range(380, 640):
+            for y in range(0, 100):
+                self.assertFalse(fold.hit(x, y) and exit_.hit(x, y), (x, y))
+
+
 class LayoutTest(unittest.TestCase):
-    """所有屏幕：文字不出界，按钮至少 96px 高，做菜屏正文不小于 24px。"""
+    """所有屏幕：文字不出界，按钮至少 84px 高，做菜屏文字不小于 22px。"""
 
     def screens(self) -> dict[str, Controller]:
         import render_cam_pages
@@ -467,7 +574,7 @@ class LayoutTest(unittest.TestCase):
                     self.assertLessEqual(item["x"] + item["w"], WIDTH - 24, item)
                     self.assertLessEqual(item["y"] + item["size"], HEIGHT, item)
                 for button in buttons:
-                    if button.name != "exit" or page.screen == "notice":
+                    if button.name not in {"exit", "fold"} or page.screen == "notice":
                         self.assertGreaterEqual(button.h, BUTTON_H)
                     self.assertLessEqual(button.x + button.w, WIDTH)
                     self.assertLessEqual(button.y + button.h, HEIGHT)
@@ -483,13 +590,13 @@ class LayoutTest(unittest.TestCase):
                 self.assertGreaterEqual(min(t["size"] for t in canvas.texts), 22)
                 titles = [t for t in canvas.texts if t["s"] == page.title and page.screen == "main"]
                 for title in titles:
-                    self.assertGreaterEqual(title["size"], 44)
+                    self.assertGreaterEqual(title["size"], 30)
 
     def test_long_title_is_shrunk_and_cut(self) -> None:
         c = make(status(step={**STEP, "title": "把番茄切成小块再下锅翻炒到出汁并且加入少许盐和糖"}))
         _, canvas, _ = render(c)
-        (title,) = [t for t in canvas.texts if t["y"] == 100]
-        self.assertEqual(title["size"], 44)
+        (title,) = [t for t in canvas.texts if t["y"] == 40]
+        self.assertEqual(title["size"], 30)
         self.assertTrue(title["s"].endswith("…"))
 
 
@@ -519,19 +626,19 @@ def real_font(case: unittest.TestCase) -> str:
 class GlyphGapTest(unittest.TestCase):
     """用真实字体渲染：字幕字形不进按钮热区，点字幕不触发按钮，点按钮照常。"""
 
-    def cases(self) -> list[tuple[str, Controller, tuple[int, int, int]]]:
+    def cases(self) -> list[tuple[str, Controller]]:
         out = []
-        for value, bg in ((status(), INK), (status(timer=TIMER), INK), (status(timer={**TIMER, "elapsed": True}), TIMEUP)):
+        for value in (status(), status(timer=TIMER), status(timer={**TIMER, "elapsed": True})):
             c = make(value)
             c.voice.apply(Event("speech", LONG), NOW)
-            out.append((c.page(NOW).screen, c, bg))
+            out.append((c.page(NOW).screen, c))
         return out
 
     def test_touch_band_above_buttons_has_no_glyphs(self) -> None:
         font = real_font(self)
         from nomacook_page.canvas import PillowCanvas
 
-        for screen, c, bg in self.cases():
+        for screen, c in self.cases():
             with self.subTest(screen=screen):
                 page = c.page(NOW)
                 canvas = PillowCanvas(font)
@@ -540,18 +647,19 @@ class GlyphGapTest(unittest.TestCase):
                 page.subtitle = ""
                 plain = PillowCanvas(font)
                 draw(plain, page)
-                # 按钮上方那条多收的热区（y 348–355），以及再往上 8px 的间隔：两张必须一样。
+                # 按钮上方那条多收的热区（y 376–383），以及再往上 8px 的间隔：两张必须一样。
                 for y in range(HIT_TOP - 8, BUTTON_Y):
                     for x in range(0, WIDTH):
                         self.assertEqual(canvas.image.getpixel((x, y)), plain.image.getpixel((x, y)), (x, y))
                 self.assertTrue(any(b.name == "confirm" for b in buttons))
-                self.assertEqual(canvas.image.getpixel((LEFT_X, HIT_TOP - 9)), bg)
+                # 字幕底板下沿（364）和热区之间是透明的：露出画面。
+                self.assertEqual(canvas.image.getpixel((LEFT_X, HIT_TOP - 9)), (0, 0, 0, 0))
 
     def test_tap_on_subtitle_does_nothing_and_button_still_works(self) -> None:
         font = real_font(self)
         from nomacook_page.canvas import PillowCanvas
 
-        for screen, c, _ in self.cases():
+        for screen, c in self.cases():
             with self.subTest(screen=screen):
                 canvas = PillowCanvas(font)
                 rows: list[tuple[int, int, str]] = []

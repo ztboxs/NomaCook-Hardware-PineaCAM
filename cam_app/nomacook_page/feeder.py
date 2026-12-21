@@ -1,0 +1,136 @@
+"""NomaCook 的摄像头 feeder：配在 NomaCook 专用 Harness 配置的 device.cameraFeederPath 里。
+
+Harness 以 `nice -n 5 python3 feeder.py [宽 高] [--fps N] [--hmirror] [--vflip]` 启动它。它做三件事：
+
+1. 经 launch.py 启动官方 feeder_camera.py 为子进程，参数原样传过去；子进程设父进程死亡信号，
+   本进程被强杀（Harness 停 feeder 时直接 SIGKILL）时官方 feeder 跟着退出。
+2. 官方 feeder 的输出（[u32 LE 长度][RGB888]）逐字节原样转发给 Harness，不改内容、不改节奏。
+3. 每 3 帧取一帧，长宽各缩一半，原子写到 /dev/shm（见 preview.py），给页面当取景画面。
+
+退出：官方 feeder 退出（读到结束）→ 本进程跟着退出，退出码随它；Harness 关管道（写出错）、
+收到 SIGTERM/SIGINT/SIGHUP、或 Harness 自己没了（父进程死亡信号）→ 收掉官方 feeder 再退出。
+两种情况都删掉取景文件。画面只放内存，不打印、不落盘、不上传。只用标准库。
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import struct
+import subprocess
+import sys
+
+try:
+    from . import launch, preview
+except ImportError:  # Harness 以脚本方式运行：同目录导入
+    import launch  # type: ignore[no-redef]
+    import preview  # type: ignore[no-redef]
+
+OFFICIAL = "/maixapp/modelbest/current/apps/map_omni_cam2/feeder_camera.py"
+EVERY = 3
+CHUNK = 1 << 20
+STOP_WAIT = 2.0
+
+
+def frame_size(argv: list[str]) -> tuple[int, int]:
+    """和官方 feeder 同样解析宽高，默认 512×384。"""
+    if len(argv) >= 2 and argv[0].isdigit() and argv[1].isdigit():
+        return int(argv[0]), int(argv[1])
+    return 512, 384
+
+
+def _stop(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+def _finish(child: subprocess.Popen, ended: bool) -> None:
+    """官方 feeder 的输出已经结束就先等它自己退出；还在就 SIGTERM，2 秒后仍在再 SIGKILL，最后回收。"""
+    if ended:
+        try:
+            child.wait(STOP_WAIT)
+        except subprocess.TimeoutExpired:
+            pass
+    if child.poll() is None:
+        try:
+            child.terminate()
+            child.wait(STOP_WAIT)
+        except subprocess.TimeoutExpired:
+            child.kill()
+    try:
+        child.wait(STOP_WAIT)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def forward(src, out: int, width: int, height: int, path: str) -> bool:  # noqa: ANN001
+    """把 src 的帧流原样写到 out，每 EVERY 帧写一张缩小的取景画面。src 结束返回 True。"""
+    expected = width * height * 3
+    count = 0
+    warned = False
+    while True:
+        head = src.read(4)
+        if head:
+            preview.write_all(out, head)
+        if len(head) < 4:
+            return True
+        (length,) = struct.unpack("<I", head)
+        if length == expected and count % EVERY == 0:
+            data = src.read(length)
+            preview.write_all(out, data)  # 先给 Harness，再写取景画面
+            if len(data) < length:
+                return True
+            small, w, h = preview.shrink(data, width, height)
+            try:
+                preview.write(path, preview.Frame(w, h, count, small))
+            except OSError as exc:
+                if not warned:
+                    print(f"[nomacook_feeder] 取景画面写不进去：{type(exc).__name__}，只转发", file=sys.stderr, flush=True)
+                    warned = True
+        else:
+            # 长度不符（Harness 会跳过）或不取样的帧：分块转发，不整帧读进内存。
+            remaining = length
+            while remaining:
+                chunk = src.read(min(CHUNK, remaining))
+                if not chunk:
+                    return True
+                preview.write_all(out, chunk)
+                remaining -= len(chunk)
+        count += 1
+
+
+def main(argv: list[str], *, official: str = OFFICIAL, path: str = preview.PATH) -> int:
+    # 帧流管道挪到备用描述符，fd 1 指向 /dev/null：本进程任何意外输出都不会混进帧流。
+    out = os.dup(1)
+    null = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, 1)
+    os.close(null)
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, _stop)
+    launch.set_parent_death_signal()  # Harness 没了：本进程收到 SIGTERM，照常收尾
+    width, height = frame_size(argv)
+    child = subprocess.Popen(
+        [sys.executable, "-I", os.path.abspath(launch.__file__), str(os.getpid()), sys.executable, official, *argv],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        close_fds=True,
+    )
+    ended = False
+    try:
+        ended = forward(child.stdout, out, width, height, path)
+    except BrokenPipeError:
+        pass  # Harness 关了管道
+    finally:
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_IGN)  # 收尾期间不再被信号打断
+        _finish(child, ended)
+        preview.remove(path)
+        preview.remove(f"{path}.{os.getpid()}.tmp")  # 写到一半被信号打断时留下的临时文件
+        try:
+            os.close(out)
+        except OSError:
+            pass
+    return (0 if child.returncode == 0 else 1) if ended else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

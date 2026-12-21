@@ -1,6 +1,8 @@
 # CAM 取景式页面：效果图和实现方案
 
-状态：只有效果图，板上代码还没写。效果图由 `scripts/render_viewfinder_mockups.py` 生成。背景是用 Pillow 画的示意厨房（灶台、炒锅、汤锅、砧板），不是照片，没有人物。界面层用 Pillow 的 `alpha_composite` 叠上去，效果和板上 VO 硬件按 alpha 混合两层一致。总览见 `overview.png`。
+状态：板上代码已按本文实现（取画面用方案 B），实际页面的电脑渲染在 [`docs/cam-page/`](../)，实现说明见仓库 README 的「CAM 专属页面」。下面的开销和发热数字是上板前的估算，以上板实测为准。
+
+效果图由 `scripts/render_viewfinder_mockups.py` 生成。背景是用 Pillow 画的示意厨房（灶台、炒锅、汤锅、砧板），不是照片，没有人物。界面层用 Pillow 的 `alpha_composite` 叠上去，效果和板上 VO 硬件按 alpha 混合两层一致。总览见 `overview.png`。
 
 ```
 python scripts/render_viewfinder_mockups.py --font /path/SourceHanSansCN-Regular.otf --out docs/cam-page/viewfinder

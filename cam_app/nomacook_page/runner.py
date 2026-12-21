@@ -11,6 +11,7 @@ import sys
 import time
 from typing import Any, Callable
 
+from . import preview
 from .bridge import BridgeLink
 from .controller import Controller
 from .harness import Busy, Harness, Notice, Paths, preflight
@@ -50,6 +51,8 @@ class App:
         self.owner = OwnerRecord(self.paths)
         self.controller = Controller(clock())
         self.follower = LogFollower(self.paths.log)
+        # 取景画面：feeder 写进内存文件，有新画面就推到屏幕底层，界面层盖在上面。
+        self.preview = preview.Reader(self.paths.preview)
         self.pressed = False
         self.dirty = True
         self.next_frame = 0.0
@@ -158,6 +161,9 @@ class App:
             self._tap(x, y, now)
         if self.controller.stop or self.exit_requested:
             return  # 要退出了：这一帧起不再画任何东西（照开源拍学机，点退出后 UI 立刻停）
+        if self.preview.poll(now):
+            # 新画面，或超过 1 秒没有新画面（退回深色底）。界面层不用跟着重画。
+            self.device.show_base(self.preview.frame)
         if self.dirty or now >= self.next_frame:
             self._draw(now)
 
@@ -210,6 +216,8 @@ class App:
                 # 整段启动在运行锁内：两个实例不会交错。锁一直持有到退出。
                 self.lock = hold_lock(self.paths.lock)
                 recover(self.paths, self.harness.term_wait, self.harness.GONE_WAIT)
+                # 上次被强杀的 feeder 留下的取景画面（只放内存）：Harness 启动前删掉。
+                preview.remove(self.paths.preview)
                 preflight(self.paths)
                 self._claim()
                 # 启动 Harness 之前先脱离首页服务，否则 Harness 杀首页时 systemd 会把本应用一起清掉。
@@ -272,6 +280,8 @@ class App:
         attempt(self.device.close)
         if self.harness_started:
             attempt(lambda: remove_log(self.paths.log, self.harness.log_inode))
+            # feeder 被 Harness 强杀时来不及删自己的取景画面，这里补删。
+            attempt(lambda: preview.remove(self.paths.preview))
         released = [False]
         if clean[0]:
             attempt(lambda: released.__setitem__(0, self.busy.release()))
@@ -289,9 +299,10 @@ class App:
             raise errors[0]
 
     def _blank_and_close(self) -> None:
-        """推一帧纯黑再关屏。MaixCAM2 的 Display.close() 只删显示通道，不关 VO 和背光，
-        最后一帧可能还留在屏上；先推黑帧，留下的就是黑屏。"""
+        """底层和界面层都推一帧纯黑再关屏。MaixCAM2 的 Display.close() 只删显示通道，不关 VO 和背光，
+        最后一帧可能还留在屏上；先推黑帧，留下的就是黑屏。底层也推黑：关掉界面层时不会露出取景画面。"""
         try:
+            self.device.show_base(None, BLACK)
             canvas = self.device.canvas()
             canvas.fill(BLACK)
             self.device.show(canvas)
