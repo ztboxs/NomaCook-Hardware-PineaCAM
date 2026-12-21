@@ -26,6 +26,7 @@ from nomacook_page import launch  # noqa: E402
 from nomacook_page.harness import Harness, Notice  # noqa: E402
 from nomacook_page.home import Home  # noqa: E402
 from nomacook_page.owner import hold_lock, recover  # noqa: E402
+from nomacook_page import runner as runner_module  # noqa: E402
 from nomacook_page.runner import App  # noqa: E402
 from test_cam_harness import SESSION, FakeDevice, FakeLink, Fixture, _gone, _kill_quietly, write_proc  # noqa: E402
 
@@ -638,9 +639,11 @@ class ExitScreenTest(Case):
 
     def test_unclean_notice_stays_until_cleanup_done(self) -> None:
         # Harness 留下的进程没收干净：屏幕上如实提示，不先黑屏关屏。
+        # 提示已经画出来了：退出时不重画，停 Harness、关屏。
         device = FakeDevice(frames=20_000)
         app = self.traced_app(device)
         shown_notice: list = []
+        exit_at: list[int] = []
 
         def until() -> bool:
             if app.controller.voice.link == "ready" and device.shown > 3 and not shown_notice:
@@ -649,14 +652,81 @@ class ExitScreenTest(Case):
                 app.controller.harness_exited(1, False)
                 app.dirty = True
                 shown_notice.append(device.shown)
-            return bool(shown_notice) and device.shown > shown_notice[0]
+            if shown_notice and device.shown > shown_notice[0]:
+                exit_at.append(len(device.trace))
+                return True
+            return False
 
         device.until = until
         app.run()
         self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
-        tail = self.after_last_frame(device)
-        self.assertNotIn("black", tail)
-        self.assertEqual(tail, ["harness.stop", "close"])
+        self.assertEqual(device.trace[exit_at[0]:], ["harness.stop", "close"])
+
+    def test_unclean_found_in_exit_frame_draws_notice_once_before_stopping(self) -> None:
+        # 刚发现没收干净的那一帧就收到退出：提示一次也没画过，先补画一次，再停 Harness、关屏。
+        device = FakeDevice(frames=20_000)
+        app = self.traced_app(device)
+        real_exited = app.harness.exited
+        exit_at: list[int] = []
+
+        def exited():  # noqa: ANN202
+            if exit_at or not (app.controller.voice.link == "ready" and device.shown > 3):
+                return real_exited()
+            app.harness.survivors = {999_601: "1"}
+            app.request_exit()  # 同一帧收到 SIGTERM
+            exit_at.append(len(device.trace))
+            return 1
+
+        app.harness.exited = exited  # type: ignore[method-assign]
+        app.run()
+        self.assertEqual(device.trace[exit_at[0]:], ["frame", "harness.stop", "close"])
+        self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
+
+    def signal_inside(self, where: str) -> tuple[FakeDevice, int]:
+        """SIGTERM 在一帧的某一步中途到达（取画布、画页面、上屏），返回到达时显示顺序的位置。"""
+        device = FakeDevice(frames=20_000)
+        app = self.traced_app(device)
+        at: list[int] = []
+
+        def arrive() -> None:
+            if not at and app.controller.voice.link == "ready" and device.shown > 3:
+                app.request_exit()
+                at.append(len(device.trace))
+
+        def wrap(fn):  # noqa: ANN001, ANN202
+            def inner(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+                if where == "after":
+                    result = fn(*args, **kwargs)
+                    arrive()
+                    return result
+                arrive()
+                return fn(*args, **kwargs)
+
+            return inner
+
+        if where == "canvas":
+            device.canvas = wrap(device.canvas)  # type: ignore[method-assign]
+            app.run()
+        elif where == "draw":
+            with mock.patch.object(runner_module, "draw", wrap(runner_module.draw)):
+                app.run()
+        else:
+            device.show = wrap(device.show)  # type: ignore[method-assign]
+            app.run()
+        return device, at[0]
+
+    def test_signal_while_taking_canvas_skips_that_frame(self) -> None:
+        device, at = self.signal_inside("canvas")
+        self.assertEqual(device.trace[at:], ["black", "close", "harness.stop"])
+
+    def test_signal_while_drawing_skips_that_frame(self) -> None:
+        device, at = self.signal_inside("draw")
+        self.assertEqual(device.trace[at:], ["black", "close", "harness.stop"])
+
+    def test_signal_after_show_keeps_shown_frame(self) -> None:
+        # 帧已经上屏后才到：这一帧照常算数，之后不再画。
+        device, at = self.signal_inside("after")
+        self.assertEqual(device.trace[at - 1 :], ["frame", "black", "close", "harness.stop"])
 
 
 class UncleanTest(Case):

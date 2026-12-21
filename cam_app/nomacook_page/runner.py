@@ -54,6 +54,7 @@ class App:
         self.dirty = True
         self.next_frame = 0.0
         self.exit_requested = False
+        self.unclean_shown = False  # 「后台还有语音程序没退出」的提示是否已经上过屏
         self.notice_until: float | None = None
         self.harness_started = False
         self.lock: int | None = None
@@ -152,12 +153,19 @@ class App:
         if self.controller.stop or self.exit_requested:
             return  # 要退出了：这一帧起不再画任何东西（照开源拍学机，点退出后 UI 立刻停）
         if self.dirty or now >= self.next_frame:
-            canvas = self.device.canvas()
-            page = controller.page(now)
-            controller.show(page, draw(canvas, page))
-            self.device.show(canvas)
-            self.dirty = False
-            self.next_frame = now + FRAME
+            self._draw(now)
+
+    def _draw(self, now: float, exiting: bool = False) -> None:
+        canvas = self.device.canvas()
+        page = self.controller.page(now)
+        self.controller.show(page, draw(canvas, page))
+        if not exiting and (self.controller.stop or self.exit_requested):
+            return  # 画的途中收到退出信号：这一帧已失效，不上屏
+        self.device.show(canvas)
+        if not self.controller.harness_clean:
+            self.unclean_shown = True
+        self.dirty = False
+        self.next_frame = now + FRAME
 
     def _tap(self, x: int, y: int, now: float) -> None:
         action = self.controller.tap(x, y, now)
@@ -248,6 +256,9 @@ class App:
         # Harness 留下的进程没收干净时，屏幕上的如实提示要留到收尾结束，不先黑屏关屏。
         if self.device.is_open and self.harness.clean and self.controller.harness_clean:
             attempt(self._blank_and_close)
+        elif self.device.is_open and not self.controller.harness_clean and not self.unclean_shown:
+            # 刚发现没收干净、提示还没画出来就要退出：先补画一次提示，再停 Harness、关屏。
+            attempt(lambda: self._draw(self.clock(), exiting=True))
         attempt(self.link.stop)
         clean = [False]
         attempt(lambda: clean.__setitem__(0, self.harness.stop()))
