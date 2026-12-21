@@ -48,10 +48,12 @@ def write_all(fd: int, data: bytes) -> None:
 
 
 def write(path: str, frame: Frame) -> None:
-    """原子写：同目录临时文件（权限 600，不跟随链接）写完再改名。失败时删掉临时文件再抛出。"""
+    """原子写：同目录临时文件写完再改名。临时文件先删再排他新建（权限 600），同名的文件或链接
+    不会被沿用。失败时删掉临时文件再抛出。"""
     temporary = f"{path}.{os.getpid()}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
+        remove(temporary)
         fd = os.open(temporary, flags, 0o600)
         try:
             write_all(fd, HEAD.pack(MAGIC, frame.width, frame.height, frame.seq & 0xFFFFFFFF) + frame.data)
@@ -70,7 +72,10 @@ def read(path: str) -> Frame | None:
     except OSError:
         return None
     with os.fdopen(fd, "rb") as file:
-        raw = file.read(HEAD.size + MAX_SIDE * MAX_SIDE * 3 + 1)
+        size = os.fstat(file.fileno()).st_size
+        if size > HEAD.size + MAX_SIDE * MAX_SIDE * 3:
+            return None
+        raw = file.read(size)  # 按文件实际大小读，不按上限分配（文件改名后不再变）
     if len(raw) < HEAD.size:
         return None
     magic, width, height, seq = HEAD.unpack_from(raw)

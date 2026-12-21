@@ -634,6 +634,36 @@ class PreviewPageTest(Case):
         app.frame()
         self.assertEqual(device.bases, [])
 
+    def test_preview_removed_even_when_recovery_says_reboot(self) -> None:
+        # 恢复核实不了、提示「请重启」：Harness 不启动，上次留下的画面也要删掉，不留在内存里等重启。
+        Path(self.paths.preview).write_bytes(b"left over from a killed feeder")
+        self.record(boot=None)  # 开机编号缺失：核实不了
+        Path(self.paths.busy).write_text("999101")
+        app, device = self.run_app(FakeDevice(frames=60))
+        self.assertIsNotNone(app.controller.notice)
+        self.assertEqual(self.starts(), 0)
+        self.assertFalse(os.path.exists(self.paths.preview))
+
+    def test_failed_show_is_redrawn_right_away(self) -> None:
+        # 叠加层推不上去时设备退回单层并返回 False：这一帧作废，下一帧立刻按单层重画。
+        now = [100.0]
+        device = FakeDevice()
+        results = [False]
+        real = device.show
+
+        def show(canvas):  # noqa: ANN001, ANN202
+            real(canvas)
+            return results.pop(0) if results else None
+
+        device.show = show  # type: ignore[method-assign]
+        app = self.app(device, now)
+        device.open()
+        app.frame()
+        self.assertTrue(app.dirty)
+        app.frame()  # 时间没走：只因为上一帧作废才重画
+        self.assertEqual(device.shown, 2)
+        self.assertFalse(app.dirty)
+
     def test_startup_and_exit_remove_preview_and_blank_base(self) -> None:
         Path(self.paths.preview).write_bytes(b"left over from a killed feeder")
         device = FakeDevice(frames=20_000)
@@ -750,6 +780,7 @@ class ExitScreenTest(Case):
         app.run()
         self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
         self.assertEqual(device.trace[exit_at[0]:], ["harness.stop", "close"])
+        self.assertEqual(device.bases[-1], (0, 0, 0))  # 底层也推黑：关界面层时不露出最后一帧画面
 
     def test_unclean_found_in_exit_frame_draws_notice_once_before_stopping(self) -> None:
         # 刚发现没收干净的那一帧就收到退出：提示一次也没画过，先补画一次，再停 Harness、关屏。
@@ -770,6 +801,7 @@ class ExitScreenTest(Case):
         app.run()
         self.assertEqual(device.trace[exit_at[0]:], ["frame", "harness.stop", "close"])
         self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
+        self.assertEqual(device.bases[-1], (0, 0, 0))
 
     def signal_inside(self, where: str) -> tuple[FakeDevice, int]:
         """SIGTERM 在一帧的某一步中途到达（取画布、画页面、上屏），返回到达时显示顺序的位置。"""

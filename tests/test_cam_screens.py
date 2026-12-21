@@ -547,6 +547,35 @@ class ViewfinderTest(unittest.TestCase):
         self.assertIn("这一步还没确认", canvas.all_text())
         self.assertIn("exit", [b.name for b in buttons])
 
+    def test_fold_during_pop_up_collapses_and_keeps_choice(self) -> None:
+        # 收起着来了按钮结果（自动展开）：这时点「收起」要立刻收起，提示过后仍是收起的。
+        c = make()
+        render(c)
+        self.tap_button(c, "confirm")
+        self.tap_button(c, "fold")
+        c.touch_result(1, {"ok": False, "accepted": False, "message": "这一步还没确认"}, NOW + 1)
+        self.assertIn("exit", [b.name for b in render(c, NOW + 1)[2]])  # 自动展开
+        self.assertIsNone(self.tap_button(c, "fold", NOW + 2))
+        self.assertEqual([b.name for b in render(c, NOW + 2)[2]], ["fold"])  # 点了就收起
+        self.assertEqual([b.name for b in render(c, NOW + 20)[2]], ["fold"])  # 提示过后仍收起
+        # 没收起时来了提示，点「收起」同样立刻收起。
+        c = make()
+        render(c)
+        self.tap_button(c, "confirm")
+        c.touch_result(1, {"ok": True, "accepted": True, "message": "好了"}, NOW + 1)
+        render(c, NOW + 1)
+        self.tap_button(c, "fold", NOW + 2)
+        self.assertEqual([b.name for b in render(c, NOW + 2)[2]], ["fold"])
+        # 开始计时自动展开后点「收起」也立刻收起。
+        c = make()
+        render(c)
+        self.tap_button(c, "fold")
+        render(c)
+        c.update_status(status(timer=TIMER), NOW, None)
+        render(c)
+        self.tap_button(c, "fold")
+        self.assertEqual([b.name for b in render(c, NOW + 1)[2]], ["fold"])
+
     def test_fold_and_exit_touch_areas_do_not_overlap(self) -> None:
         _, _, buttons = render(make())
         fold, exit_ = [b for b in buttons if b.name in {"fold", "exit"}]

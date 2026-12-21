@@ -38,6 +38,12 @@ FAKE_HARNESS = textwrap.dedent(
     log = args[args.index("--log-file") + 1]
     with open("started.json", "w") as f:
         json.dump({{"argv": args, "cwd": os.getcwd(), "trace": os.environ.get("PAXUEJI_TRACE")}}, f)
+    err = os.environ.get("NOMACOOK_FEEDER_STDERR", "")
+    if err.isdigit():
+        try:
+            os.write(int(err), b"stderr-for-feeder\\n")  # 像转发 feeder 那样往这个描述符写
+        except OSError:
+            pass
     with open("starts.log", "a") as f:
         f.write("start\\n")
     def line(text):
@@ -241,6 +247,28 @@ class HarnessTest(Fixture):
         self.assertNotIn("上一次的字幕", Path(self.paths.log).read_text())
         # 打开 trace 调试开关：支持的 Harness 会写语音块，屏幕据此判断在说；预装版不认，不影响。
         self.assertEqual(info["trace"], "1")
+
+    def test_feeder_notices_reach_page_stderr(self) -> None:
+        # Harness 自己的 stderr 丢弃；转发 feeder 的提示经单独的描述符写到页面的 stderr（last_run.log）。
+        with tempfile.TemporaryFile() as err:
+            saved = os.dup(2)
+            os.dup2(err.fileno(), 2)
+            try:
+                harness = Harness(self.paths)  # 默认经 launch.py 启动，和板上一样
+                harness.start()
+                self.addCleanup(harness.stop)
+                self.started()
+                deadline = time.monotonic() + 5
+                while True:
+                    err.seek(0)
+                    if b"stderr-for-feeder" in err.read() or time.monotonic() > deadline:
+                        break
+                    time.sleep(0.02)
+            finally:
+                os.dup2(saved, 2)
+                os.close(saved)
+            err.seek(0)
+            self.assertIn(b"stderr-for-feeder", err.read())
 
     def test_stop_with_sigterm(self) -> None:
         harness = Harness(self.paths)

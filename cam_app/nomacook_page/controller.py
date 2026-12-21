@@ -67,6 +67,7 @@ class Controller:
         self.step_since = float("-inf")
         self.collapsed = False
         self._screen = ""
+        self._dismissed: object = None  # 点过「收起」的那条按钮结果：不再把页面顶开
 
     # 输入
 
@@ -157,9 +158,12 @@ class Controller:
         if page.screen == "timer" and self._screen != "timer":
             self.collapsed = False  # 开始计时：收起着也弹出来
         self._screen = page.screen
-        toast = page.line is not None and page.line.kind == "toast"
-        page.collapsed = self.collapsed and not toast  # 哪些屏能收起由 screens.draw 决定
+        page.collapsed = self.collapsed and not self._popped()  # 哪些屏能收起由 screens.draw 决定
         return page
+
+    def _popped(self) -> bool:
+        """按钮结果暂时把收起的页面顶开（不改收起状态，结果过后照旧收起）。"""
+        return self.toast is not None and self.toast is not self._dismissed
 
     def _page(self, now: float) -> Page:
         self._expire(now)
@@ -254,7 +258,9 @@ class Controller:
             if not button.hit(x, y):
                 continue
             if button.name == "fold":
-                self.collapsed = not self.collapsed
+                # 按屏上的样子翻转：按钮结果把页面顶开时点「收起」也立刻收起，这条结果不再顶开。
+                self.collapsed = not (self.collapsed and not self._popped())
+                self._dismissed = self.toast
                 return None
             if button.name == "exit":
                 return self._exit(now)

@@ -8,8 +8,10 @@ touchscreen.TouchScreen().read()、app.need_exit()。
   没有画面时是一张深色底。
 - 界面层：Display.add_channel() 开的 BGRA8888 叠加层，每个像素带 alpha，由显示硬件和底层混合；
   界面只在有变化时重画，画面层单独推。
-界面层打不开时退回单层（近似）：画面并进界面那张图，随界面每 0.5 秒重画一次；半透明的底板
-换成盖在深色底上的不透明颜色（canvas.flat），画面只在底板之间露出来。
+界面层上的颜色一律用 Color.from_rgba 明写 alpha（不透明就是 1.0），不依赖 RGB 转 BGRA 时怎么填 alpha。
+界面层用不了（打不开，或建图、取色、上屏任何一步出错）就关掉它、退回单层（近似）：画面并进界面
+那张图，随界面每 0.5 秒重画一次；半透明的底板换成盖在深色底上的不透明颜色（canvas.flat），画面只在
+底板之间露出来。
 """
 
 from __future__ import annotations
@@ -40,16 +42,28 @@ class MaixCanvas(Canvas):
         self.has_base = base is not None
         self._colors: dict[Color, object] = {}
         self._font = ""
+        self.failed: Exception | None = None  # 界面层上画图出错：这张作废，设备退回单层
 
     def _color(self, color: Color):  # noqa: ANN202
         value = self._colors.get(color)
         if value is None:
-            if self.overlay and len(color) > 3:
-                value = self.mod.Color.from_rgba(*color[:3], color[3] / 255)
+            if self.overlay:
+                value = self.mod.Color.from_rgba(*color[:3], alpha_of(color) / 255)
             else:
                 value = self.mod.Color.from_rgb(*flat(color)[:3])
             self._colors[color] = value
         return value
+
+    def _paint(self, draw) -> None:  # noqa: ANN001
+        """界面层上出错不往外抛，记下来交给设备处理（之后不再画）；单层照常抛出。"""
+        if self.failed is not None:
+            return
+        try:
+            draw()
+        except Exception as exc:
+            if not self.overlay:
+                raise
+            self.failed = exc
 
     def _skip(self, color: Color) -> bool:
         """全透明：界面层本来就是透明的，单层时保留下面的画面。"""
@@ -67,23 +81,26 @@ class MaixCanvas(Canvas):
             if not self.overlay and not self.has_base:
                 self.img.draw_rect(0, 0, WIDTH, HEIGHT, self._color(UNDER), thickness=-1)
             return
-        self.img.draw_rect(0, 0, WIDTH, HEIGHT, self._color(color), thickness=-1)
+        self._paint(lambda: self.img.draw_rect(0, 0, WIDTH, HEIGHT, self._color(color), thickness=-1))
 
     def rect(self, x: int, y: int, w: int, h: int, color: Color) -> None:
         if w > 0 and h > 0 and not self._skip(color):
-            self.img.draw_rect(x, y, w, h, self._color(color), thickness=-1)
+            self._paint(lambda: self.img.draw_rect(x, y, w, h, self._color(color), thickness=-1))
 
     def circle(self, cx: int, cy: int, r: int, color: Color) -> None:
         if not self._skip(color):
-            self.img.draw_circle(cx, cy, r, self._color(color), thickness=-1)
+            self._paint(lambda: self.img.draw_circle(cx, cy, r, self._color(color), thickness=-1))
 
     def text(self, x: int, y: int, s: str, color: Color, size: int, bold: bool = False) -> None:
         if not s or self._skip(color):
             return
-        scale = self._use(size)
-        self.img.draw_string(x, y, s, self._color(color), scale=scale)
-        if bold:
-            self.img.draw_string(x + 1, y, s, self._color(color), scale=scale)
+
+        def draw() -> None:
+            scale = self._use(size)
+            for dx in (0, 1) if bold else (0,):
+                self.img.draw_string(x + dx, y, s, self._color(color), scale=scale)
+
+        self._paint(draw)
 
     def measure(self, s: str, size: int) -> int:
         if not s:
@@ -140,9 +157,16 @@ class MaixDevice:
         try:
             self.ui = self.screen.add_channel()
         except Exception as exc:
-            self.ui = None
-            self._report_once(f"界面叠加层打不开（{type(exc).__name__}），退回单层：画面随界面每 0.5 秒刷新，底板不透明")
+            self._drop_ui(exc)
         self.show_base(None)
+
+    def _drop_ui(self, exc: Exception) -> None:
+        """界面层用不了：关掉它，之后都画单层。只提示一次。"""
+        if self.ui is not None:
+            with contextlib.suppress(Exception):
+                self.ui.close()
+        self.ui = None
+        self._report_once(f"界面叠加层用不了（{type(exc).__name__}），退回单层：画面随界面每 0.5 秒刷新，底板不透明")
 
     def close(self) -> None:
         # 先关界面层再关底层；退出前两层都已推过黑帧。
@@ -168,15 +192,30 @@ class MaixDevice:
 
     def canvas(self) -> MaixCanvas:
         if self.ui is not None:
-            return MaixCanvas(self.image, self.fonts, overlay=True)
+            try:
+                return MaixCanvas(self.image, self.fonts, overlay=True)
+            except Exception as exc:
+                self._drop_ui(exc)
         # 单层：每次重画都从画面重新放大出一张新图，旧界面不会残留。
         img = self._image(self.base) if self.base is not None else None
         return MaixCanvas(self.image, self.fonts, base=img.resize(WIDTH, HEIGHT) if img is not None else None)
 
-    def show(self, canvas: MaixCanvas) -> None:
-        target = self.ui if self.ui is not None else self.screen
-        if target is not None:
-            target.show(canvas.img)
+    def show(self, canvas: MaixCanvas) -> bool:
+        """上屏。界面层出错时退回单层并返回 False：这一帧没上屏，调用方马上按单层重画。"""
+        if canvas.overlay:
+            if self.ui is None:
+                return False
+            try:
+                if canvas.failed is not None:
+                    raise canvas.failed
+                self.ui.show(canvas.img)
+                return True
+            except Exception as exc:
+                self._drop_ui(exc)
+                return False
+        if self.screen is not None:
+            self.screen.show(canvas.img)
+        return True
 
     def _solid_image(self, color: Color):  # noqa: ANN202
         img = self._solid.get(color)

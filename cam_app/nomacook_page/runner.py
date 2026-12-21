@@ -173,7 +173,8 @@ class App:
         self.controller.show(page, draw(canvas, page))
         if not exiting and (self.controller.stop or self.exit_requested):
             return  # 画的途中收到退出信号：这一帧已失效，不上屏
-        self.device.show(canvas)
+        if self.device.show(canvas) is False:
+            return  # 界面层出错，设备已退回单层：下一帧马上重画
         self.shown_speaking = self.controller.voice.speaking(now)
         if not self.controller.harness_clean:
             self.unclean_shown = True
@@ -215,9 +216,10 @@ class App:
             try:
                 # 整段启动在运行锁内：两个实例不会交错。锁一直持有到退出。
                 self.lock = hold_lock(self.paths.lock)
-                recover(self.paths, self.harness.term_wait, self.harness.GONE_WAIT)
-                # 上次被强杀的 feeder 留下的取景画面（只放内存）：Harness 启动前删掉。
+                # 上次被强杀的 feeder 留下的取景画面（只放内存，文件名是自己的）：先删，
+                # 恢复核实不了、提示「请重启」时也不留在内存里。
                 preview.remove(self.paths.preview)
+                recover(self.paths, self.harness.term_wait, self.harness.GONE_WAIT)
                 preflight(self.paths)
                 self._claim()
                 # 启动 Harness 之前先脱离首页服务，否则 Harness 杀首页时 systemd 会把本应用一起清掉。
@@ -274,6 +276,9 @@ class App:
         elif self.device.is_open and not self.controller.harness_clean and not self.unclean_shown:
             # 刚发现没收干净、提示还没画出来就要退出：先补画一次提示，再停 Harness、关屏。
             attempt(lambda: self._draw(self.clock(), exiting=True))
+        if self.device.is_open:
+            # 没收干净时提示留在界面层上，底层先推黑：关界面层时不露出最后一帧画面。
+            attempt(lambda: self.device.show_base(None, BLACK))
         attempt(self.link.stop)
         clean = [False]
         attempt(lambda: clean.__setitem__(0, self.harness.stop()))

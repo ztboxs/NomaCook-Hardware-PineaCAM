@@ -149,6 +149,55 @@ class FeederProcessTest(unittest.TestCase):
         self.assertTrue(gone(pid), "official feeder left running")
         self.assertFalse(os.path.exists(self.preview))
 
+    def test_harness_killed_stops_both(self) -> None:
+        # Harness 被 SIGKILL：它是管道读端唯一的持有人，读端随它关掉，转发 feeder 下一次写就出错退出，
+        # 收掉官方 feeder。转发 feeder 自己不设父进程死亡信号，靠的就是这条路。
+        holder = textwrap.dedent(
+            f"""
+            import os, subprocess, sys, time
+            p = subprocess.Popen([sys.executable, "-c", {RUN!r}, "{W}", "{H}"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE)
+            open(os.environ["FEEDER_PID"], "w").write(str(p.pid))
+            p.stdout.read({SIZE})
+            time.sleep(60)
+            """
+        )
+        pid_file = os.path.join(self.dir.name, "feeder.pid")
+        harness = subprocess.Popen([sys.executable, "-c", holder], env={**self.env, "FAKE_MODE": "forever", "FEEDER_PID": pid_file})
+        self.addCleanup(lambda: (harness.poll() is None and harness.kill(), harness.wait()))
+        official = self.child_pid()
+        self.wait_preview()
+        deadline = time.monotonic() + 5
+        while not os.path.exists(pid_file) or not Path(pid_file).read_text():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        feeder_pid = int(Path(pid_file).read_text())
+        harness.kill()
+        harness.wait()
+        self.assertTrue(gone(feeder_pid), "forwarding feeder left running")
+        self.assertTrue(gone(official), "official feeder left running")
+        self.assertFalse(os.path.exists(self.preview))
+
+    def test_notices_go_to_the_page_stderr(self) -> None:
+        # Harness 的 stderr 指向 /dev/null；页面经环境变量交给它一个指向自己 stderr 的描述符，
+        # 转发 feeder 的提示写到那里（板上就是 last_run.log）。只有提示，没有画面。
+        with tempfile.TemporaryFile() as err:
+            process = subprocess.Popen(
+                [sys.executable, "-c", RUN, str(W), str(H)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(err.fileno(),),
+                env={**self.env, "FAKE_MODE": "exit", "FAKE_PREVIEW": "/nonexistent-dir/preview.rgb",
+                     feeder.STDERR_ENV: str(err.fileno())},
+            )
+            process.communicate(timeout=20)
+            err.seek(0)
+            text = err.read().decode()
+        self.assertIn("[nomacook_feeder] 转发 8x6", text)
+        self.assertIn("取景画面写不进去：FileNotFoundError", text)
+        self.assertLess(len(text), 400)
+
     def test_sigterm_stops_both(self) -> None:
         process = self.start("forever", str(W), str(H))
         pid = self.child_pid()
@@ -261,11 +310,75 @@ class PreviewFileTest(unittest.TestCase):
     def test_does_not_follow_link_at_temporary_name(self) -> None:
         victim = os.path.join(self.dir.name, "victim")
         Path(victim).write_bytes(b"keep")
+        os.chmod(victim, 0o644)
         os.symlink(victim, f"{self.path}.{os.getpid()}.tmp")
-        with self.assertRaises(OSError):
-            preview.write(self.path, preview.Frame(2, 1, 1, b"abcdef"))
-        self.assertEqual(Path(victim).read_bytes(), b"keep")
-        self.assertFalse(os.path.lexists(f"{self.path}.{os.getpid()}.tmp"))
+        preview.write(self.path, preview.Frame(2, 1, 1, b"abcdef"))
+        self.assertEqual(Path(victim).read_bytes(), b"keep")  # 链接指向的文件不动
+        self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o644)
+        self.assertFalse(os.path.islink(self.path))
+        self.assertEqual(preview.read(self.path), preview.Frame(2, 1, 1, b"abcdef"))
+
+    def test_existing_temporary_file_is_not_reused(self) -> None:
+        # 同名临时文件已经在（别人放的、权限宽）：不沿用它的权限和属主，新建一个 600 的。
+        temporary = f"{self.path}.{os.getpid()}.tmp"
+        Path(temporary).write_bytes(b"planted")
+        os.chmod(temporary, 0o644)
+        before = os.stat(temporary).st_ino
+        preview.write(self.path, preview.Frame(2, 1, 1, b"abcdef"))
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertNotEqual(os.stat(self.path).st_ino, before)
+
+    def test_file_planted_after_unlink_is_refused(self) -> None:
+        # 删掉临时文件和新建之间又被人放了一个：排他新建失败，不沿用它，也不改名成正式文件。
+        temporary = f"{self.path}.{os.getpid()}.tmp"
+        real = preview.remove
+        planted: list[str] = []
+
+        def remove_then_plant(path: str) -> None:
+            real(path)
+            if path == temporary and not planted:
+                Path(path).write_bytes(b"planted")
+                planted.append(path)
+
+        preview.remove = remove_then_plant  # type: ignore[assignment]
+        try:
+            with self.assertRaises(FileExistsError):
+                preview.write(self.path, preview.Frame(2, 1, 1, b"abcdef"))
+        finally:
+            preview.remove = real  # type: ignore[assignment]
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_read_allocates_only_the_frame_size(self) -> None:
+        preview.write(self.path, preview.Frame(256, 192, 1, bytes(256 * 192 * 3)))
+        asked: list[int] = []
+        real = os.fdopen
+
+        def spy(fd, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+            file = real(fd, *args, **kwargs)
+
+            class Reading:
+                def __enter__(self):  # noqa: ANN204
+                    return self
+
+                def __exit__(self, *exc) -> None:  # noqa: ANN002
+                    file.close()
+
+                def read(self, n: int = -1) -> bytes:
+                    asked.append(n)
+                    return file.read(n)
+
+                def fileno(self) -> int:
+                    return file.fileno()
+
+            return Reading()
+
+        preview.os.fdopen = spy  # type: ignore[assignment]
+        try:
+            frame = preview.read(self.path)
+        finally:
+            preview.os.fdopen = real  # type: ignore[assignment]
+        self.assertEqual(frame.seq, 1)
+        self.assertLessEqual(max(asked), 256 * 192 * 3 + preview.HEAD.size)  # 不按 3MB 上限分配
 
     def test_bad_files_read_as_nothing(self) -> None:
         self.assertIsNone(preview.read(self.path))

@@ -15,8 +15,13 @@ from nomacook_page.canvas import CLEAR, UNDER, glass  # noqa: E402
 from nomacook_page.preview import Frame  # noqa: E402
 
 
+FAIL: set[str] = set()  # 测试里让哪一步失败：bgra（建 BGRA 图）、rgba（from_rgba）、ui_show（推界面层）
+
+
 class FakeImage:
     def __init__(self, width: int, height: int, fmt: str, bg=None, source=None) -> None:  # noqa: ANN001
+        if fmt == "BGRA8888" and "bgra" in FAIL:
+            raise TypeError("no BGRA image")
         self.width, self.height, self.format, self.bg, self.source = width, height, fmt, bg, source
         self.ops: list[tuple] = []
 
@@ -52,6 +57,8 @@ class FakeDisplay:
         return FakeDisplay(self.log, "ui")
 
     def show(self, img, fit=None) -> None:  # noqa: ANN001
+        if self.name == "ui" and "ui_show" in FAIL:
+            raise RuntimeError("ui show failed")
         if self.show_error and fit is not None:
             raise TypeError("unexpected keyword")
         self.log.append(("show", self.name, img, fit))
@@ -61,12 +68,17 @@ class FakeDisplay:
 
 
 def fake_maix(log: list, channel_error: bool = False, from_bytes_error: bool = False, show_error: bool = False) -> types.ModuleType:
+    def from_rgba(r, g, b, a):  # noqa: ANN001, ANN202
+        if "rgba" in FAIL and a > 0:  # 建透明底图用的 (0,0,0,0) 照常
+            raise ValueError("bad alpha")
+        return ("rgba", r, g, b, round(a, 3))
+
     image = types.SimpleNamespace()
     image.Format = types.SimpleNamespace(FMT_RGB888="RGB888", FMT_BGRA8888="BGRA8888")
     image.Fit = types.SimpleNamespace(FIT_COVER="cover")
     image.Color = types.SimpleNamespace(
         from_rgb=lambda r, g, b: ("rgb", r, g, b),
-        from_rgba=lambda r, g, b, a: ("rgba", r, g, b, round(a, 3)),
+        from_rgba=from_rgba,
     )
     image.Image = FakeImage
     image.load_font = lambda name, path, size: None
@@ -92,6 +104,7 @@ FRAME = Frame(256, 192, 3, bytes(256 * 192 * 3))
 
 class MaixDeviceTest(unittest.TestCase):
     def device(self, **kwargs):  # noqa: ANN003, ANN201
+        self.addCleanup(FAIL.clear)
         self.log: list = []
         sys.modules["maix"] = fake_maix(self.log, **kwargs)
         self.addCleanup(sys.modules.pop, "maix", None)
@@ -127,8 +140,10 @@ class MaixDeviceTest(unittest.TestCase):
         canvas.text(10, 10, "炒番茄", (255, 255, 255), 30)
         self.assertEqual(canvas.img.ops, [
             ("rect", 0, 0, 640, 110, ("rgba", 52, 54, 77, round(176 / 255, 3))),
-            ("text", 10, 10, "炒番茄", ("rgb", 255, 255, 255)),
+            ("text", 10, 10, "炒番茄", ("rgba", 255, 255, 255, 1.0)),  # 不透明色也明写 alpha=1
         ])
+        canvas.fill((0, 0, 0))
+        self.assertEqual(canvas.img.ops[-1], ("rect", 0, 0, 640, 480, ("rgba", 0, 0, 0, 1.0)))
         device.show(canvas)
         self.assertIs(self.shows("ui")[-1][2], canvas.img)  # 界面推到叠加层，不碰底层
         self.assertEqual(len(self.shows("screen")), 2)
@@ -141,7 +156,7 @@ class MaixDeviceTest(unittest.TestCase):
 
     def test_without_overlay_falls_back_to_single_layer_approximation(self) -> None:
         device = self.device(channel_error=True)
-        self.assertIn("界面叠加层打不开", self.err.getvalue())
+        self.assertIn("界面叠加层用不了", self.err.getvalue())
         self.assertEqual(self.shows("screen"), [])
         canvas = device.canvas()
         canvas.fill(CLEAR)  # 没有画面：深色底
@@ -182,6 +197,38 @@ class MaixDeviceTest(unittest.TestCase):
         canvas = device.canvas()
         device.show(canvas)
         self.assertIs(self.shows("ui")[-1][2], canvas.img)  # 界面照常
+
+    def overlay_fails(self, step: str, lost_frame: bool = True) -> None:
+        from contextlib import redirect_stderr
+
+        device = self.device()
+        self.assertIsNotNone(device.ui)
+        FAIL.add(step)
+        with redirect_stderr(self.err):
+            canvas = device.canvas()
+            canvas.fill(CLEAR)
+            canvas.rect(0, 0, 640, 110, glass((52, 54, 77), 176))
+            canvas.text(10, 10, "炒番茄", (255, 255, 255), 30)
+            shown = device.show(canvas)
+        self.assertIsNone(device.ui)  # 叠加层关掉，退回单层
+        self.assertIn(("close", "ui"), self.log)
+        self.assertIs(shown, not lost_frame)  # 画到一半才出错：这一帧没上屏，页面马上按单层重画
+        self.assertEqual(self.err.getvalue().count("界面叠加层用不了"), 1)
+        canvas = device.canvas()  # 之后都是单层
+        self.assertEqual(canvas.img.format, "RGB888")
+        canvas.fill(CLEAR)
+        canvas.text(10, 10, "炒番茄", (255, 255, 255), 30)
+        self.assertIs(device.show(canvas), True)
+        self.assertIs(self.shows("screen")[-1][2], canvas.img)
+
+    def test_bgra_image_failure_falls_back_to_single_layer(self) -> None:
+        self.overlay_fails("bgra", lost_frame=False)  # 建图就失败：当场换成单层画布
+
+    def test_from_rgba_failure_falls_back_to_single_layer(self) -> None:
+        self.overlay_fails("rgba")
+
+    def test_ui_show_failure_falls_back_to_single_layer(self) -> None:
+        self.overlay_fails("ui_show")
 
 
 if __name__ == "__main__":

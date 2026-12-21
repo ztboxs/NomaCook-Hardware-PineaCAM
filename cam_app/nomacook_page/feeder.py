@@ -3,13 +3,18 @@
 Harness 以 `nice -n 5 python3 feeder.py [宽 高] [--fps N] [--hmirror] [--vflip]` 启动它。它做三件事：
 
 1. 经 launch.py 启动官方 feeder_camera.py 为子进程，参数原样传过去；子进程设父进程死亡信号，
-   本进程被强杀（Harness 停 feeder 时直接 SIGKILL）时官方 feeder 跟着退出。
+   本进程被强杀（Harness 停 feeder 时直接 SIGKILL）时官方 feeder 跟着退出。本进程自己不设：
+   Linux 的父进程死亡信号绑在创建它的线程上，Harness 换线程建相机时会误杀；Harness 没了时
+   管道读端随它关掉，下一次写出错就会退出。
 2. 官方 feeder 的输出（[u32 LE 长度][RGB888]）逐字节原样转发给 Harness，不改内容、不改节奏。
 3. 每 3 帧取一帧，长宽各缩一半，原子写到 /dev/shm（见 preview.py），给页面当取景画面。
 
 退出：官方 feeder 退出（读到结束）→ 本进程跟着退出，退出码随它；Harness 关管道（写出错）、
-收到 SIGTERM/SIGINT/SIGHUP、或 Harness 自己没了（父进程死亡信号）→ 收掉官方 feeder 再退出。
+收到 SIGTERM/SIGINT/SIGHUP、或 Harness 自己没了（管道断开）→ 收掉官方 feeder 再退出。
 两种情况都删掉取景文件。画面只放内存，不打印、不落盘、不上传。只用标准库。
+
+提示：Harness 的 stderr 指向 /dev/null。页面经环境变量 NOMACOOK_FEEDER_STDERR 交给它一个指向页面
+stderr（last_run.log）的描述符，本进程的提示写到那里；只有几行文字，没有画面。
 """
 
 from __future__ import annotations
@@ -30,6 +35,25 @@ OFFICIAL = "/maixapp/modelbest/current/apps/map_omni_cam2/feeder_camera.py"
 EVERY = 3
 CHUNK = 1 << 20
 STOP_WAIT = 2.0
+STDERR_ENV = "NOMACOOK_FEEDER_STDERR"
+
+
+def _notices() -> None:
+    """有页面交来的描述符就把 stderr 换成它（官方 feeder 由 close_fds 启动，拿不到）。"""
+    value = os.environ.pop(STDERR_ENV, "")
+    if value.isdigit():
+        try:
+            os.dup2(int(value), 2)
+            os.close(int(value))
+        except OSError:
+            pass
+
+
+def say(text: str) -> None:
+    try:
+        print(f"[nomacook_feeder] {text}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def frame_size(argv: list[str]) -> tuple[int, int]:
@@ -84,7 +108,7 @@ def forward(src, out: int, width: int, height: int, path: str) -> bool:  # noqa:
                 preview.write(path, preview.Frame(w, h, count, small))
             except OSError as exc:
                 if not warned:
-                    print(f"[nomacook_feeder] 取景画面写不进去：{type(exc).__name__}，只转发", file=sys.stderr, flush=True)
+                    say(f"取景画面写不进去：{type(exc).__name__}，只转发")
                     warned = True
         else:
             # 长度不符（Harness 会跳过）或不取样的帧：分块转发，不整帧读进内存。
@@ -106,8 +130,9 @@ def main(argv: list[str], *, official: str = OFFICIAL, path: str = preview.PATH)
     os.close(null)
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, _stop)
-    launch.set_parent_death_signal()  # Harness 没了：本进程收到 SIGTERM，照常收尾
+    _notices()
     width, height = frame_size(argv)
+    say(f"转发 {width}x{height}，取景画面每 {EVERY} 帧写一次")
     child = subprocess.Popen(
         [sys.executable, "-I", os.path.abspath(launch.__file__), str(os.getpid()), sys.executable, official, *argv],
         stdin=subprocess.DEVNULL,
