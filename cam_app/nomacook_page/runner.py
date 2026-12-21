@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Callable
 
@@ -14,7 +15,7 @@ from .controller import Controller
 from .harness import Busy, Harness, Notice, Paths, preflight
 from .logs import LogFollower, remove_log
 from .home import Home
-from .owner import OwnerRecord, recover
+from .owner import OwnerRecord, hold_lock, recover
 from .screens import draw
 
 FRAME = 0.5  # 没有变化时每 0.5 秒重画一次（计时每秒变）
@@ -53,6 +54,7 @@ class App:
         self.exit_requested = False
         self.notice_until: float | None = None
         self.harness_started = False
+        self.lock: int | None = None
 
     def request_exit(self) -> None:
         """信号处理器只调这个：设退出标记，由主循环收尾，不打断正在进行的清理。"""
@@ -70,7 +72,7 @@ class App:
         self.follower = LogFollower(self.paths.log)
         self.harness_started = True
         self.harness.start()
-        self.owner.update(log_inode=self.harness.log_inode, **self.harness.record())
+        self._record_harness(log_inode=self.harness.log_inode)
         deadline = self.clock() + CAMERA_WAIT
         while self.clock() < deadline and not self._should_exit():
             lines = self.follower.lines()
@@ -84,6 +86,11 @@ class App:
             self.sleep(0.1)
         self.device.open()
         self.dirty = True
+
+    def _record_harness(self, **values) -> None:  # noqa: ANN003
+        """把 Harness 和跟踪到的进程写进运行记录，下次启动时用来核实归属。"""
+        self.harness.changed = False
+        self.owner.update(**values, **self.harness.record())
 
     def _apply(self, lines: list[str]) -> None:
         from .logs import parse_line
@@ -106,11 +113,12 @@ class App:
         controller = self.controller
         self._apply(self.follower.lines())
         code = self.harness.exited()
+        if self.harness.changed:
+            self._record_harness()
         if code is not None and controller.harness_exit is None:
             controller.harness_exited(code, self.harness.clean)
-            if not self.harness.clean:
-                # 记下没收干净的进程：本应用之后被强杀时，下次启动的恢复会接手。
-                self.owner.update(**self.harness.record())
+            # 记下没收干净的进程：本应用之后被强杀时，下次启动的恢复按记录核实。
+            self._record_harness()
             self.dirty = True
         while not self.link.results.empty():
             op, result = self.link.results.get_nowait()
@@ -146,7 +154,7 @@ class App:
     def _restart(self) -> None:
         """重启前和第一次打开一样重新检查：别的 Harness、绑定、配置，以及 busy 仍是自己的。"""
         if not self.harness.stop():
-            self.owner.update(**self.harness.record())
+            self._record_harness()
             self.controller.harness_exited(self.controller.harness_exit or 0, False)
             self.dirty = True
             return
@@ -166,6 +174,8 @@ class App:
     def run(self) -> None:
         try:
             try:
+                # 整段启动在运行锁内：两个实例不会交错。锁一直持有到退出。
+                self.lock = hold_lock(self.paths.lock)
                 recover(self.paths, self.harness.term_wait, self.harness.GONE_WAIT)
                 preflight(self.paths)
                 self._claim()
@@ -218,12 +228,18 @@ class App:
         attempt(self.device.close)
         if self.harness_started:
             attempt(lambda: remove_log(self.paths.log, self.harness.log_inode))
+        released = [False]
         if clean[0]:
-            attempt(self.busy.release)
+            attempt(lambda: released.__setitem__(0, self.busy.release()))
+        if released[0]:
             attempt(self.owner.remove)
         else:
-            attempt(lambda: self.owner.update(**self.harness.record()))
-        # 最后把首页拉回来（本次杀过它，或它不在运行）。后台执行，不等。
+            # 没收干净或 busy 没删掉：留着记录（只有本实例写过才会更新），下次启动按它核实。
+            attempt(self._record_harness)
+        if self.lock is not None:
+            attempt(lambda: os.close(self.lock))
+            self.lock = None
+        # 最后一步：只有本实例这次杀过首页，才发后台命令，等本进程退出、放开显示后再拉起首页。
         attempt(self.home.restore)
         if errors:
             raise errors[0]

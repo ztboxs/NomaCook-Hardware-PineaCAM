@@ -28,6 +28,8 @@ class Paths:
     # 只属于 NomaCook 的运行记录：页面和 Harness 的进程号、启动时间，用来在下次启动时核实 busy 归属。
     # 不放在 OTA 管理的 /maixapp/modelbest/ 下（那里只写 busy）。
     owner: str = "/root/nomacook_cam_owner.json"
+    # 运行锁：NomaCook 运行期间一直持有，两个实例的启动和恢复不会交错。
+    lock: str = "/root/nomacook_cam.lock"
     proc: str = "/proc"
 
     @property
@@ -126,14 +128,6 @@ def boot_id(proc: str) -> str:
     return _read(f"{proc}/sys/kernel/random/boot_id").strip()
 
 
-def uses_our_config(proc: str, pid: int, config: str) -> bool:
-    """命令行带 --config <NomaCook 专用配置> 的进程。首页 O5 Harness 用的是 /root/o5_config.json。"""
-    args = _read(f"{proc}/{pid}/cmdline").split("\0")
-    return any(args[i] == "--config" and args[i + 1] == config for i in range(len(args) - 1)) or (
-        f"--config={config}" in args
-    )
-
-
 def running(proc: str, pid: int, identity: str | None) -> bool:
     """进程号还是那个进程（启动时间一致，没有退出成僵尸）且还在。"""
     if identity is None or process_identity(proc, pid) != identity:
@@ -212,16 +206,19 @@ class Busy:
         except OSError:
             return False
 
-    def release(self) -> None:
-        """只删内容是自己进程号的标记。"""
+    def release(self) -> bool:
+        """只删内容是自己进程号的标记。返回自己的标记是否已经不在（没删掉时返回 False）。"""
         if not self.claimed:
-            return
+            return True
         try:
             if self.path.read_text().strip() == self.pid:
                 self.path.unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            return False
         self.claimed = False
+        return True
 
 
 class Harness:
@@ -256,6 +253,10 @@ class Harness:
         self.code: int | None = None
         self.identity: str | None = None
         self.owned: dict[int, str] = {}
+        # 跟踪到的进程的命令行，写进运行记录，下次启动时用来核实归属。
+        self.cmdlines: dict[int, str] = {}
+        # 跟踪到新进程后置位，由页面写进运行记录后清掉。
+        self.changed = False
         self._next_track = 0.0
 
     def command(self) -> list[str]:
@@ -280,6 +281,7 @@ class Harness:
         self.stopping = False
         self.code = None
         self.owned = {}
+        self.cmdlines = {}
         argv = self.command()
         if self.guard:
             argv = [sys.executable, "-I", LAUNCHER, str(os.getpid()), *argv]
@@ -320,7 +322,10 @@ class Harness:
             return
         root = self.process.pid
         for pid, identity in descendants(self.paths.proc, root) + group_members(self.paths.proc, root):
-            self.owned[pid] = identity
+            if self.owned.get(pid) != identity:
+                self.owned[pid] = identity
+                self.cmdlines[pid] = _read(f"{self.paths.proc}/{pid}/cmdline")
+                self.changed = True
 
     def _targets(self) -> dict[int, str]:
         process = self.process
@@ -444,9 +449,15 @@ class Harness:
         self.owned = dict(self.survivors)
 
     def record(self) -> dict:
-        """写进运行记录的 Harness 身份和没收干净的进程。"""
+        """写进运行记录：Harness 和跟踪到的、没收干净的进程（进程号、启动时间、命令行）。"""
         process = self.process
+        root = None
+        if process is not None and self.identity:
+            # exec 之后 /proc/<pid>/cmdline 就是这条命令（以 \0 分隔并结尾）。
+            root = [process.pid, self.identity, "\0".join(self.command()) + "\0"]
+        procs = {**self.owned, **self.survivors}
+        procs.pop(process.pid if process is not None else 0, None)
         return {
-            "harness": [process.pid, self.identity] if process is not None and self.identity else None,
-            "survivors": sorted([pid, identity] for pid, identity in self.survivors.items()),
+            "harness": root,
+            "procs": sorted([pid, identity, self.cmdlines.get(pid, "")] for pid, identity in procs.items()),
         }

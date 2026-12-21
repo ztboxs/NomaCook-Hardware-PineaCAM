@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "cam_app"))
 
 from nomacook_page.canvas import RecordingCanvas  # noqa: E402
+from nomacook_page.home import Home  # noqa: E402
 from nomacook_page.harness import (  # noqa: E402
     Busy,
     Harness,
@@ -115,6 +116,7 @@ class Fixture(unittest.TestCase):
             busy=str(base / "modelbest" / "run" / "busy"),
             binding=str(base / "binding.json"),
             owner=str(base / "owner.json"),
+            lock=str(base / "nomacook.lock"),
             proc=str(base / "proc"),
         )
         # 本测试进程就是“页面”：写进模拟的 /proc，运行记录里才有可核实的启动时间。
@@ -465,7 +467,7 @@ SESSION = {
 class RunnerTest(Fixture):
     def app(self, device: FakeDevice, status: dict | None = SESSION) -> tuple[App, FakeLink]:
         link = FakeLink(status)
-        app = App(device, self.paths, harness=Harness(self.paths), link=link, sleep=lambda _s: time.sleep(0.005))
+        app = App(device, self.paths, harness=Harness(self.paths), link=link, home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
         return app, link
 
     def test_harness_starts_before_screen_and_everything_is_released(self) -> None:
@@ -640,7 +642,7 @@ class SignalTest(Fixture):
         main = _load_main()
         self.mode("stubborn")
         device = FakeDevice(frames=30)
-        app = App(device, self.paths, harness=Harness(self.paths, term_wait=1.0), link=FakeLink(SESSION),
+        app = App(device, self.paths, harness=Harness(self.paths, term_wait=1.0), link=FakeLink(SESSION), home=Home(enabled=False),
                   sleep=lambda _s: time.sleep(0.005))
         old = signal.getsignal(signal.SIGTERM)
         self.addCleanup(signal.signal, signal.SIGTERM, old)
@@ -666,7 +668,7 @@ class SignalTest(Fixture):
 
         main = _load_main()
         device = FakeDevice(frames=100_000)
-        app = App(device, self.paths, harness=Harness(self.paths), link=FakeLink(SESSION),
+        app = App(device, self.paths, harness=Harness(self.paths), link=FakeLink(SESSION), home=Home(enabled=False),
                   sleep=lambda _s: time.sleep(0.005))
         old = signal.getsignal(signal.SIGTERM)
         self.addCleanup(signal.signal, signal.SIGTERM, old)

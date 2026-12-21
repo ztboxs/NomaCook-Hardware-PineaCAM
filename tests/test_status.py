@@ -433,6 +433,45 @@ class TouchTest(StatusCase):
         self.assertEqual(self.actions("confirm_stage"), [])
         self.assertTrue(self.call("pause_cooking", context_ref=voice)["accepted"])
 
+    def hold(self, name: str, work) -> tuple[threading.Thread, threading.Event]:  # noqa: ANN001
+        """让 client.<name> 先完成请求，再停住，直到放行（模拟结果晚到）。"""
+        client = self.service.client
+        real = getattr(client, name)
+        release, done = threading.Event(), threading.Event()
+
+        def slow(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            found = real(*args, **kwargs)
+            done.set()
+            release.wait(5)
+            return found
+
+        setattr(client, name, slow)
+        worker = threading.Thread(target=work)
+        worker.start()
+        self.assertTrue(done.wait(5))
+        setattr(client, name, real)
+        return worker, release
+
+    def test_late_empty_read_keeps_new_session_ref(self) -> None:
+        # 语音读到“没有会话”，结果晚到；这期间手机开了新会话，语音已拿到新引用。
+        self.backend.session = None
+        worker, release = self.hold("read_session", lambda: self.call("get_cooking_context"))
+        self.backend.session = Session()
+        voice = self.ref()
+        release.set()
+        worker.join()
+        self.assertTrue(self.call("pause_cooking", context_ref=voice)["accepted"])
+
+    def test_late_action_receipt_of_older_session_keeps_new_ref(self) -> None:
+        # 旧会话的暂停回执晚到；这期间换了新会话，语音已拿到新引用。
+        old = self.ref()
+        worker, release = self.hold("_send", lambda: self.call("pause_cooking", context_ref=old))
+        self.backend.session = Session()
+        voice = self.ref()
+        release.set()
+        worker.join()
+        self.assertTrue(self.call("pause_cooking", context_ref=voice)["accepted"])
+
     def test_stale_view_of_older_session_keeps_voice_ref(self) -> None:
         old = self.status()["session"]["view_ref"]
         self.backend.session = Session()

@@ -6,11 +6,15 @@ systemd 清理整个 cgroup，留在里面的 NomaCook 会被一起杀掉，屏�
 
 所以 NomaCook 在启动 Harness 之前照预装外壳的做法先自己逃逸：写 /sys/fs/cgroup/cgroup.procs，
 核实已经不在 launcher.service 里，setsid（失败忽略），再 `pkill -9 -f launcher_daemon`（必须 -9：
-daemon 处理 TERM 时会先杀它启动的应用）。迁移失败就不杀 daemon，提示后安全退出。
+daemon 处理 TERM 时会先杀它启动的应用）。只有复读成功且确认已不在 launcher.service 里才杀
+daemon；读不了、解析不了、写入失败都当作失败：不杀、不启动 Harness，提示后安全退出。
 Harness 继承根 cgroup，它自己的逃逸检查会跳过。
 
-无界面的 Harness 退出时不会恢复首页，所以 NomaCook 退出时：本次杀过 daemon，或首页服务不在运行，
-就在后台执行 `systemctl start launcher.service`，不等它。
+无界面的 Harness 退出时不会恢复首页，所以只有本实例这次真的杀过 daemon，退出的最后一步才发一条
+脱离本进程的后台命令：等 NomaCook 进程退出后再等 2 秒，才 `systemctl start launcher.service`。
+首页必须在 NomaCook 彻底放开显示（进程退出）之后再起：板上实测 NomaCook 还占着 /dev/ax*、/dev/fb*
+时拉起首页，首页会因显示初始化失败退出、弹「App launcher error」。因已有实例、设备被占用等原因没走到这一步就退出的，
+不拉首页：首页可能是别的前台应用让它停下的。
 """
 
 from __future__ import annotations
@@ -24,6 +28,11 @@ from typing import Any
 from .harness import Notice
 
 SERVICE = "launcher.service"
+# $1 是 NomaCook 的进程号：等它退出（最多约 20 秒），再等 2 秒放开显示，然后拉起首页。
+RESTORE_SCRIPT = (
+    'i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.2; i=$((i+1)); done; '
+    "sleep 2; exec systemctl start " + SERVICE
+)
 
 
 def _write(path: str, text: str) -> None:
@@ -58,22 +67,31 @@ class Home:
         self.enabled = sys.platform.startswith("linux") if enabled is None else enabled
         self.killed_daemon = False
 
-    def inside_launcher(self) -> bool:
+    def inside_launcher(self) -> bool | None:
+        """是否在首页服务的 cgroup 里。读不了或格式不对返回 None（不知道）。"""
         try:
             with open(self.cgroup, encoding="utf-8", errors="replace") as file:
-                return SERVICE in file.read()
+                lines = file.read().split()
         except OSError:
-            return False
+            return None
+        if not lines or any(line.count(":") < 2 for line in lines):
+            return None
+        return any(SERVICE in line for line in lines)
 
     def leave_launcher(self) -> None:
-        """在启动 Harness 之前调用。不在首页服务里就什么都不做。"""
-        if not self.enabled or not self.inside_launcher():
+        """在启动 Harness 之前调用。确认不在首页服务里就什么都不做。"""
+        if not self.enabled:
             return
+        inside = self.inside_launcher()
+        if inside is False:
+            return
+        if inside is None:
+            raise self._stuck()
         try:
             self.write(self.procs, str(self.pid))
         except OSError:
             raise self._stuck() from None
-        if self.inside_launcher():
+        if self.inside_launcher() is not False:
             raise self._stuck()
         try:
             self.setsid()
@@ -90,22 +108,12 @@ class Home:
             "继续启动会让首页和语音一起被关掉，这次不启动。请重启设备后再试。",
         )
 
-    def running(self) -> bool:
-        try:
-            done = self.run(["systemctl", "is-active", "--quiet", SERVICE], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return getattr(done, "returncode", 1) == 0
-
     def restore(self) -> None:
-        """退出时调用：本次杀过首页，或首页不在运行，就在后台拉起它，不等结果。"""
-        if not self.enabled:
-            return
-        if not self.killed_daemon and self.running():
+        """退出的最后一步：只有本实例这次杀过首页，才发后台命令在本进程退出后拉起它，不等结果。"""
+        if not self.enabled or not self.killed_daemon:
             return
         self.popen(
-            ["systemctl", "start", SERVICE],
+            ["sh", "-c", RESTORE_SCRIPT, "nomacook-home", str(self.pid)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

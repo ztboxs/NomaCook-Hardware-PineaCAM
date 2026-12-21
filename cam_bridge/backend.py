@@ -113,6 +113,10 @@ def _invalid(message: str) -> BridgeError:
     return BridgeError("MEDIA_UNAVAILABLE", message, 502, True)
 
 
+# “没有进行中的会话”在读取先后判断里的位置。
+NO_SESSION = ("", 0)
+
+
 class BackendClient:
     def __init__(self, config: Config) -> None:
         self.config = config
@@ -449,7 +453,9 @@ class BackendClient:
             unknown = self._unknown_action
         if found is None:
             with self._lock:
-                self._contexts.clear()
+                # 比已知的读数旧（读完前别的线程已读到新会话）就不清，免得清掉更新的引用。
+                if self._note(NO_SESSION, seq):
+                    self._contexts.clear()
             text = "当前没有进行中的做菜会话。"
             result: dict[str, Any] = {"ok": True, "active": False, "message": text, "speech": text}
             self._add_previous_action(result, unknown, None)
@@ -580,6 +586,8 @@ class BackendClient:
     ) -> dict[str, Any]:
         action, confirmation, label = ACTIONS[tool]
         state, newly_claimed = self._claim(values["context_ref"], request_id)
+        # 发出前取序号：回执晚到时按发出的先后登记，不盖过这期间读到的新会话。
+        seq = self.next_read()
         payload: dict[str, Any] = {}
         if action in {"confirm_stage", "correct_stage"}:
             payload = {"focus_goal_id": state.focus_goal_id, "stage_revision": state.stage_revision}
@@ -611,16 +619,16 @@ class BackendClient:
                 raise
             if exc.code == STALE:
                 # 会话代数变了（手机上开始或继续过），不重新提交，只返回最新状态。
-                raise self._failed(exc, label, state, self._latest(state, exc, deadline)) from exc
+                raise self._failed(exc, label, state, self._latest(state, exc, deadline), seq) from exc
             if exc.code != CONFLICT:
-                raise self._rejected(state, label, exc, deadline) from exc
+                raise self._rejected(state, label, exc, deadline, seq) from exc
             # 重新提交的话轮沿用来源前缀：语音是 turn-，屏幕是 touch-。
             source = input_turn_ref.split("-", 1)[0]
             return self._recover(
-                state, request_id, action, confirmation, label, payload, exc, deadline, source
+                state, request_id, action, confirmation, label, payload, exc, deadline, source, seq
             )
         self._forget_unknown(request_id)
-        return self._action_result(state, action, result, result["replayed"])
+        return self._action_result(state, action, result, result["replayed"], seq)
 
     def _forget_unknown(self, *request_ids: str) -> None:
         with self._lock:
@@ -638,11 +646,12 @@ class BackendClient:
         conflict: BridgeError,
         deadline: float,
         source: str = "turn",
+        seq: int | None = None,
     ) -> dict[str, Any]:
         """版本冲突后读取最新状态。只有控制版本变了时，用新版本重新提交一次。"""
         latest = self._latest(state, conflict, deadline)
         if latest is None or not self._only_control_changed(state, latest[0]):
-            raise self._failed(conflict, label, state, latest)
+            raise self._failed(conflict, label, state, latest, seq)
         fresh = latest[0]
         # 新的请求编号和话轮：Backend 不为被拒绝的请求登记幂等记录或消耗话轮。
         retry_id, retry_turn = f"cam-{uuid.uuid4().hex}", f"{source}-{uuid.uuid4().hex}"
@@ -657,9 +666,9 @@ class BackendClient:
                 raise
             # 重新提交被明确拒绝：不再提交。旧引用已经作废，返回最新状态和新引用。
             latest = self._latest(fresh, exc, deadline)
-            raise self._failed(exc, label, fresh, latest) from exc
+            raise self._failed(exc, label, fresh, latest, seq) from exc
         self._forget_unknown(request_id, retry_id)
-        return self._action_result(fresh, action, result, result["replayed"])
+        return self._action_result(fresh, action, result, result["replayed"], seq)
 
     @staticmethod
     def _only_control_changed(old: ContextState, new: ContextState) -> bool:
@@ -682,7 +691,7 @@ class BackendClient:
             return None
 
     def _rejected(
-        self, state: ContextState, label: str, error: BridgeError, deadline: float
+        self, state: ContextState, label: str, error: BridgeError, deadline: float, seq: int | None = None
     ) -> BridgeError:
         """Backend 明确拒绝或请求没有发出：说明这次没有提交，不说成功，也不承诺会重新读取。"""
         if error.code != NOT_ACTIVE:
@@ -690,7 +699,7 @@ class BackendClient:
             return error
         # 会话不在可操作状态：读取一次状态，按状态说明原因。
         latest = self._latest(state, error, deadline)
-        return self._failed(error, label, state, latest)
+        return self._failed(error, label, state, latest, seq)
 
     def _failed(
         self,
@@ -698,6 +707,7 @@ class BackendClient:
         label: str,
         old: ContextState,
         latest: tuple[ContextState, dict[str, Any]] | None,
+        seq: int | None = None,
     ) -> BridgeError:
         """没有提交的结果。读到了最新状态就附带新引用、上下文和当前步骤。"""
         lead = f"这次{label}没有提交，"
@@ -736,11 +746,11 @@ class BackendClient:
             return error
         keys = ("reread_required", "context_ref", "context", "speech", "content_truncated")
         error.extra = {key: result[key] for key in keys if key in result}
-        self._remember(fresh)
+        self._remember(fresh, seq)
         return error
 
     def _action_result(
-        self, state: ContextState, action: str, result: dict[str, Any], replayed: bool
+        self, state: ContextState, action: str, result: dict[str, Any], replayed: bool, seq: int | None = None
     ) -> dict[str, Any]:
         """Backend 已经接受动作，这里的任何问题都不能再变成失败。"""
         common = {"ok": True, "accepted": True, "action": action, "replayed": replayed}
@@ -764,7 +774,7 @@ class BackendClient:
             }
             if not self._fit(full, message):
                 raise ValueError("result too long")
-            self._remember(new_state)
+            self._remember(new_state, seq)
             return full
         except Exception as exc:
             LOG.warning("accepted action result not usable: %s", type(exc).__name__)

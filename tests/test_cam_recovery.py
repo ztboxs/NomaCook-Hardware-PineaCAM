@@ -1,8 +1,8 @@
 """页面被强杀后的启动恢复、清理没收干净、启动小程序。
 
-电脑上没有 /proc：按 Linux 的语义把真实进程写进模拟的 /proc（启动时间、进程组、会话、命令行、
-开机编号），进程是否存活用真实的 kill(pid, 0) 判断。页面被 SIGKILL 后，Linux 内核按
-PR_SET_PDEATHSIG 给 Harness 发 SIGTERM，这里由测试补发。
+原则：证据不足就不杀、不删，提示重启板子。电脑上没有 /proc：按 Linux 的语义把真实进程写进
+模拟的 /proc（启动时间、进程组、会话、命令行、开机编号），进程是否存活用真实的 kill(pid, 0)
+判断。页面被 SIGKILL 后，Linux 内核按 PR_SET_PDEATHSIG 给 Harness 发 SIGTERM，这里由测试补发。
 """
 
 from __future__ import annotations
@@ -24,7 +24,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from nomacook_page import launch  # noqa: E402
 from nomacook_page.harness import Harness, Notice  # noqa: E402
-from nomacook_page.owner import recover  # noqa: E402
+from nomacook_page.home import Home  # noqa: E402
+from nomacook_page.owner import hold_lock, recover  # noqa: E402
 from nomacook_page.runner import App  # noqa: E402
 from test_cam_harness import SESSION, FakeDevice, FakeLink, Fixture, _gone, _kill_quietly, write_proc  # noqa: E402
 
@@ -34,6 +35,7 @@ PAGE = textwrap.dedent(
     from pathlib import Path
     sys.path[:0] = [{cam_app!r}, {tests!r}]
     from nomacook_page.harness import Harness, Paths
+    from nomacook_page.home import Home
     from nomacook_page.runner import App
     from test_cam_harness import SESSION, FakeDevice, FakeLink, write_proc
 
@@ -48,10 +50,12 @@ PAGE = textwrap.dedent(
         return process
 
     harness = Harness(paths, popen=popen, term_wait=0.5, guard=False)
-    App(FakeDevice(frames=10**9), paths, harness=harness, link=FakeLink(SESSION),
+    harness.TRACK_EVERY = 0.1
+    App(FakeDevice(frames=10**9), paths, harness=harness, link=FakeLink(SESSION), home=Home(enabled=False),
         sleep=lambda _s: time.sleep(0.01)).run()
     """
 )
+SLEEP = [sys.executable, "-c", "import time; time.sleep(30)"]
 
 
 class Case(Fixture):
@@ -71,24 +75,46 @@ class Case(Fixture):
             time.sleep(0.02)
         self.fail("timed out")
 
+    def sleeper(self, **kwargs) -> subprocess.Popen:  # noqa: ANN003
+        process = subprocess.Popen(SLEEP, **kwargs)
+        self.addCleanup(lambda: (process.kill(), process.wait()))
+        return process
+
     def record(self, **values) -> dict:  # noqa: ANN003
         data = {
             "boot": "boot-a",
             "page": [999_101, "7000"],
             "busy": "999101",
-            "log": self.paths.log,
             "log_inode": None,
             "harness": None,
-            "survivors": [],
+            "procs": [],
             **values,
         }
         Path(self.paths.owner).write_text(json.dumps(data))
         return data
 
+    def signals(self):  # noqa: ANN201
+        """拦下所有真正的信号（只放行 kill(pid, 0) 存活检查），记下发给了谁。"""
+        sent: list = []
+        real = os.kill
+
+        def kill(pid: int, sig: int) -> None:
+            if sig == 0:
+                real(pid, sig)
+            else:
+                sent.append((pid, sig))
+
+        return sent, mock.patch("os.kill", kill)
+
+    def refuses(self, title: str = "上次没有正常退出") -> None:
+        with self.assertRaises(Notice) as caught:
+            recover(self.paths, 0.2, 0.2)
+        self.assertEqual(caught.exception.title, title)
+
     def run_app(self, device: FakeDevice | None = None) -> tuple[App, FakeDevice]:
         device = device or FakeDevice(frames=20_000)
         app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
-                  sleep=lambda _s: time.sleep(0.005))
+                  home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
         app.harness.GONE_WAIT = 0.5
         if device.until is None:
             device.until = lambda: (app.harness_started and app.controller.voice.link == "ready" and device.shown > 3) or (
@@ -102,9 +128,9 @@ class Case(Fixture):
 
 
 class ForcedKillTest(Case):
-    """页面被 SIGKILL：finally 不会执行，下次打开时由启动恢复收尾。"""
+    """页面被 SIGKILL：finally 不会执行，下次打开时由启动恢复按记录核实后收尾。"""
 
-    def kill_page(self, mode: str) -> tuple[int, int]:
+    def kill_page(self, mode: str, helper_in_record: bool = False) -> tuple[int, int]:
         self.mode(mode)
         script = Path(self.paths.app_dir).parent / "page.py"
         script.write_text(PAGE.format(cam_app=str(ROOT / "cam_app"), tests=str(ROOT / "tests")))
@@ -112,13 +138,33 @@ class ForcedKillTest(Case):
         config.write_text(json.dumps({key: getattr(self.paths, key) for key in self.paths.__dataclass_fields__}))
         page = subprocess.Popen([sys.executable, str(script), str(config)])
         self.addCleanup(_kill_quietly, page.pid)
-        self.wait_for(lambda: Path(self.paths.owner).exists()
-                      and json.loads(Path(self.paths.owner).read_text()).get("harness"))
-        harness = json.loads(Path(self.paths.owner).read_text())["harness"][0]
+
+        def harness_pid() -> int | None:
+            try:
+                root = json.loads(Path(self.paths.owner).read_text()).get("harness")
+            except (OSError, ValueError):
+                return None
+            return root[0] if root else None
+
+        self.wait_for(lambda: harness_pid() is not None)
+        harness = harness_pid()
+        assert harness is not None
         self.addCleanup(_kill_quietly, harness)
         self.wait_for(lambda: Path(self.paths.log).exists() and "Ready" in Path(self.paths.log).read_text())
+        if mode == "stubborn_helper":
+            helper_file = Path(self.paths.app_dir) / "helper.pid"
+            self.wait_for(lambda: helper_file.exists() and helper_file.read_text())
+            self.helper = int(helper_file.read_text())
+            self.addCleanup(_kill_quietly, self.helper)
+            if helper_in_record:
+                # Linux 上内核自己有：页面活着时写进模拟的 /proc，页面跟踪到它并写进记录。
+                write_proc(self.proc, self.helper, "python3", harness, 7002, group=harness, session=harness)
+                self.wait_for(lambda: self.helper in [e[0] for e in json.loads(Path(self.paths.owner).read_text())["procs"]])
         page.kill()
         page.wait()
+        if mode == "stubborn_helper" and not helper_in_record:
+            # 页面死后才看到的辅助进程：记录里没有它。
+            write_proc(self.proc, self.helper, "python3", 1, 7002, group=harness, session=harness)
         # Linux：PR_SET_PDEATHSIG 让内核给 Harness 发 SIGTERM。
         os.kill(harness, signal.SIGTERM)
         self.assertEqual(Path(self.paths.busy).read_text(), str(page.pid))
@@ -129,110 +175,145 @@ class ForcedKillTest(Case):
         self.assertTrue(_gone(harness))
         self.assertTrue(Path(self.paths.log).exists())  # 被强杀的页面来不及删
         app, device = self.run_app()
-        self.assertNotIn("设备正忙", self.texts(device))
+        self.assertNotIn("重启板子", self.texts(device))
         self.assertEqual(self.starts(), 2)
-        # 这次正常退出：全部收干净。
         self.assertFalse(Path(self.paths.busy).exists())
         self.assertFalse(Path(self.paths.owner).exists())
         self.assertFalse(Path(self.paths.log).exists())
 
-    def test_reopen_after_kill_when_harness_ignores_term(self) -> None:
-        _, harness = self.kill_page("stubborn_helper")
-        helper_file = Path(self.paths.app_dir) / "helper.pid"
-        self.wait_for(helper_file.exists)
-        time.sleep(0.05)
-        helper = int(helper_file.read_text())
-        self.addCleanup(_kill_quietly, helper)
-        write_proc(self.proc, helper, "python3", harness, 7002, group=os.getpgid(helper), session=os.getsid(helper))
+    def test_reopen_after_kill_when_recorded_processes_ignore_term(self) -> None:
+        _, harness = self.kill_page("stubborn_helper", helper_in_record=True)
         time.sleep(0.6)
         self.assertFalse(_gone(harness, timeout=0.1), "假 Harness 应该不理 SIGTERM")
-        self.mode("normal")  # 重新打开后启动的是正常的 Harness
+        self.mode("normal")
         app, device = self.run_app()
         self.assertTrue(_gone(harness, timeout=0.5))
-        self.assertTrue(_gone(helper, timeout=0.5))
-        self.assertNotIn("设备正忙", self.texts(device))
+        self.assertTrue(_gone(self.helper, timeout=0.5))
+        self.assertNotIn("重启板子", self.texts(device))
         self.assertEqual(self.starts(), 2)
         self.assertFalse(Path(self.paths.busy).exists())
         self.assertFalse(Path(self.paths.owner).exists())
+
+    def test_unrecorded_helper_left_after_harness_died_blocks_start(self) -> None:
+        # 第 3 轮阻塞 1：Harness 已退出，只剩记录里没有的辅助进程（组号、会话号仍是旧 Harness）。
+        _, harness = self.kill_page("stubborn_helper")
+        _kill_quietly(harness)
+        self.assertTrue(_gone(harness))
+        self.mode("normal")
+        app, device = self.run_app()
+        self.assertIn("请重启板子", self.texts(device))
+        self.assertEqual(self.starts(), 1)
+        self.assertFalse(_gone(self.helper, timeout=0.1))  # 没有凭组号去杀
+        self.assertTrue(Path(self.paths.busy).exists())
+        self.assertTrue(Path(self.paths.owner).exists())
 
 
 class RecoverRulesTest(Case):
-    """只收拾能核实是 NomaCook 自己留下的东西。"""
+    """只在两种能核实的情况下自动恢复，其他一律不动手。"""
 
-    def test_dead_page_busy_is_cleared_with_its_log(self) -> None:
+    def test_dead_page_busy_is_cleared(self) -> None:
         Path(self.paths.busy).write_text("999101")
-        Path(self.paths.log).write_text("上次的口播\n")
         self.record()
         recover(self.paths, 0.2, 0.2)
         self.assertFalse(Path(self.paths.busy).exists())
-        self.assertFalse(Path(self.paths.log).exists())
         self.assertFalse(Path(self.paths.owner).exists())
 
-    def test_other_app_busy_with_live_pid_is_kept(self) -> None:
-        Path(self.paths.busy).write_text(str(os.getppid()))
-        with self.assertRaises(Notice) as caught:
-            recover(self.paths, 0.2, 0.2)
-        self.assertEqual(caught.exception.title, "设备正忙")
-        self.assertEqual(Path(self.paths.busy).read_text(), str(os.getppid()))
-
-    def test_dead_pid_busy_without_our_record_is_kept(self) -> None:
+    def test_other_app_busy_without_record_is_kept(self) -> None:
         Path(self.paths.busy).write_text("999101")
-        with self.assertRaises(Notice):
-            recover(self.paths, 0.2, 0.2)
+        self.refuses("设备正忙")
         self.assertEqual(Path(self.paths.busy).read_text(), "999101")
 
-    def test_busy_not_written_by_record_is_kept(self) -> None:
+    def test_busy_not_matching_record_page_is_kept(self) -> None:
+        # busy 和记录里的 busy 一致，但不是记录里页面的进程号：对不上就不删。
         Path(self.paths.busy).write_text("999102")
-        self.record()
-        with self.assertRaises(Notice):
-            recover(self.paths, 0.2, 0.2)
+        self.record(busy="999102")
+        self.refuses("设备正忙")
         self.assertEqual(Path(self.paths.busy).read_text(), "999102")
         self.assertTrue(Path(self.paths.owner).exists())
 
-    def test_our_busy_pid_reused_by_live_process_is_kept(self) -> None:
-        live = os.getppid()
+    def test_busy_pid_reused_by_live_process_is_kept(self) -> None:
+        live = self.sleeper().pid
         Path(self.paths.busy).write_text(str(live))
         self.record(page=[live, "7000"], busy=str(live))
-        with self.assertRaises(Notice):
-            recover(self.paths, 0.2, 0.2)
+        self.refuses("设备正忙")
         self.assertEqual(Path(self.paths.busy).read_text(), str(live))
 
-    def test_live_nomacook_is_left_alone(self) -> None:
-        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
-        write_proc(self.proc, sleeper.pid, "python3", os.getpid(), 7000)
-        Path(self.paths.busy).write_text(str(sleeper.pid))
-        self.record(page=[sleeper.pid, "7000"], busy=str(sleeper.pid))
-        with self.assertRaises(Notice) as caught:
-            recover(self.paths, 0.2, 0.2)
-        self.assertEqual(caught.exception.title, "NomaCook 已经在运行")
-        self.assertIsNone(sleeper.poll())
-        self.assertTrue(Path(self.paths.busy).exists())
-
-    def test_record_from_previous_boot_counts_as_dead(self) -> None:
-        Path(self.paths.busy).write_text("999101")
-        self.record(boot="boot-old", harness=[os.getppid(), "1"])
-        recover(self.paths, 0.2, 0.2)
-        self.assertFalse(Path(self.paths.busy).exists())
-
-    def test_home_o5_harness_is_not_touched(self) -> None:
-        home = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        self.addCleanup(lambda: (home.kill(), home.wait()))
+    def home_o5(self) -> subprocess.Popen:
+        home = self.sleeper(start_new_session=True)
         write_proc(self.proc, home.pid, "o5-harness-rs", 1, 8000, group=home.pid, session=home.pid,
                    cmdline=["./o5-harness-rs", "--config", "/root/o5_config.json"])
-        recover(self.paths, 0.2, 0.2)
-        self.assertIsNone(home.poll())
-        app, device = self.run_app(FakeDevice(frames=50))
-        self.assertIn("请先退出 O5 Harness", self.texts(device))
-        self.assertIsNone(home.poll())
+        return home
 
-    def test_leftover_that_cannot_be_killed_blocks_start(self) -> None:
-        leftover = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
-        self.addCleanup(lambda: (leftover.kill(), leftover.wait()))
-        write_proc(self.proc, leftover.pid, "o5-harness-rs", 1, 8001, group=leftover.pid, session=leftover.pid,
-                   cmdline=["./o5-harness-rs", "--headless", "--config", self.paths.config])
+    def test_missing_boot_in_record_touches_nothing(self) -> None:
+        home = self.home_o5()
+        Path(self.paths.busy).write_text("999101")
+        record = self.record(harness=[home.pid, "8000", "./o5-harness-rs\0--config\0/root/o5_config.json\0"])
+        del record["boot"]
+        Path(self.paths.owner).write_text(json.dumps(record))
+        sent, patch = self.signals()
+        with patch:
+            self.refuses()
+        self.assertEqual(sent, [])
+        self.assertTrue(Path(self.paths.busy).exists())
+        self.assertTrue(Path(self.paths.owner).exists())
+
+    def test_unreadable_current_boot_touches_nothing(self) -> None:
+        (self.proc / "sys" / "kernel" / "random" / "boot_id").unlink()
         Path(self.paths.busy).write_text("999101")
         self.record()
+        self.refuses()
+        self.assertTrue(Path(self.paths.busy).exists())
+
+    def test_previous_boot_clears_without_signals(self) -> None:
+        # 上次开机的记录：记录里的进程号和启动时间碰巧又对上了首页 O5，也不发信号。
+        home = self.home_o5()
+        Path(self.paths.busy).write_text("999101")
+        self.record(boot="boot-old", harness=[home.pid, "8000", "./o5-harness-rs\0--config\0/root/o5_config.json\0"])
+        sent, patch = self.signals()
+        with patch:
+            recover(self.paths, 0.2, 0.2)
+        self.assertEqual(sent, [])
+        self.assertIsNone(home.poll())
+        self.assertFalse(Path(self.paths.busy).exists())
+        self.assertFalse(Path(self.paths.owner).exists())
+
+    def test_recorded_process_now_using_home_config_is_not_signalled(self) -> None:
+        home = self.home_o5()
+        self.record(harness=[home.pid, "8000", f"./o5-harness-rs\0--config\0{self.paths.config}\0"])
+        sent, patch = self.signals()
+        with patch:
+            self.refuses()
+        self.assertEqual(sent, [])
+
+    def test_recorded_harness_without_our_config_is_not_signalled(self) -> None:
+        other = self.sleeper(start_new_session=True)
+        write_proc(self.proc, other.pid, "o5-harness-rs", 1, 8002, group=other.pid, session=other.pid,
+                   cmdline=["./o5-harness-rs", "--headless"])
+        self.record(harness=[other.pid, "8002", "./o5-harness-rs\0--headless\0"])
+        sent, patch = self.signals()
+        with patch:
+            self.refuses()
+        self.assertEqual(sent, [])
+
+    def test_reused_group_number_is_not_signalled(self) -> None:
+        # 旧 Harness 已死，它的进程号被一个新程序拿去当了组长：不是我们的，不杀，提示重启。
+        stranger = self.sleeper(start_new_session=True)
+        write_proc(self.proc, stranger.pid, "python3", 1, 8003, group=stranger.pid, session=stranger.pid)
+        cmd = f"./o5-harness-rs\0--headless\0--config\0{self.paths.config}\0"
+        self.record(harness=[stranger.pid, "7001", cmd])
+        sent, patch = self.signals()
+        with patch:
+            self.refuses()
+        self.assertEqual(sent, [])
+        self.assertIsNone(stranger.poll())
+
+    def test_leftover_that_cannot_be_killed_blocks_start(self) -> None:
+        leftover = self.sleeper(start_new_session=True)
+        args = ["./o5-harness-rs", "--headless", "--config", self.paths.config]
+        write_proc(self.proc, leftover.pid, "o5-harness-rs", 1, 8001, group=leftover.pid, session=leftover.pid,
+                   cmdline=args)
+        Path(self.paths.busy).write_text("999101")
+        self.record(harness=[leftover.pid, "8001", "\0".join(args) + "\0"])
         real_kill = os.kill
 
         def kill(pid: int, sig: int) -> None:
@@ -240,13 +321,97 @@ class RecoverRulesTest(Case):
                 raise PermissionError
             real_kill(pid, sig)
 
-        with mock.patch("os.kill", kill), self.assertRaises(Notice) as caught:
-            recover(self.paths, 0.2, 0.2)
-        self.assertEqual(caught.exception.title, "上次的语音程序还没退出")
+        with mock.patch("os.kill", kill):
+            self.refuses()
         self.assertIsNone(leftover.poll())
-        # 没收干净：busy 和记录都留着。
         self.assertEqual(Path(self.paths.busy).read_text(), "999101")
         self.assertTrue(Path(self.paths.owner).exists())
+
+    def test_log_without_inode_is_kept(self) -> None:
+        # 记录先于日志写入，log_inode 为空：同名日志可能是别人的，不删。
+        Path(self.paths.log).write_text("别的实例的日志\n")
+        self.record(boot="boot-old")
+        recover(self.paths, 0.2, 0.2)
+        self.assertTrue(Path(self.paths.log).exists())
+
+    def test_log_with_matching_inode_is_removed(self) -> None:
+        Path(self.paths.log).write_text("上次的口播\n")
+        self.record(log_inode=os.stat(self.paths.log).st_ino)
+        recover(self.paths, 0.2, 0.2)
+        self.assertFalse(Path(self.paths.log).exists())
+
+
+class LockTest(Case):
+    """运行锁：已有 NomaCook 在运行时，新实例什么都不动。"""
+
+    def test_second_instance_touches_nothing(self) -> None:
+        # 第 3 轮阻塞 2 的交错：B 已持锁、写了记录和 busy、启动了 Harness。
+        other = self.sleeper(start_new_session=True)
+        args = ["./o5-harness-rs", "--headless", "--config", self.paths.config]
+        write_proc(self.proc, other.pid, "o5-harness-rs", 1, 8100, group=other.pid, session=other.pid, cmdline=args)
+        lock = hold_lock(self.paths.lock)
+        self.addCleanup(os.close, lock)
+        Path(self.paths.busy).write_text("999101")
+        self.record(harness=[other.pid, "8100", "\0".join(args) + "\0"])
+        before = Path(self.paths.owner).read_text()
+        sent, patch = self.signals()
+        with patch:
+            app, device = self.run_app(FakeDevice(frames=60))
+        self.assertIn("NomaCook 已经在运行", self.texts(device))
+        self.assertEqual(sent, [])
+        self.assertEqual(self.starts(), 0)
+        self.assertEqual(Path(self.paths.busy).read_text(), "999101")
+        self.assertEqual(Path(self.paths.owner).read_text(), before)
+
+    def test_lock_released_on_exit(self) -> None:
+        self.run_app()
+        os.close(hold_lock(self.paths.lock))
+
+
+class OwnershipTest(Case):
+    """第 3 轮阻塞 3：只有本实例写过的记录才由本实例删除；busy 没删掉就留着记录。"""
+
+    def test_busy_release_failure_keeps_record(self) -> None:
+        real_unlink = Path.unlink
+
+        def unlink(path, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+            if str(path) == self.paths.busy:
+                raise PermissionError
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", unlink):
+            self.run_app()
+        self.assertTrue(Path(self.paths.busy).exists())
+        record = json.loads(Path(self.paths.owner).read_text())
+        self.assertEqual(record["busy"], str(os.getpid()))
+        # 下次打开：本页面已不在（测试里换个进程号模拟），记录能核实，恢复删掉 busy。
+        record["page"][0] = 999_501
+        record["busy"] = "999501"
+        Path(self.paths.owner).write_text(json.dumps(record))
+        Path(self.paths.busy).write_text("999501")
+        recover(self.paths, 0.2, 0.2)
+        self.assertFalse(Path(self.paths.busy).exists())
+
+    def test_remove_checks_full_identity(self) -> None:
+        from nomacook_page.owner import OwnerRecord
+
+        mine = OwnerRecord(self.paths)
+        mine.write("1")
+        # 记录文件已换成同一进程号、不同启动时间的另一份：不是本实例写的，不删。
+        other = {**mine.data, "page": [os.getpid(), "other-start"]}
+        Path(self.paths.owner).write_text(json.dumps(other))
+        mine.remove()
+        self.assertTrue(Path(self.paths.owner).exists())
+
+    def test_refused_page_leaves_old_record(self) -> None:
+        # 新页面复用了旧页面的进程号（启动时间不同），被拒绝启动：不删旧记录。
+        live = self.sleeper().pid
+        Path(self.paths.busy).write_text(str(live))
+        self.record(page=[os.getpid(), "1"], busy=str(live))
+        before = Path(self.paths.owner).read_text()
+        app, device = self.run_app(FakeDevice(frames=60))
+        self.assertEqual(self.starts(), 0)
+        self.assertEqual(Path(self.paths.owner).read_text(), before)
 
 
 class UncleanTest(Case):
@@ -263,7 +428,7 @@ class UncleanTest(Case):
             real_kill(pid, sig)
 
         device = FakeDevice(frames=20_000)
-        app = App(device, self.paths, link=FakeLink(SESSION), sleep=lambda _s: time.sleep(0.005),
+        app = App(device, self.paths, link=FakeLink(SESSION), home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005),
                   harness=Harness(self.paths, popen=self.mapped_popen(), term_wait=0.5, guard=False))
         app.harness.GONE_WAIT = 0.3
         # 这一阶段的“页面”是另一个进程（进程号没人用），阶段 3 才是重新打开的新页面。
@@ -312,7 +477,7 @@ class UncleanTest(Case):
         self.assertFalse(device.is_open)  # 屏幕和触摸照样关了
         self.assertTrue(Path(self.paths.busy).exists())  # busy 没让出
         record = json.loads(Path(self.paths.owner).read_text())
-        self.assertIn([helper, "7101"], record["survivors"])
+        self.assertIn([helper, "7101"], [entry[:2] for entry in record["procs"]])
 
         # 阶段 2：辅助进程过一会儿才退出（这里由测试结束它），之后系统收走。
         # 阶段 3：再次打开 NomaCook，恢复核实它已退出、收掉旧 busy，正常启动并正常退出。
@@ -368,7 +533,8 @@ class UncleanTest(Case):
 class RestartGuardTest(Case):
     def test_restart_refused_when_stop_leaves_survivors(self) -> None:
         # 重启前再停一次 Harness：仍有进程没退出就不启动新的，改为显示“不能重启”。
-        app = App(FakeDevice(frames=5), self.paths, harness=Harness(self.paths, guard=False), link=FakeLink(SESSION))
+        app = App(FakeDevice(frames=5), self.paths, harness=Harness(self.paths, guard=False), link=FakeLink(SESSION),
+                  home=Home(enabled=False))
         app._claim()
         app.controller.harness_exited(1)
         app.harness.stop = lambda: False  # type: ignore[method-assign]
@@ -378,7 +544,7 @@ class RestartGuardTest(Case):
         app._restart()
         self.assertEqual(launched, [])
         self.assertFalse(app.controller.harness_clean)
-        self.assertIn([4242, "1"], json.loads(Path(self.paths.owner).read_text())["survivors"])
+        self.assertIn([4242, "1", ""], json.loads(Path(self.paths.owner).read_text())["procs"])
         app.owner.remove()
 
 
@@ -403,7 +569,7 @@ class ShutdownOrderTest(Case):
         order: list[str] = []
         device = FakeDevice(frames=20_000)
         app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
-                  sleep=lambda _s: time.sleep(0.005))
+                  home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
         device.until = lambda: app.controller.voice.link == "ready" and device.shown > 3
         real_release, real_close = app.busy.release, device.close
         app.busy.release = lambda: (order.append(f"busy:{Path(self.paths.log).exists()}"), real_release())[1]  # type: ignore[method-assign]

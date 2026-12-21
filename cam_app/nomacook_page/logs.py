@@ -92,16 +92,16 @@ def reset_log(path: str) -> int:
         os.close(fd)
 
 
-def remove_log(path: str, inode: int | None = None) -> None:
-    """删除 Harness 日志（里面有口播文字）。只删普通文件，不跟随链接。
+def remove_log(path: str, inode: int | None) -> None:
+    """删除 Harness 日志（里面有口播文字）。只删 inode 对得上的普通文件，不跟随链接。
 
-    给了 inode 时只删这一个文件：同名的新文件（别的实例建的）不动。
+    没有 inode（不知道是哪个文件）就不删：同名的文件可能是别的实例建的。
     """
     try:
         info = os.lstat(path)
     except OSError:
         return
-    if not stat.S_ISREG(info.st_mode) or (inode is not None and info.st_ino != inode):
+    if not stat.S_ISREG(info.st_mode) or info.st_ino != inode:
         return
     try:
         os.unlink(path)
