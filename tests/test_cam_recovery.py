@@ -123,6 +123,15 @@ class Case(Fixture):
         app.run()
         return app, device
 
+    def run_quietly(self, device: FakeDevice | None = None) -> tuple[FakeDevice, str]:
+        import contextlib
+        import io
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            _, device = self.run_app(device or FakeDevice(frames=60))
+        return device, err.getvalue()
+
     def texts(self, device: FakeDevice) -> str:
         return "\n".join(c.all_text() for c in device.canvases)
 
@@ -364,8 +373,9 @@ class LockTest(Case):
         before = Path(self.paths.owner).read_text()
         sent, patch = self.signals()
         with patch:
-            app, device = self.run_app(FakeDevice(frames=60))
-        self.assertIn("NomaCook 已经在运行", self.texts(device))
+            device, err = self.run_quietly()
+        self.assertIn("NomaCook 已经在运行", err)
+        self.assertEqual(device.opened, 0)
         self.assertEqual(sent, [])
         self.assertEqual(self.starts(), 0)
         self.assertEqual(Path(self.paths.busy).read_text(), "999101")
@@ -476,6 +486,90 @@ class OwnershipTest(Case):
         app, device = self.run_app(FakeDevice(frames=60))
         self.assertEqual(self.starts(), 0)
         self.assertEqual(Path(self.paths.owner).read_text(), before)
+
+
+class OccupiedTest(Case):
+    """别的应用占着设备而拒绝启动：不开屏（屏幕可能正被它用着），只往 stderr 写一行，正常退出。"""
+
+    def test_home_o5_running_does_not_open_screen(self) -> None:
+        o5 = self.sleeper(start_new_session=True)
+        write_proc(self.proc, o5.pid, "o5-harness-rs", 1, 8000, group=o5.pid, session=o5.pid,
+                   cmdline=["./o5-harness-rs", "--config", "/root/o5_config.json"])
+        device, err = self.run_quietly()
+        self.assertEqual(device.opened, 0)
+        self.assertIn("请先退出 O5 Harness", err)
+        self.assertEqual(self.starts(), 0)
+        self.assertFalse(Path(self.paths.busy).exists())
+        self.assertIsNone(o5.poll())
+
+    def test_busy_of_other_app_does_not_open_screen(self) -> None:
+        Path(self.paths.busy).write_text("999101")
+        device, err = self.run_quietly()
+        self.assertEqual(device.opened, 0)
+        self.assertIn("设备正忙", err)
+        self.assertEqual(Path(self.paths.busy).read_text(), "999101")
+
+    def test_other_nomacook_does_not_open_screen(self) -> None:
+        lock = hold_lock(self.paths.lock)
+        self.addCleanup(os.close, lock)
+        device, err = self.run_quietly()
+        self.assertEqual(device.opened, 0)
+        self.assertIn("NomaCook 已经在运行", err)
+
+    def test_own_notice_still_shows_on_screen(self) -> None:
+        # 屏幕归自己（没人占着）时照旧显示提示页。
+        Path(self.paths.binding).unlink()
+        device, err = self.run_quietly()
+        self.assertEqual(device.opened, 1)
+        self.assertIn("请先在 O5 Harness 里扫码绑定", self.texts(device))
+
+    def test_open_failure_on_notice_exits_cleanly(self) -> None:
+        Path(self.paths.binding).unlink()
+        device = FakeDevice(frames=60)
+
+        def broken_open() -> None:
+            raise RuntimeError("Open display failed")
+
+        device.open = broken_open  # type: ignore[method-assign]
+        device, err = self.run_quietly(device)  # 不抛异常
+        self.assertIn("屏幕", err)
+        self.assertIn("请先在 O5 Harness 里扫码绑定", err)
+
+    def test_open_failure_after_harness_start_cleans_up(self) -> None:
+        device = FakeDevice(frames=60)
+
+        def broken_open() -> None:
+            raise RuntimeError("Open display failed")
+
+        device.open = broken_open  # type: ignore[method-assign]
+        device, err = self.run_quietly(device)
+        self.assertIn("屏幕", err)
+        self.assertEqual(self.starts(), 1)
+        self.assertFalse(Path(self.paths.busy).exists())
+        self.assertFalse(Path(self.paths.owner).exists())
+        self.assertFalse(Path(self.paths.log).exists())
+
+    def test_maix_device_partial_open_releases_display(self) -> None:
+        from nomacook_page.maix_device import MaixDevice
+
+        closed: list = []
+
+        class Display:
+            def close(self) -> None:
+                closed.append("display")
+
+        class Broken:
+            def TouchScreen(self):  # noqa: ANN201, N802
+                raise RuntimeError("touch failed")
+
+        device = object.__new__(MaixDevice)
+        device.display_mod = type("M", (), {"Display": Display})
+        device.touch_mod = Broken()
+        device.screen = device.touch = None
+        with self.assertRaises(RuntimeError):
+            device.open()
+        self.assertEqual(closed, ["display"])
+        self.assertFalse(device.is_open)
 
 
 class UncleanTest(Case):

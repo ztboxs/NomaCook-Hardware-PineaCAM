@@ -493,12 +493,19 @@ class RunnerTest(Fixture):
         self.assertIn("请先在 O5 Harness 里扫码绑定", device.canvases[-1].all_text())
         self.assertFalse(Path(self.paths.busy).exists())
 
-    def test_busy_from_other_app_is_shown_and_kept(self) -> None:
+    def test_busy_from_other_app_is_reported_and_kept(self) -> None:
+        import contextlib
+        import io
+
         Path(self.paths.busy).write_text("99")
         device = FakeDevice(frames=10)
         app, _ = self.app(device)
-        app.run()
-        self.assertIn("设备正忙", device.canvases[-1].all_text())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            app.run()
+        # 别人占着设备：不开屏（屏幕可能在它手里），只写 stderr。
+        self.assertEqual(device.opened, 0)
+        self.assertIn("设备正忙", err.getvalue())
         self.assertEqual(Path(self.paths.busy).read_text(), "99")
         self.assertFalse((Path(self.paths.app_dir) / "started.json").exists())
 

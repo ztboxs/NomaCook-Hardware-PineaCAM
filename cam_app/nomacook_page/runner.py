@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from typing import Any, Callable
 
@@ -84,8 +85,22 @@ class App:
             if self.harness.exited() is not None:
                 break
             self.sleep(0.1)
-        self.device.open()
+        if not self._open_screen():
+            self.request_exit()  # 屏幕打不开：照常收尾退出
         self.dirty = True
+
+    def _open_screen(self) -> bool:
+        """打开屏幕和触摸。失败（例如显示被别的程序占着）时记一行，不以未处理异常退出。"""
+        try:
+            self.device.open()
+            return True
+        except Exception as exc:
+            self._report("屏幕打不开", type(exc).__name__)
+            return False
+
+    @staticmethod
+    def _report(title: str, detail: str) -> None:
+        print(f"NomaCook：{title}。{detail}", file=sys.stderr, flush=True)
 
     def _record_harness(self, **values) -> None:  # noqa: ANN003
         """把 Harness 和跟踪到的进程写进运行记录，下次启动时用来核实归属。"""
@@ -182,7 +197,11 @@ class App:
                 # 启动 Harness 之前先脱离首页服务，否则 Harness 杀首页时 systemd 会把本应用一起清掉。
                 self.home.leave_launcher()
             except Notice as notice:
-                self._notice(notice)
+                if notice.occupied:
+                    # 别的应用占着设备，屏幕可能也在它手里：不开屏，只记一行（last_run.log 能看到）。
+                    self._report(notice.title, notice.detail)
+                else:
+                    self._notice(notice)
                 return
             self._launch_harness()
             self.link.start()
@@ -247,7 +266,9 @@ class App:
     def _notice(self, notice: Notice) -> None:
         """开不了：显示原因，点退出或一分钟后自己退出。不启动 Harness。"""
         self.controller.notice = (notice.title, notice.detail)
-        self.device.open()
+        if not self._open_screen():
+            self._report(notice.title, notice.detail)
+            return
         until = self.clock() + NOTICE_SECONDS
         while not self._should_exit() and not self.controller.stop and self.clock() < until:
             self.frame()

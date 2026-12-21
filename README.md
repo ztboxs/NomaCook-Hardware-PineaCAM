@@ -240,7 +240,7 @@ cd /maixapp/modelbest/current/apps/map_omni_cam2
 
 应用做的事：
 
-1. 打开时检查：已有 `o5-harness-rs` 在运行时提示「请先退出 O5 Harness」并退出，不结束它；`/root/.config/modelbest/binding.json` 不存在时提示「请先在 O5 Harness 里扫码绑定」（只检查是否存在，不读内容）；没有 `/root/nomacook_o5_config.json` 时提示先生成配置。
+1. 打开时检查：已有 `o5-harness-rs` 在运行时提示「请先退出 O5 Harness」并退出，不结束它；`/root/.config/modelbest/binding.json` 不存在时提示「请先在 O5 Harness 里扫码绑定」（只检查是否存在，不读内容）；没有 `/root/nomacook_o5_config.json` 时提示先生成配置。因别的应用占着设备而不启动时（已有 Harness 在运行、busy 是别人的、已有 NomaCook 实例）**不开屏**：屏幕可能正被它用着，开屏会和它抢显示。这时只往 stderr 写一行（`last_run.log` 能看到）后正常退出。屏幕或触摸打不开时同样写一行后照常收尾退出，不以未处理异常结束。
 2. 拿运行锁 `/root/nomacook_cam.lock`（锁被占说明已有 NomaCook 在运行，提示后退出，什么都不动；锁文件本身出错提示「无法取得运行锁」），收拾上一次被强杀留下的东西（见下面的「启动恢复」），再写 `/root/nomacook_cam_owner.json`（运行记录），然后写 `/maixapp/modelbest/run/busy`（本进程号）。已有别的标记时提示设备正忙，不删除它。
 3. 从首页打开时先脱离首页服务（见下面的「首页」），再清空 `/tmp/nomacook_o5.log`（权限 600），在程序目录以子进程启动无界面 Harness（新会话，进程组号就是它的进程号），标准输出丢弃。等日志出现摄像头启动或会话就绪（最多 12 秒）后再打开屏幕和触摸：真机验证过的是 Harness 先运行、屏幕程序后打开，Harness 的旧版源码记录过屏幕先占用时摄像头初始化失败。
 4. 每 0.7 秒读一次 `/status`，跟随 Harness 日志，每 0.5 秒重画一次，有变化时立即重画；网络请求都在后台线程，触摸不会卡住。
@@ -268,7 +268,7 @@ NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首�
 
 | 条件（按顺序） | 屏幕 |
 |---|---|
-| 打开时检查不通过 | 提示屏，只有「退出」，1 分钟后自动退出 |
+| 打开时检查不通过（屏幕归自己时） | 提示屏，只有「退出」，1 分钟后自动退出。别的应用占着设备时不开屏，只写 stderr |
 | Harness 意外退出 | 提示屏，「重新启动语音」只能用一次 |
 | 连不上本机 Bridge 超过 3 秒；Bridge 连不上 Backend 且上次成功已超过 5 秒；语音连上过之后又在重连 | 7 断网 |
 | 没有会话，30 分钟内刚结束 | 6 做完（做完 / 已结束两种） |

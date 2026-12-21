@@ -38,12 +38,17 @@ class Paths:
 
 
 class Notice(Exception):
-    """开不了的原因，只含适合显示在屏幕上的短句。"""
+    """开不了的原因，只含适合显示在屏幕上的短句。
 
-    def __init__(self, title: str, detail: str = "") -> None:
+    occupied：别的应用（首页 O5、另一个 NomaCook、busy 的持有人）正占着设备。这时屏幕可能正被它用着，
+    不能开屏显示提示，只写到 stderr。
+    """
+
+    def __init__(self, title: str, detail: str = "", *, occupied: bool = False) -> None:
         super().__init__(title)
         self.title = title
         self.detail = detail
+        self.occupied = occupied
 
 
 def _read(path: str) -> str:
@@ -167,7 +172,7 @@ def terminate(proc: str, targets: dict[int, str], term_wait: float, kill_wait: f
 
 def preflight(paths: Paths) -> None:
     if harness_pids(paths.proc):
-        raise Notice("请先退出 O5 Harness", "首页的 O5 Harness 正在运行，两个不能同时开。")
+        raise Notice("请先退出 O5 Harness", "首页的 O5 Harness 正在运行，两个不能同时开。", occupied=True)
     if not os.path.exists(paths.binding):
         raise Notice("请先在 O5 Harness 里扫码绑定", "绑定以后再打开 NomaCook。")
     if not os.access(paths.binary, os.X_OK):
@@ -194,7 +199,7 @@ class Busy:
             with self.path.open("x") as file:
                 file.write(self.pid)
         except FileExistsError:
-            raise Notice("设备正忙", "另一个应用正在使用摄像头或麦克风，请先退出它。") from None
+            raise Notice("设备正忙", "另一个应用正在使用摄像头或麦克风，请先退出它。", occupied=True) from None
         self.claimed = True
 
     def owned(self) -> bool:

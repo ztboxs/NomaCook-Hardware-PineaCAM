@@ -44,7 +44,7 @@ def hold_lock(path: str) -> int:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Notice("NomaCook 已经在运行", "请先退出正在运行的 NomaCook。") from None
+        raise Notice("NomaCook 已经在运行", "请先退出正在运行的 NomaCook。", occupied=True) from None
     except OSError:
         os.close(fd)
         raise failed from None
@@ -158,15 +158,15 @@ def recover(paths: Paths, term_wait: float = 5.0, kill_wait: float = 2.0) -> Non
     busy = _read_busy(paths.busy)
     if record is None:
         if busy is not None:
-            raise Notice(*BUSY_NOTICE)
+            raise Notice(*BUSY_NOTICE, occupied=True)
         return
     page = record.get("page")
     page_pid = page[0] if isinstance(page, list) and page and isinstance(page[0], int) else None
     if busy is not None and not (page_pid is not None and busy == record.get("busy") == str(page_pid)):
-        raise Notice(*BUSY_NOTICE)
+        raise Notice(*BUSY_NOTICE, occupied=True)
     # 页面已死（拿到了锁）；busy 里的号码现在有进程在用，说明被复用了（同次或下次开机），不删。
     if busy is not None and _exists(page_pid):
-        raise Notice(*BUSY_NOTICE)
+        raise Notice(*BUSY_NOTICE, occupied=True)
     old_boot, boot = record.get("boot"), boot_id(paths.proc)
     if not old_boot or not boot:
         raise Notice(*REBOOT_NOTICE)
@@ -176,7 +176,7 @@ def recover(paths: Paths, term_wait: float = 5.0, kill_wait: float = 2.0) -> Non
             raise Notice(*REBOOT_NOTICE)
     if busy is not None:
         if _read_busy(paths.busy) != busy:
-            raise Notice(*BUSY_NOTICE)
+            raise Notice(*BUSY_NOTICE, occupied=True)
         try:
             os.unlink(paths.busy)
         except OSError:

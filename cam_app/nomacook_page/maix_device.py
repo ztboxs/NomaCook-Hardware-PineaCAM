@@ -85,8 +85,13 @@ class MaixDevice:
         self.touch = None
 
     def open(self) -> None:
-        self.screen = self.display_mod.Display()
-        self.touch = self.touch_mod.TouchScreen()
+        try:
+            self.screen = self.display_mod.Display()
+            self.touch = self.touch_mod.TouchScreen()
+        except Exception:
+            # 只开成一半（屏幕开了、触摸没开）也要放掉，不占着显示。
+            self.close()
+            raise
 
     def close(self) -> None:
         for obj in (self.touch, self.screen):
