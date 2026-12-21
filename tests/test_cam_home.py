@@ -24,7 +24,7 @@ from nomacook_page.runner import App  # noqa: E402
 from test_cam_harness import SESSION, FakeDevice, FakeLink, Fixture  # noqa: E402
 
 LAUNCHER_CGROUP = "0::/system.slice/launcher.service\n"
-RESTORE = ("popen", "sh", "-c", RESTORE_SCRIPT, "nomacook-home", "4321")
+RESTORE = ("popen", "sh", "-c", RESTORE_SCRIPT, "nomacook-home", "4321", "100")
 ROOT_CGROUP = "0::/\n"
 
 
@@ -130,6 +130,11 @@ class HomeTest(unittest.TestCase):
     def test_garbage_after_write_never_kills_daemon(self) -> None:
         self.assert_refused(FakeSystem(self.base, moves="not a cgroup line\n"))
 
+    def test_line_without_path_after_write_never_kills_daemon(self) -> None:
+        for bad in ("0::\n", "x::/\n", "0::relative\n"):
+            with self.subTest(bad=bad):
+                self.assert_refused(FakeSystem(self.base, moves=bad))
+
     def test_unreadable_before_write_refuses(self) -> None:
         system = FakeSystem(self.base)
         system.self_cgroup.unlink()
@@ -170,10 +175,25 @@ class HomeTest(unittest.TestCase):
         threading.Thread(target=page.wait, daemon=True).start()  # 像板上的父进程一样回收它
         begin = time.monotonic()
         env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"}
-        subprocess.run(["sh", "-c", RESTORE_SCRIPT, "nomacook-home", str(page.pid)], env=env, timeout=15,
+        subprocess.run(["sh", "-c", RESTORE_SCRIPT, "nomacook-home", str(page.pid), "100"], env=env, timeout=15,
                        check=True)
         self.assertGreaterEqual(time.monotonic() - begin, 2.4)
         self.assertEqual(stamp.read_text().strip(), "start launcher.service")
+
+    def test_restore_script_gives_up_while_page_still_alive(self) -> None:
+        # 等页面超时（这里只等 3 次 × 0.2 秒）后再查一次，页面还在：放弃这次拉首页。
+        import subprocess
+        import tempfile
+
+        tools = Path(tempfile.mkdtemp())
+        stamp = tools / "started"
+        (tools / "systemctl").write_text(f"#!/bin/sh\necho \"$@\" > {stamp}\n")
+        (tools / "systemctl").chmod(0o755)
+        page = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        self.addCleanup(lambda: (page.kill(), page.wait()))
+        env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"}
+        subprocess.run(["sh", "-c", RESTORE_SCRIPT, "nomacook-home", str(page.pid), "3"], env=env, timeout=8)
+        self.assertFalse(stamp.exists())
 
     def test_no_restore_unless_this_instance_killed_daemon(self) -> None:
         # 首页可能是别的前台应用让它停下的：没杀过它就不拉。

@@ -28,11 +28,14 @@ from typing import Any
 from .harness import Notice
 
 SERVICE = "launcher.service"
-# $1 是 NomaCook 的进程号：等它退出（最多约 20 秒），再等 2 秒放开显示，然后拉起首页。
+# $1 是 NomaCook 的进程号，$2 是最多查几次（每次 0.2 秒）：等它退出，再等 2 秒放开显示，然后拉起首页。
+# 等到时它还在（可能卡在释放显示），就放弃这次拉首页，免得首页在显示还被占着时起来。
 RESTORE_SCRIPT = (
-    'i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.2; i=$((i+1)); done; '
+    'i=0; while kill -0 "$1" 2>/dev/null && [ "$i" -lt "$2" ]; do sleep 0.2; i=$((i+1)); done; '
+    'kill -0 "$1" 2>/dev/null && exit 0; '
     "sleep 2; exec systemctl start " + SERVICE
 )
+RESTORE_CHECKS = 100
 
 
 def _write(path: str, text: str) -> None:
@@ -74,9 +77,11 @@ class Home:
                 lines = file.read().split()
         except OSError:
             return None
-        if not lines or any(line.count(":") < 2 for line in lines):
+        # 每行是「层级编号:控制器:绝对路径」。按前两个冒号切开，编号不是数字或缺路径都算不知道。
+        parts = [line.split(":", 2) for line in lines]
+        if not parts or any(len(p) != 3 or not p[0].isdigit() or not p[2].startswith("/") for p in parts):
             return None
-        return any(SERVICE in line for line in lines)
+        return any(SERVICE in p[2] for p in parts)
 
     def leave_launcher(self) -> None:
         """在启动 Harness 之前调用。确认不在首页服务里就什么都不做。"""
@@ -113,7 +118,7 @@ class Home:
         if not self.enabled or not self.killed_daemon:
             return
         self.popen(
-            ["sh", "-c", RESTORE_SCRIPT, "nomacook-home", str(self.pid)],
+            ["sh", "-c", RESTORE_SCRIPT, "nomacook-home", str(self.pid), str(RESTORE_CHECKS)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

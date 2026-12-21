@@ -35,12 +35,19 @@ HOME_CONFIG = "/root/o5_config.json"
 def hold_lock(path: str) -> int:
     """拿运行锁，返回文件描述符（关掉或进程退出即释放）。已有 NomaCook 在运行时抛 Notice。"""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(path, flags, 0o600)
+    failed = Notice("无法取得运行锁", "请重启板子后再打开 NomaCook。")
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        raise failed from None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except BlockingIOError:
         os.close(fd)
         raise Notice("NomaCook 已经在运行", "请先退出正在运行的 NomaCook。") from None
+    except OSError:
+        os.close(fd)
+        raise failed from None
     return fd
 
 
@@ -57,7 +64,7 @@ def _read_json(path: str) -> dict[str, Any] | None:
         return {}  # 有文件但读不了：当作核实不了
     try:
         with os.fdopen(fd, "rb") as file:
-            value = json.loads(file.read(64 * 1024))
+            value = json.loads(file.read())
     except (OSError, ValueError):
         return {}
     return value if isinstance(value, dict) else {}
@@ -157,13 +164,13 @@ def recover(paths: Paths, term_wait: float = 5.0, kill_wait: float = 2.0) -> Non
     page_pid = page[0] if isinstance(page, list) and page and isinstance(page[0], int) else None
     if busy is not None and not (page_pid is not None and busy == record.get("busy") == str(page_pid)):
         raise Notice(*BUSY_NOTICE)
+    # 页面已死（拿到了锁）；busy 里的号码现在有进程在用，说明被复用了（同次或下次开机），不删。
+    if busy is not None and _exists(page_pid):
+        raise Notice(*BUSY_NOTICE)
     old_boot, boot = record.get("boot"), boot_id(paths.proc)
     if not old_boot or not boot:
         raise Notice(*REBOOT_NOTICE)
     if old_boot == boot:
-        # 页面已死（拿到了锁）；它的进程号现在有进程在用，说明 busy 里的号码已被复用，不删。
-        if busy is not None and _exists(page_pid):
-            raise Notice(*BUSY_NOTICE)
         targets = _verified(paths, record)
         if targets and terminate(paths.proc, targets, term_wait, kill_wait):
             raise Notice(*REBOOT_NOTICE)

@@ -241,17 +241,17 @@ cd /maixapp/modelbest/current/apps/map_omni_cam2
 应用做的事：
 
 1. 打开时检查：已有 `o5-harness-rs` 在运行时提示「请先退出 O5 Harness」并退出，不结束它；`/root/.config/modelbest/binding.json` 不存在时提示「请先在 O5 Harness 里扫码绑定」（只检查是否存在，不读内容）；没有 `/root/nomacook_o5_config.json` 时提示先生成配置。
-2. 拿运行锁 `/root/nomacook_cam.lock`（已有 NomaCook 在运行时提示后退出，什么都不动），收拾上一次被强杀留下的东西（见下面的「启动恢复」），再写 `/root/nomacook_cam_owner.json`（运行记录），然后写 `/maixapp/modelbest/run/busy`（本进程号）。已有别的标记时提示设备正忙，不删除它。
+2. 拿运行锁 `/root/nomacook_cam.lock`（锁被占说明已有 NomaCook 在运行，提示后退出，什么都不动；锁文件本身出错提示「无法取得运行锁」），收拾上一次被强杀留下的东西（见下面的「启动恢复」），再写 `/root/nomacook_cam_owner.json`（运行记录），然后写 `/maixapp/modelbest/run/busy`（本进程号）。已有别的标记时提示设备正忙，不删除它。
 3. 从首页打开时先脱离首页服务（见下面的「首页」），再清空 `/tmp/nomacook_o5.log`（权限 600），在程序目录以子进程启动无界面 Harness（新会话，进程组号就是它的进程号），标准输出丢弃。等日志出现摄像头启动或会话就绪（最多 12 秒）后再打开屏幕和触摸：真机验证过的是 Harness 先运行、屏幕程序后打开，Harness 的旧版源码记录过屏幕先占用时摄像头初始化失败。
 4. 每 0.7 秒读一次 `/status`，跟随 Harness 日志，每 0.5 秒重画一次，有变化时立即重画；网络请求都在后台线程，触摸不会卡住。
 5. 退出（点两次「退出」、首页让应用退出、收到 SIGTERM 或 SIGINT）：信号只设退出标记，由主循环收尾，清理途中再收到信号也不会打断。顺序是：停后台连接；SIGTERM Harness，5 秒后仍在再 SIGKILL，再结束它留下的进程并核实都退出了；释放屏幕和触摸；删除这次的 Harness 日志（只删本次建的那个文件，同名的新文件不动）；最后才归还 busy（只删内容是自己进程号的），busy 确实已经不在了才删除本实例写的运行记录；放开运行锁；本次杀过首页的，最后发后台命令在 NomaCook 退出后再拉起首页。这几项各自执行，前一项出错不影响后面。还有进程没退出、停的时候出错、或 busy 没删掉时，不删运行记录，交给下次打开时的启动恢复。
 6. Harness 意外退出时，先清掉它留下的进程，再在屏幕上提示，允许重启一次。重启前再停一次、并和第一次打开一样重新检查（别的 Harness、绑定、配置，busy 仍是自己的），不通过就显示原因并退出，别人的进程和标记不动。它留下的进程清不掉时屏幕如实说「后台还有语音程序没退出，不能重启」，没有重启按钮，只能退出；屏幕和触摸照样关闭。
 
-**进程归属**：运行中每秒记下 Harness 的子孙进程和启动时间。Linux 上用 `waitid(WNOWAIT)` 发现 Harness 退出但先不回收，它的进程号在清理完之前不会被复用；清理对象是它的进程组和记下的进程，只杀启动时间仍然一致的。根进程号已被别的程序占用时，不按进程组或子进程去找。跟踪到的进程（进程号、启动时间、命令行）和清理后仍在的进程都写进运行记录，供下次启动时核实。
+**进程归属**：运行中每秒记下 Harness 的子孙进程和启动时间。Linux 上用 `waitid(WNOWAIT)` 发现 Harness 退出但先不回收，它的进程号在清理完之前不会被复用；清理对象是它的进程组和记下的进程，只杀启动时间仍然一致的。根进程号已被别的程序占用时，不按进程组或子进程去找。跟踪到的进程（进程号、启动时间、命令行）和清理后仍在的进程都写进运行记录，供下次启动时核实；已确认退出的（例如打断后重建的 aplay）随即从记录里拿掉，记录只留活着的。
 
 Harness 经 `nomacook_page/launch.py` 启动：这个小程序设好 `PR_SET_PDEATHSIG`（本应用被强杀时内核给 Harness 发 SIGTERM），核对父进程仍是本应用，再 `exec` 成 Harness，进程号不变。之所以不用 `preexec_fn`：本应用有后台线程，fork 之后在子进程里跑 Python 代码可能死锁。`prctl` 失败时照样启动，强杀后的残留由启动恢复收拾；父进程已经不在就不启动。
 
-**首页**：首页（`launcher.service`，Type=simple、Restart=no）拉起的应用在它的 cgroup 里。Harness 1.1.13 启动时会自己逃逸（只移它自己到根 cgroup、setsid、`pkill -9 -f launcher_daemon`），首页主进程被杀后 systemd 清理整个 cgroup，NomaCook 留在里面就会被一起杀掉（板上实测：黑屏、首页不回来）。所以启动 Harness 之前，NomaCook 照预装外壳的做法先检查 `/proc/self/cgroup`：含 `launcher.service` 时把自己的进程号写进 `/sys/fs/cgroup/cgroup.procs`，核实已经移出，`setsid`（失败忽略），再 `pkill -9 -f launcher_daemon`（必须 -9：daemon 处理 TERM 时会先杀它启动的应用）。只有写入后复读 `/proc/self/cgroup` 成功、且确认已不含 `launcher.service` 才杀首页；第一次就读不了、写入失败、复读失败或内容解析不了，都不杀首页、不启动 Harness，提示「NomaCook 没能脱离首页」后退出。Harness 继承根 cgroup，它自己的逃逸检查会跳过。无界面的 Harness 退出时不会恢复首页，所以只有本实例这次真的杀过首页，退出的最后一步（屏幕和触摸已关、Harness 和辅助进程已收完）才发一条脱离本进程的后台命令：`sh -c` 在新会话里等 NomaCook 进程退出（最多约 20 秒），再等 2 秒，然后 `systemctl start launcher.service`；NomaCook 发完立即退出。板上实测：NomaCook 还占着 `/dev/ax*`、`/dev/fb*` 时拉起首页，首页显示初始化失败退出，约 30 秒后才带着「App launcher error」回来。因已有实例、设备被占用等原因没走到这一步就退出的不拉首页：首页可能是别的前台应用让它停下的。
+**首页**：首页（`launcher.service`，Type=simple、Restart=no）拉起的应用在它的 cgroup 里。Harness 1.1.13 启动时会自己逃逸（只移它自己到根 cgroup、setsid、`pkill -9 -f launcher_daemon`），首页主进程被杀后 systemd 清理整个 cgroup，NomaCook 留在里面就会被一起杀掉（板上实测：黑屏、首页不回来）。所以启动 Harness 之前，NomaCook 照预装外壳的做法先检查 `/proc/self/cgroup`：含 `launcher.service` 时把自己的进程号写进 `/sys/fs/cgroup/cgroup.procs`，核实已经移出，`setsid`（失败忽略），再 `pkill -9 -f launcher_daemon`（必须 -9：daemon 处理 TERM 时会先杀它启动的应用）。只有写入后复读 `/proc/self/cgroup` 成功、每行都是「数字层级:控制器:绝对路径」、且确认已不含 `launcher.service` 才杀首页；第一次就读不了、写入失败、复读失败或内容解析不了，都不杀首页、不启动 Harness，提示「NomaCook 没能脱离首页」后退出。Harness 继承根 cgroup，它自己的逃逸检查会跳过。无界面的 Harness 退出时不会恢复首页，所以只有本实例这次真的杀过首页，退出的最后一步（屏幕和触摸已关、Harness 和辅助进程已收完）才发一条脱离本进程的后台命令：`sh -c` 在新会话里等 NomaCook 进程退出（最多约 20 秒；到时还在就放弃这次拉首页），再等 2 秒，然后 `systemctl start launcher.service`；NomaCook 发完立即退出。板上实测：NomaCook 还占着 `/dev/ax*`、`/dev/fb*` 时拉起首页，首页显示初始化失败退出，约 30 秒后才带着「App launcher error」回来。因已有实例、设备被占用等原因没走到这一步就退出的不拉首页：首页可能是别的前台应用让它停下的。
 
 NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首页打开。恢复办法：重启板子（最简单，能清掉一切）；或者 SSH 登录后 `systemctl start launcher.service`，再打开 NomaCook，由下面的启动恢复收拾残留。启动恢复不依赖首页，也不会去拉首页。
 
@@ -260,7 +260,7 @@ NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首�
 1. 记录的开机编号和当前 `/proc/sys/kernel/random/boot_id` 都读得到且不同：上次开机留下的，旧进程必然已死。不发任何信号，只删内容与记录一致的 busy、inode 一致的日志和记录。
 2. 同一次开机（两边都读得到且相同）：记录里每个还活着的进程都按进程号、启动时间、命令行逐一核实，命令行不能含 `/root/o5_config.json`，Harness 的命令行还要带 NomaCook 专用配置；旧 Harness 的会话或进程组里不能有记录之外的活进程（组长已死只剩辅助进程、组号被别的程序复用，都算核实不了）。只给核实过的进程发 SIGTERM，5 秒后仍在再 SIGKILL，核实都退出了，再删 busy、日志和记录。
 
-其他情况一律不动手：开机编号缺失、记录读不了、核实不了、收不掉，提示「上次没有正常退出，请重启板子」；没有记录却有 busy、busy 与记录里的页面进程号对不上、页面进程号已被别的进程使用，提示「设备正忙」。日志 inode 不明的不删。首页 O5 用的是 `/root/o5_config.json`，不会被当成 NomaCook 的残留。记录和锁不放在 busy 旁边：`/maixapp/modelbest/` 由 OTA 管理，那里只写 busy。
+其他情况一律不动手：开机编号缺失、记录读不了、核实不了、收不掉，提示「上次没有正常退出，请重启板子」；没有记录却有 busy、busy 与记录里的页面进程号对不上、这个进程号现在有进程在用（同次开机被复用，或下次开机被首页 O5 等用上），提示「设备正忙」。日志 inode 不明的不删。首页 O5 用的是 `/root/o5_config.json`，不会被当成 NomaCook 的残留。记录和锁不放在 busy 旁边：`/maixapp/modelbest/` 由 OTA 管理，那里只写 busy。
 
 字幕来自 Harness 日志里每一轮的口播文字，只显示在屏幕上，页面不另存、不打印、不写日志。只认 `o5.main` 模块、消息以 `[口播回合]` 开头的行；用户语音（`[ASR …]`）、测试通道和工具结果里即使出现同样的标记也不显示。Harness 自己的日志 `/tmp/nomacook_o5.log` 里有这些文字，打开应用时清空，退出时删除。
 

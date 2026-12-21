@@ -264,6 +264,14 @@ class RecoverRulesTest(Case):
         self.refuses()
         self.assertTrue(Path(self.paths.busy).exists())
 
+    def test_previous_boot_busy_now_held_by_live_process_is_kept(self) -> None:
+        # 第 4 轮阻塞 1：换了一次开机，首页 O5 复用了旧页面的进程号，并新写了 busy。
+        live = self.sleeper().pid
+        Path(self.paths.busy).write_text(str(live))
+        self.record(boot="boot-old", page=[live, "7000"], busy=str(live))
+        self.refuses("设备正忙")
+        self.assertEqual(Path(self.paths.busy).read_text(), str(live))
+
     def test_previous_boot_clears_without_signals(self) -> None:
         # 上次开机的记录：记录里的进程号和启动时间碰巧又对上了首页 O5，也不发信号。
         home = self.home_o5()
@@ -363,6 +371,20 @@ class LockTest(Case):
         self.assertEqual(Path(self.paths.busy).read_text(), "999101")
         self.assertEqual(Path(self.paths.owner).read_text(), before)
 
+    def test_lock_error_other_than_contention(self) -> None:
+        # 只有锁被占才提示已在运行；锁文件出错提示无法取得运行锁。
+        Path(self.paths.lock).mkdir()
+        with self.assertRaises(Notice) as caught:
+            hold_lock(self.paths.lock)
+        self.assertEqual(caught.exception.title, "无法取得运行锁")
+        Path(self.paths.lock).rmdir()
+        import errno
+        import fcntl
+
+        with mock.patch.object(fcntl, "flock", side_effect=OSError(errno.EIO, "io")), self.assertRaises(Notice) as caught:
+            hold_lock(self.paths.lock)
+        self.assertEqual(caught.exception.title, "无法取得运行锁")
+
     def test_lock_released_on_exit(self) -> None:
         self.run_app()
         os.close(hold_lock(self.paths.lock))
@@ -402,6 +424,48 @@ class OwnershipTest(Case):
         Path(self.paths.owner).write_text(json.dumps(other))
         mine.remove()
         self.assertTrue(Path(self.paths.owner).exists())
+
+    def test_large_record_is_read_back_and_recovered(self) -> None:
+        # 第 4 轮阻塞 2：已有的超过 64 KiB 的记录（大量已退出的辅助进程）也能读回并恢复。
+        Path(self.paths.busy).write_text("999101")
+        cmd = "aplay\0-q\0-t\0raw\0-f\0S16_LE\0-r\x0016000\0-c\x001\0" + "x" * 80 + "\0"
+        self.record(procs=[[900_000 + i, str(9000 + i), cmd] for i in range(600)])
+        self.assertGreater(Path(self.paths.owner).stat().st_size, 64 * 1024)
+        recover(self.paths, 0.2, 0.2)
+        self.assertFalse(Path(self.paths.busy).exists())
+        self.assertFalse(Path(self.paths.owner).exists())
+
+    def test_large_record_is_removed_on_exit(self) -> None:
+        from nomacook_page.owner import OwnerRecord
+
+        mine = OwnerRecord(self.paths)
+        mine.write("1")
+        mine.update(procs=[[900_000 + i, "1", "y" * 200] for i in range(600)])
+        mine.remove()
+        self.assertFalse(Path(self.paths.owner).exists())
+
+    def test_track_keeps_only_live_helpers(self) -> None:
+        # 打断后重建 aplay：每次只留一个。记录里只保留还活着的。
+        harness = Harness(self.paths, guard=False)
+        harness.TRACK_EVERY = 0.0
+        harness.start()
+        self.addCleanup(harness.stop)
+        root = harness.process.pid
+        write_proc(self.proc, root, "o5-harness-rs", os.getpid(), 9100, group=root, session=root)
+        harness.identity = "9100"
+        last = None
+        for i in range(5):
+            helper = subprocess.Popen(SLEEP)
+            write_proc(self.proc, helper.pid, "aplay", root, 9200 + i, group=root, session=root,
+                       cmdline=["aplay", "-q"])
+            harness.track()
+            if last is not None:
+                last.kill()
+                last.wait()
+            last = helper
+        harness.track()
+        self.addCleanup(lambda: (last.kill(), last.wait()))
+        self.assertEqual([entry[0] for entry in harness.record()["procs"]], [last.pid])
 
     def test_refused_page_leaves_old_record(self) -> None:
         # 新页面复用了旧页面的进程号（启动时间不同），被拒绝启动：不删旧记录。

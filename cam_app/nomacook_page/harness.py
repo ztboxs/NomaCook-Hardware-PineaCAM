@@ -321,10 +321,17 @@ class Harness:
         if self._root_state() != "ours":
             return
         root = self.process.pid
-        for pid, identity in descendants(self.paths.proc, root) + group_members(self.paths.proc, root):
-            if self.owned.get(pid) != identity:
+        proc = self.paths.proc
+        for pid, identity in list(self.owned.items()):
+            if not running(proc, pid, identity):
+                # 已确认退出（例如打断后重建的 aplay）：从记录里拿掉，记录只留活着的。
+                del self.owned[pid]
+                self.cmdlines.pop(pid, None)
+                self.changed = True
+        for pid, identity in descendants(proc, root) + group_members(proc, root):
+            if self.owned.get(pid) != identity and running(proc, pid, identity):
                 self.owned[pid] = identity
-                self.cmdlines[pid] = _read(f"{self.paths.proc}/{pid}/cmdline")
+                self.cmdlines[pid] = _read(f"{proc}/{pid}/cmdline")
                 self.changed = True
 
     def _targets(self) -> dict[int, str]:
