@@ -19,7 +19,7 @@
         },
         {
           "name": "submit_step_confirmation",
-          "description": "仅在用户明确说已经完成当前步骤后提交确认。画面判断不能触发此工具。",
+          "description": "仅在用户明确说已经完成当前步骤后提交确认。画面判断不能触发此工具。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已确认，否则照返回的 speech 说。",
           "url": "http://127.0.0.1:8765/tools/submit_step_confirmation",
           "parameters": {
             "type": "object",
@@ -42,7 +42,7 @@
         },
         {
           "name": "submit_step_correction",
-          "description": "在用户明确要求回到某一步后提交。target_goal_id 只能取 correctable_goals 里的 goal_id。",
+          "description": "在用户明确要求回到某一步后提交。target_goal_id 只能取 correctable_goals 里的 goal_id。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已回到那一步，否则照返回的 speech 说。",
           "url": "http://127.0.0.1:8765/tools/submit_step_correction",
           "parameters": {
             "type": "object",
@@ -109,7 +109,7 @@
         },
         {
           "name": "set_wait_timer",
-          "description": "在用户明确要求等待后设置等待计时。",
+          "description": "在用户明确要求等待后设置等待计时。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已设置计时，否则照返回的 speech 说。",
           "url": "http://127.0.0.1:8765/tools/set_wait_timer",
           "parameters": {
             "type": "object",
@@ -138,7 +138,7 @@
         },
         {
           "name": "pause_cooking",
-          "description": "暂停当前做菜会话。",
+          "description": "暂停当前做菜会话。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已暂停，否则照返回的 speech 说。",
           "url": "http://127.0.0.1:8765/tools/pause_cooking",
           "parameters": {
             "type": "object",
@@ -161,7 +161,7 @@
         },
         {
           "name": "resume_cooking",
-          "description": "继续当前做菜会话。",
+          "description": "继续当前做菜会话。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已继续，否则照返回的 speech 说。",
           "url": "http://127.0.0.1:8765/tools/resume_cooking",
           "parameters": {
             "type": "object",
@@ -184,7 +184,7 @@
         },
         {
           "name": "finish_cooking",
-          "description": "仅在用户明确确认结束做菜后提交结束动作。",
+          "description": "仅在用户明确确认结束做菜后提交结束动作。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已结束，否则照返回的 speech 说。",
           "url": "http://127.0.0.1:8765/tools/finish_cooking",
           "parameters": {
             "type": "object",

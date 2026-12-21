@@ -30,6 +30,17 @@ MESSAGES = {
 }
 
 
+# Backend 4cef12e camErrorSuggestion 的原文。
+SUGGESTIONS = {
+    "REVISION_CONFLICT": "请重新读取 control-snapshot 后再提交动作",
+    "GENERATION_STALE": "请重新读取 control-snapshot 后再提交动作",
+    "IDEMPOTENCY_CONFLICT": "请保留原 request_id 或生成新的 request_id",
+    "SESSION_NOT_ACTIVE": "请先确认做菜会话仍处于可控状态",
+    "TIMER_ALREADY_ACTIVE": "请重新读取当前计时状态后再操作",
+    "CONTRACT_INVALID": "请按 nomacook.cam-tools.v1 契约修正请求",
+}
+
+
 class Reject(Exception):
     def __init__(self, status: int, code: str) -> None:
         super().__init__(code)
@@ -93,6 +104,12 @@ class Session:
             if previous != raw:
                 raise Reject(409, "IDEMPOTENCY_CONFLICT")
             return {**response, "replayed": True}
+        # 与 Backend 一致：确认、暂停、继续、结束先由 ApplyCommand 比较控制版本，
+        # 纠正、计时和观察先比较会话代数。
+        if action in {"confirm_stage", "pause", "resume", "finish"} and (
+            body["base_control_revision"] != self.control
+        ):
+            raise Reject(409, "REVISION_CONFLICT")
         if body["session_generation"] != self.generation:
             raise Reject(409, "GENERATION_STALE")
         if (
@@ -106,6 +123,11 @@ class Session:
             or payload["stage_revision"] != self.stage_revision
         ):
             raise Reject(409, "REVISION_CONFLICT")
+        # 与 Backend 状态机一致：会话还没在手机上开始时，动作都被拒绝。
+        if self.status == "ready" and action != "report_observation":
+            raise Reject(409, "SESSION_NOT_ACTIVE")
+        if self.status == "paused" and action in {"confirm_stage", "correct_stage", "pause"}:
+            raise Reject(409, "SESSION_NOT_ACTIVE")
         getattr(self, "_" + action)(payload)
         self.turns.add(body["input_turn_ref"])
         response = {
@@ -120,6 +142,20 @@ class Session:
         }
         self.receipts[request_id] = (raw, response)
         return response
+
+    def elapse_timer(self) -> None:
+        """Backend tickTimersAt：计时到点只把计时标为 elapsed 并把控制版本加 1。"""
+        self.timer = {**self.timer, "status": "elapsed", "elapsed_at": "2026-12-20T00:00:10Z"}
+        self.control += 1
+
+    def phone_pause_resume(self) -> None:
+        """手机上暂停再继续。Backend 每次继续都让会话代数加 1。"""
+        self._pause({})
+        self._resume({})
+
+    def phone_confirm(self) -> None:
+        """手机上确认了当前步骤。"""
+        self._confirm_stage({})
 
     def _move(self, step: int) -> None:
         self.step = step
@@ -152,7 +188,8 @@ class Session:
     def _set_wait_timer(self, payload: dict) -> None:
         if payload["mode"] != "conversational":
             raise Reject(400, "CONTRACT_INVALID")
-        if self.timer is not None:
+        # 与 Backend ApplyTimerOperation 一致：只有计时还在进行时才拒绝。
+        if self.timer is not None and self.timer.get("status") == "scheduled":
             raise Reject(409, "TIMER_ALREADY_ACTIVE")
         self.timer = {**FIXTURE["wait_timer"], "step_ref": payload["focus_goal_id"]}
         self.status = "waiting_conversation"
@@ -166,6 +203,7 @@ class Session:
         if self.status != "paused":
             raise Reject(409, "SESSION_NOT_ACTIVE")
         self.status = "waiting_conversation" if self.timer else "cooking"
+        self.generation += 1
         self.control += 1
 
     def _finish(self, _payload: dict) -> None:
@@ -242,6 +280,16 @@ class FakeBackend:
         self.calls: list[tuple[str, dict | None, dict[str, str]]] = []
         self.fault = ""
         self.reject: tuple[int, dict] | None = None
+        # Backend 4cef12e 的 409 REVISION_CONFLICT 和 GENERATION_STALE 带最新 session_snapshot。
+        self.conflict_snapshot = True
+        self.snapshot_status = 200
+        # 每次收到动作时先执行，用来模拟动作之间别处改了状态。
+        self.before_action = None
+        # 动作生效之后、回复之前的延迟，用来模拟动作已落地但响应超时。
+        self.reply_delay = 0.0
+        # 合并进拒绝回执的字段，用来模拟不属于这次请求的回执。
+        self.rejection_override: dict = {}
+        self.active = 0
         self.delay = 0.0
         self.device = FakeDevice()
         self.lock = threading.Lock()
@@ -259,6 +307,13 @@ class FakeBackend:
     def close(self) -> None:
         self.httpd.shutdown()
         self.httpd.server_close()
+
+    def wait_idle(self, timeout: float = 3.0) -> None:
+        """等服务端处理完所有已收到的请求，再检查状态。"""
+        end = time.monotonic() + timeout
+        while self.active and time.monotonic() < end:
+            time.sleep(0.01)
+        assert not self.active, "fake backend still busy"
 
     @property
     def posts(self) -> list[dict]:
@@ -287,6 +342,10 @@ class _Handler(BaseHTTPRequestHandler):
                 "control_snapshot_url": prefix + "/control-snapshot",
             }
         elif session and self.path.endswith(f"/{session.id}/control-snapshot"):
+            if backend.snapshot_status != 200:
+                code = backend.snapshot_status
+                self._json(code, {"error": {"code": "MEDIA_UNAVAILABLE", "message": "synthetic"}})
+                return
             value = session.snapshot()
         else:
             self._json(404, {"error": {"code": "RESOURCE_NOT_FOUND", "message": "missing"}})
@@ -331,16 +390,30 @@ class _Handler(BaseHTTPRequestHandler):
             return
         body = json.loads(raw)
         backend.calls.append((self.path, body, dict(self.headers)))
-        time.sleep(backend.delay)
-        if backend.reject is not None:
-            self._json(*backend.reject)
-            return
+        # 注入的行为在请求到达时固定，测试之后改动不影响已经收到的请求。
+        reject, delay, reply_delay = backend.reject, backend.delay, backend.reply_delay
+        with backend.lock:
+            backend.active += 1
+        try:
+            time.sleep(delay)
+            if reject is not None:
+                self._json(*reject)
+                return
+            self._action(body, raw, reply_delay)
+        finally:
+            with backend.lock:
+                backend.active -= 1
+
+    def _action(self, body: dict, raw: str, reply_delay: float) -> None:
+        backend = self.backend
         session = backend.session
         if session is None or self.path != f"/api/hardware/v1/cooking-sessions/{session.id}/cam-actions":
             self._json(404, {"error": {"code": "RESOURCE_NOT_FOUND", "message": "missing"}})
             return
         try:
             with backend.lock:
+                if backend.before_action is not None:
+                    backend.before_action(session)
                 data = session.apply(body, raw)
         except Reject as exc:
             data = {
@@ -348,9 +421,14 @@ class _Handler(BaseHTTPRequestHandler):
                 "request_id": body["request_id"],
                 "action": body["action"],
                 "error_code": exc.code,
+                "suggestion": SUGGESTIONS.get(exc.code, "请稍后重试并重新读取当前会话状态"),
+                **backend.rejection_override,
             }
+            if backend.conflict_snapshot and exc.code in {"REVISION_CONFLICT", "GENERATION_STALE"}:
+                data["session_snapshot"] = session.snapshot()
             self._json(exc.status, {"data": data, "error": {"code": exc.code, "message": ""}})
             return
+        time.sleep(reply_delay)
         self._reply(data)
 
     def _reply(self, data: dict) -> None:
