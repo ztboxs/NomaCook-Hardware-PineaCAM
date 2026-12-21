@@ -1,0 +1,8 @@
+id: nomacook
+name: NomaCook
+name[zh]: NomaCook
+version: 0.4.0
+icon: icon.png
+author: NomaCook
+desc: Cooking companion screen for NomaCook on PineaCAM
+desc[zh]: NomaCook 做菜陪伴：屏幕显示步骤和计时，语音由 O5 Harness 负责

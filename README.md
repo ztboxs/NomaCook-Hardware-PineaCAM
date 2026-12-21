@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-已实现主机可测试的第一阶段 Bridge，以及设备登记、绑定和 HTTP 在线上报。仓库没有 MAP API Key、设备令牌、Wi-Fi 信息、原始音视频或运行数据库。当前证据来自主机测试，不代表真实 PineaCAM、MAP、Backend 部署或完整做菜验收已经完成。
+已实现主机可测试的第一阶段 Bridge，设备登记、绑定和 HTTP 在线上报，以及 CAM 专属页面（`cam_app/`，见下文）。仓库没有 MAP API Key、设备令牌、Wi-Fi 信息、原始音视频或运行数据库。当前证据来自主机测试，不代表真实 PineaCAM、MAP、Backend 部署或完整做菜验收已经完成。
 
 ## CPM Harness 工具清单
 
@@ -62,10 +62,12 @@ python3 -m venv .venv
 python -m pip install -e '.[dev]'
 pytest -q
 python -m unittest discover -s tests -v
-ruff check cam_bridge tests scripts
-python -m compileall -q cam_bridge tests scripts
+ruff check cam_bridge cam_app tests scripts
+python -m compileall -q cam_bridge cam_app tests scripts
 git diff --check
 ```
+
+页面渲染测试需要思源黑体。电脑上没有时用 `NOMACOOK_FONT=/path/SourceHanSansCN-Regular.otf` 指定，没有指定会跳过这一项。
 
 假 Backend 的返回结构来自 `tests/fixtures/backend_ea98a3d.json`，由 Backend `ea98a3d` 的真实 handler 抓取后脱敏。
 
@@ -185,6 +187,109 @@ Bridge 启动后立即上报一次，之后每 15 秒一次。日志只在状态
 每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。这个时限不覆盖 DNS 解析和响应头逐字节缓慢到达。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不使用系统代理，也不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
 
 Bridge 不调用 `/api/ai/v1`、MAP 图像 API 或 NomaCook LiveKit，不启动 AI Worker，也不复制 Backend 状态机。`report_observation` 固定使用 `source_type=vision` 和 `availability=available`，每个会话和生成号使用独立的 `stream_id`，序号从 1 开始，在 Backend 接受后递增。结果未知时换新的 `stream_id`，不重试旧观察。
+
+## 屏幕状态接口
+
+Bridge 在同一个本机服务上为 CAM 页面提供两个接口，只监听 127.0.0.1。
+
+### `GET /status`
+
+Bridge 后台定时向 Backend 拉取上下文，用的是 `get_cooking_context` 已在用的 `cooking-session-assignments/current` 和 `control-snapshot`，不新增 Backend 接口。有进行中的会话时每 2 秒一次，没有时每 15 秒一次；语音动作和屏幕按钮之后立刻再拉一次。`/status` 只读内存，不会等 Backend。拉取不消耗模型的“刚才动作结果未知”提示，也不让模型手里的 `context_ref` 失效。
+
+| 字段 | 说明 |
+|---|---|
+| `backend_reachable` | 最近一次拉取是否成功。启动后还没拉过时为 `null`。网络失败不报错，只把它标成 `false`，其余字段保留上一次成功的内容 |
+| `last_refresh_at`、`refresh_age_seconds` | 最后一次成功拉取的时间（UTC）和距今秒数 |
+| `poll_seconds` | 当前拉取间隔，2 或 15 |
+| `active` | 是否有进行中的会话 |
+| `session` | 没有会话时为 `null`，否则见下表 |
+| `ended` | 会话刚结束（30 分钟内）时为 `{"state", "dish_id", "stage_count", "ended_at"}`，`state` 是 `completed`（做完）、`stopped`（被结束）或 `ended`（读不到最后状态） |
+
+`session` 的内容：
+
+| 字段 | 说明 |
+|---|---|
+| `state` | `not_started`（Backend `bound_not_ready`、`calibrating`、`ready`）、`in_progress`（`cooking` 和各种 `waiting_*`）、`paused`、`completed`、`stopped`（`forced_stopped`） |
+| `backend_status` | Backend 原始状态 |
+| `dish_name`、`dish_id` | Backend 快照只有菜谱编号，没有菜名，所以 `dish_name` 目前总是 `null` |
+| `step` | `index`、`count`、`title`、`instructions`、`completion_prompt`、`awaiting_confirmation` |
+| `timer` | 没有进行中或已到点的计时时为 `null`；否则为 `status`（`scheduled` 或 `elapsed`）、`due_at`、`remaining_seconds`（按板上时间计算，到点后为 0）、`elapsed`、`for_current_step` |
+| `buttons` | 屏幕可以显示的按钮：进行中为 `pause`、`confirm`，暂停时为 `resume`，其他状态为空。能否执行仍由 Backend 决定 |
+| `view_ref` | 这一份状态的引用。状态没变时保持不变，触摸时原样传回 |
+
+不含设备令牌、设备 ID、会话 ID、用户信息、计划引用或媒体端点。
+
+### `POST /touch/<button>`
+
+`button` 只能是 `pause`、`resume`、`confirm`（这一步好了），请求体为 `{"view_ref": "<屏幕显示的那份 /status 里的 view_ref>"}`。
+
+- 和语音工具走同一条提交路径：同样带会话代数、全部版本字段、焦点和步骤版本，新的 `request_id`，`confirm` 的 `confirmation` 为 `explicit`。每次点按生成新的 `input_turn_ref`，以 `touch-` 开头。
+- 提交的是屏幕显示的那份状态，不是点按时 Bridge 刚拉到的新状态。冲突恢复规则和语音相同：只是计时到点等控制版本变化时重新提交一次（新的 `touch-` 话轮）；步骤已经被语音或手机确认过、会话在手机上继续过时不提交，如实返回原因。
+- `view_ref` 不认识（过旧或会话已结束）时不提交，返回 `VIEW_STALE`。上一次点按还在提交时返回 `TOUCH_BUSY`。
+- 成功返回 `{"ok": true, "accepted": true, "action", "replayed", "message"}`；失败返回 `{"ok": false, "error_code", "retryable", "message"}`，`message` 是给屏幕显示的一句话。结果未知时返回 `ACTION_RESULT_UNKNOWN`，不说成功。
+
+## CAM 专属页面
+
+`cam_app/` 是松果 CAM 首页应用 NomaCook：屏幕显示当前步骤、计时、CAM 在说什么、在听还是在说和连接状态，可以点「暂停 / 继续」「这一步好了」「退出」。语音、看画面、回声消除和调用做菜工具仍由预装 O5 Harness 负责，它以无界面模式运行：
+
+```text
+cd /maixapp/modelbest/current/apps/map_omni_cam2
+./o5-harness-rs --headless --config /root/nomacook_o5_config.json --log-file /tmp/nomacook_o5.log
+```
+
+应用做的事：
+
+1. 打开时检查：已有 `o5-harness-rs` 在运行时提示「请先退出 O5 Harness」并退出，不结束它；`/root/.config/modelbest/binding.json` 不存在时提示「请先在 O5 Harness 里扫码绑定」（只检查是否存在，不读内容）；没有 `/root/nomacook_o5_config.json` 时提示先生成配置。
+2. 写 `/maixapp/modelbest/run/busy`（本进程号）。已有别的标记时提示设备正忙，不删除它。
+3. 清空 `/tmp/nomacook_o5.log`（权限 600），在程序目录以子进程启动无界面 Harness，标准输出丢弃。等日志出现摄像头启动或会话就绪（最多 12 秒）后再打开屏幕和触摸：真机验证过的是 Harness 先运行、屏幕程序后打开，Harness 的旧版源码记录过屏幕先占用时摄像头初始化失败。
+4. 每 0.7 秒读一次 `/status`，跟随 Harness 日志，每 0.5 秒重画一次，有变化时立即重画；网络请求都在后台线程，触摸不会卡住。
+5. 退出（点两次「退出」、首页让应用退出、收到 SIGTERM）：先 SIGTERM Harness，5 秒后仍在再 SIGKILL，并结束它留下的子进程（按进程启动时间确认没有被复用）；只删除内容是自己进程号的 busy；释放屏幕和触摸。Harness 意外退出时屏幕提示，并允许重启一次。
+
+字幕来自 Harness 日志里每一轮的口播文字，只显示在屏幕上，页面不另存、不打印、不写日志。Harness 自己的日志 `/tmp/nomacook_o5.log` 里有这些文字，每次打开应用时清空。
+
+### 状态到屏幕
+
+| 条件（按顺序） | 屏幕 |
+|---|---|
+| 打开时检查不通过 | 提示屏，只有「退出」，1 分钟后自动退出 |
+| Harness 意外退出 | 提示屏，「重新启动语音」只能用一次 |
+| 连不上本机 Bridge 超过 3 秒；Bridge 连不上 Backend 且上次成功已超过 5 秒；语音连上过之后又在重连 | 7 断网 |
+| 没有会话，30 分钟内刚结束 | 6 做完（做完 / 已结束两种） |
+| 没有会话 | 5 待机。三个状态点：联网（Backend 可达）、扫码绑定、语音就绪 |
+| 会话还没在手机上开始 | 1 摆放确认。摄像头由 Harness 使用，页面拿不到画面，只画摆放范围的示意 |
+| 会话做完或被结束 | 6 做完 |
+| 当前步骤的计时已到点 | 4 时间到 |
+| 当前步骤的计时进行中 | 3 计时中，倒计时在两次拉取之间按本机时钟走 |
+| 其他（含暂停） | 2 做菜中。暂停时只有「继续」 |
+
+屏幕下方一行的优先级：按钮结果提示（成功 4 秒，失败 7 秒）> CAM 正在说的话（最多两行，超出截短）> 正在调用工具 > 语音启动中 > 在听提示。
+
+**在说/在听**：日志里每一轮口播写一行 `[口播回合] <文字>`，没有「说完」事件，声卡状态也不能用。页面按字幕字数估计说话时长（每秒 4 个字，最短 1.5 秒，最长 20 秒），收到打断（`[打断]`、`打断：…`）或新一轮时重置。日志行格式和文案对照拍学机源码（预装 Harness 的旧版），1.1.13 的写法以真机为准，解析规则见 `cam_app/nomacook_page/logs.py`。用户语音的识别文字（`[ASR …]`）不显示，也不解析。
+
+**按钮**：点下立即显示「提交中…」，同一时间只提交一个；结果回来后显示 Bridge 给的一句话。做菜进行中误触「退出」会停掉语音，所以要 3 秒内再点一次。
+
+### 安装
+
+以下在板上用 root 运行，`/opt/nomacook-src` 是本仓库在板上的位置。先在首页退出 O5 Harness。
+
+```bash
+cd /opt/nomacook-src
+python3 scripts/make_harness_config.py           # 生成 /root/nomacook_o5_config.json，不改 /root/o5_config.json
+python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook/ 并刷新首页
+```
+
+- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 8 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`。重新运行会覆盖这份 NomaCook 专用配置。
+- `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
+- 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
+- 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。
+
+### 电脑上预览
+
+```bash
+python scripts/render_cam_pages.py --font /path/SourceHanSansCN-Regular.otf --out docs/cam-page
+```
+
+用和板上相同的状态和日志路径渲染所有屏幕，结果在 [`docs/cam-page/`](docs/cam-page/)。板上用 MaixPy 的 `image` 绘制，字体是 `/maixapp/share/font/SourceHanSansCN-Regular.otf`，粗体用错开 1 像素重画模拟，细节会和 PNG 略有不同。
 
 ## 板端步骤（待负责人批准的测试环境）
 

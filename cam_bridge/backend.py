@@ -50,6 +50,13 @@ ACTIONS = {
     "finish_cooking": ("finish", "explicit", "结束做菜"),
 }
 
+# 屏幕按钮 -> 语音工具。触摸和语音走同一条提交路径。
+TOUCH_TOOLS = {
+    "pause": "pause_cooking",
+    "resume": "resume_cooking",
+    "confirm": "submit_step_confirmation",
+}
+
 
 @dataclass
 class ContextState:
@@ -374,27 +381,41 @@ class BackendClient:
 
     # 工具
 
-    def context(self) -> dict[str, Any]:
-        deadline = time.monotonic() + self.config.timeout_seconds
+    def read_session(self, deadline: float) -> tuple[str, dict[str, Any]] | None:
+        """读取当前会话的控制快照，没有进行中的会话时返回 None。不改动引用和未知动作记录。"""
         status, payload = self._request(
             "GET", "/api/hardware/v1/cooking-session-assignments/current", deadline
         )
+        if status == 204:
+            return None
+        assignment = self._data(payload)
+        session = assignment.get("session")
+        session_id = self._uuid(session.get("session_id") if isinstance(session, dict) else None)
+        path = f"/api/hardware/v1/cooking-sessions/{session_id}/control-snapshot"
+        if assignment.get("control_snapshot_url") != path:
+            raise BridgeError("MEDIA_UNAVAILABLE", "Backend 控制快照地址不符合预期。", 502)
+        return session_id, self.read_snapshot(session_id, deadline)
+
+    def read_snapshot(self, session_id: str, deadline: float) -> dict[str, Any]:
+        path = f"/api/hardware/v1/cooking-sessions/{session_id}/control-snapshot"
+        return self._data(self._request("GET", path, deadline)[1])
+
+    def state_of(self, snapshot: dict[str, Any], session_id: str) -> ContextState:
+        return self._state(snapshot, session_id)
+
+    def context(self) -> dict[str, Any]:
+        deadline = time.monotonic() + self.config.timeout_seconds
+        found = self.read_session(deadline)
         with self._lock:
             unknown = self._unknown_action
-        if status == 204:
+        if found is None:
             with self._lock:
                 self._contexts.clear()
             text = "当前没有进行中的做菜会话。"
             result: dict[str, Any] = {"ok": True, "active": False, "message": text, "speech": text}
             self._add_previous_action(result, unknown, None)
         else:
-            assignment = self._data(payload)
-            session = assignment.get("session")
-            session_id = self._uuid(session.get("session_id") if isinstance(session, dict) else None)
-            path = f"/api/hardware/v1/cooking-sessions/{session_id}/control-snapshot"
-            if assignment.get("control_snapshot_url") != path:
-                raise BridgeError("MEDIA_UNAVAILABLE", "Backend 控制快照地址不符合预期。", 502)
-            snapshot = self._data(self._request("GET", path, deadline)[1])
+            session_id, snapshot = found
             state = self._state(snapshot, session_id)
             context = self._project(snapshot)
             result = {
@@ -450,7 +471,7 @@ class BackendClient:
         if not leader:
             return self._follow(flight, ACTIONS[tool][0], deadline)
         try:
-            flight.result = self._act(tool, values, request_id, digest, deadline)
+            flight.result = self._act(tool, values, request_id, f"turn-{digest}", deadline)
             return flight.result
         except BridgeError as exc:
             flight.error = exc
@@ -459,6 +480,22 @@ class BackendClient:
             with self._lock:
                 del self._flights[request_id]
             flight.done.set()
+
+    def touch(self, button: str, view: ContextState) -> dict[str, Any]:
+        """屏幕按钮：按屏幕显示的那份状态提交，和语音工具走同一条路径。
+
+        每次点按都是新的请求和话轮，话轮以 touch- 开头，与语音区分。
+        """
+        deadline = time.monotonic() + self.config.timeout_seconds
+        state = replace(view, context_ref=f"ctx-{uuid.uuid4()}", used_by="")
+        self._remember(state)
+        return self._act(
+            TOUCH_TOOLS[button],
+            {"context_ref": state.context_ref},
+            f"cam-{uuid.uuid4().hex}",
+            f"touch-{uuid.uuid4().hex}",
+            deadline,
+        )
 
     def _follow(self, flight: Flight, action: str, deadline: float) -> dict[str, Any]:
         """同一请求已经在执行：等它结束，不再单独发送或恢复。"""
@@ -481,7 +518,12 @@ class BackendClient:
         }
 
     def _act(
-        self, tool: str, values: dict[str, Any], request_id: str, digest: str, deadline: float
+        self,
+        tool: str,
+        values: dict[str, Any],
+        request_id: str,
+        input_turn_ref: str,
+        deadline: float,
     ) -> dict[str, Any]:
         action, confirmation, label = ACTIONS[tool]
         state, newly_claimed = self._claim(values["context_ref"], request_id)
@@ -498,7 +540,7 @@ class BackendClient:
             }
         try:
             result = self._send(
-                state, action, confirmation, request_id, f"turn-{digest}", payload, deadline
+                state, action, confirmation, request_id, input_turn_ref, payload, deadline
             )
         except BridgeError as exc:
             with self._lock:
@@ -519,7 +561,11 @@ class BackendClient:
                 raise self._failed(exc, label, state, self._latest(state, exc, deadline)) from exc
             if exc.code != CONFLICT:
                 raise self._rejected(state, label, exc, deadline) from exc
-            return self._recover(state, request_id, action, confirmation, label, payload, exc, deadline)
+            # 重新提交的话轮沿用来源前缀：语音是 turn-，屏幕是 touch-。
+            source = input_turn_ref.split("-", 1)[0]
+            return self._recover(
+                state, request_id, action, confirmation, label, payload, exc, deadline, source
+            )
         self._forget_unknown(request_id)
         return self._action_result(state, action, result, result["replayed"])
 
@@ -538,6 +584,7 @@ class BackendClient:
         payload: dict[str, Any],
         conflict: BridgeError,
         deadline: float,
+        source: str = "turn",
     ) -> dict[str, Any]:
         """版本冲突后读取最新状态。只有控制版本变了时，用新版本重新提交一次。"""
         latest = self._latest(state, conflict, deadline)
@@ -545,7 +592,7 @@ class BackendClient:
             raise self._failed(conflict, label, state, latest)
         fresh = latest[0]
         # 新的请求编号和话轮：Backend 不为被拒绝的请求登记幂等记录或消耗话轮。
-        retry_id, retry_turn = f"cam-{uuid.uuid4().hex}", f"turn-{uuid.uuid4().hex}"
+        retry_id, retry_turn = f"cam-{uuid.uuid4().hex}", f"{source}-{uuid.uuid4().hex}"
         try:
             result = self._send(
                 fresh, action, confirmation, retry_id, retry_turn, payload, deadline

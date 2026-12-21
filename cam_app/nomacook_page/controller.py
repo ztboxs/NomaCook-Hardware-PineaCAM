@@ -1,0 +1,229 @@
+"""把 Bridge 状态、Harness 日志事件和触摸合成要画的一屏。不依赖 MaixPy，电脑上可测。
+
+状态到屏幕：
+- 开不了（O5 Harness 在运行、没扫码绑定、没配置）→ 提示屏，只能退出；
+- Harness 意外退出 → 提示屏，允许重启一次；
+- 连不上本机 Bridge 超过 3 秒、Bridge 连不上 Backend、或语音连接断开后在重连 → 断网屏；
+- 没有进行中的会话：30 分钟内刚做完 → 做完屏，否则 → 待机屏；
+- 会话还没在手机上开始 → 摆放确认屏；做完或被结束 → 做完屏；
+- 当前步骤的计时已到点 → 时间到屏；计时进行中 → 计时屏；其余（含暂停）→ 做菜中屏。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .logs import Voice
+from .screens import AMBER, CORAL, GREEN, MUTED, SAGE, Button, Line, Page
+
+BRIDGE_GRACE = 3.0
+BACKEND_GRACE = 5.0
+TOAST_OK = 4.0
+TOAST_FAIL = 7.0
+EXIT_CONFIRM = 3.0
+# 按下后一直没有结果时，按钮恢复可点（Bridge 每个动作最长 12 秒）。
+PENDING_LIMIT = 16.0
+READ_TOOLS = {"get_cooking_context"}
+
+
+def clock_text(seconds: int) -> str:
+    seconds = max(0, int(seconds))
+    if seconds >= 3600:
+        return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+    return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+class Controller:
+    def __init__(self, started: float) -> None:
+        self.started = started
+        self.voice = Voice()
+        self.status: dict[str, Any] | None = None
+        self.fetched_at = 0.0
+        self.bridge_failed_since: float | None = None
+        self.notice: tuple[str, str] | None = None
+        self.harness_exit: int | None = None
+        self.restart_used = False
+        self.toast: tuple[str, bool, float] | None = None
+        self.pending = ""
+        self.pending_since = 0.0
+        self.exit_armed_until = 0.0
+        self.buttons: list[Button] = []
+        self.shown: dict[str, Any] | None = None
+        self.stop = False
+
+    # 输入
+
+    def update_status(self, status: dict[str, Any] | None, fetched_at: float, failed_since: float | None) -> None:
+        self.status, self.fetched_at, self.bridge_failed_since = status, fetched_at, failed_since
+
+    def harness_exited(self, code: int) -> None:
+        self.harness_exit = code
+        self.pending = ""
+
+    def harness_restarted(self) -> None:
+        self.harness_exit = None
+        self.restart_used = True
+        self.voice = Voice()
+
+    def touch_result(self, button: str, result: dict[str, Any], now: float) -> None:
+        if button != self.pending:
+            return
+        self.pending = ""
+        ok = result.get("ok") is True and result.get("accepted") is True
+        text = str(result.get("message") or ("已提交" if ok else "没有提交成功"))
+        self.toast = (text, ok, now + (TOAST_OK if ok else TOAST_FAIL))
+
+    # 选屏
+
+    def _session(self) -> dict[str, Any] | None:
+        session = self.status.get("session") if self.status else None
+        return session if isinstance(session, dict) else None
+
+    def _offline(self, now: float) -> tuple[str, str] | None:
+        if self.bridge_failed_since is not None and now - self.bridge_failed_since >= BRIDGE_GRACE:
+            return "屏幕连不上 NomaCook", "语音还能用，也可以在手机上继续。正在重新连接 Bridge。"
+        if self.status is None and now - self.started >= BRIDGE_GRACE * 2:
+            return "屏幕连不上 NomaCook", "请确认 NomaCook Bridge 服务已经启动。"
+        status = self.status or {}
+        age = status.get("refresh_age_seconds")
+        if status.get("backend_reachable") is False and (age is None or age >= BACKEND_GRACE):
+            return "网络断了", ""
+        if self.voice.ever_ready and self.voice.link in {"connecting", "reconnecting"}:
+            return "网络断了", "先关小火。语音连接恢复后会回到这一步，\n也可以在手机上继续。"
+        return None
+
+    def _line(self, now: float, session: dict[str, Any] | None) -> Line | None:
+        if self.toast and now >= self.toast[2]:
+            self.toast = None
+        if self.toast:
+            text, ok, _ = self.toast
+            return Line(text, SAGE if ok else CORAL, "toast")
+        if self.voice.speaking(now) and self.voice.subtitle:
+            return Line(self.voice.subtitle, CORAL, "speech")
+        tool = self.voice.current_tool(now)
+        if tool:
+            return Line("正在读取步骤…" if tool in READ_TOOLS else "正在提交…", AMBER)
+        if not self.voice.ever_ready or self.voice.link != "ready":
+            return Line("语音启动中…", MUTED)
+        if session is None:
+            return None
+        if session.get("state") == "paused":
+            return Line("已暂停 · 说“继续”或点继续", MUTED)
+        step = session.get("step") or {}
+        if step.get("awaiting_confirmation"):
+            return Line("在听 · 说“好了”进入下一步", GREEN)
+        return Line("在听", GREEN)
+
+    def page(self, now: float) -> Page:
+        if self.pending and now - self.pending_since > PENDING_LIMIT:
+            self.pending = ""
+        armed = now < self.exit_armed_until
+        if self.notice is not None:
+            return Page("notice", heading=self.notice[0], detail=self.notice[1], exit_armed=armed)
+        if self.harness_exit is not None:
+            if self.restart_used:
+                detail = "已经重启过一次。请退出后重新打开 NomaCook，或在手机上继续。"
+                buttons: list[str] = []
+            else:
+                detail = "可能是网络断开或程序出错。可以重启一次，或在手机上继续。"
+                buttons = ["restart"]
+            return Page("notice", heading="语音助手停了", detail=detail, buttons=buttons, pending=self.pending)
+        session = self._session()
+        line = self._line(now, session)
+        base = self._base(session)
+        base.line, base.pending, base.exit_armed = line, self.pending, armed
+        offline = self._offline(now)
+        if offline is not None:
+            base.screen, base.heading, base.detail = "offline", offline[0], offline[1]
+            base.buttons = []
+            if line is not None and line.kind == "hint":
+                base.line = None
+            return base
+        if session is None:
+            ended = (self.status or {}).get("ended")
+            if isinstance(ended, dict) and ended.get("state") in {"completed", "stopped", "ended"}:
+                base.screen, base.variant = "done", str(ended["state"])
+                base.count = ended.get("stage_count") if isinstance(ended.get("stage_count"), int) else None
+                return base
+            base.screen = "idle"
+            reachable = (self.status or {}).get("backend_reachable") is True
+            link = self.voice.link == "ready"
+            base.chips = [
+                ("已联网" if reachable else "联网中", reachable),
+                ("已扫码绑定", True),
+                ("语音就绪" if link else "语音启动中", link),
+            ]
+            return base
+        state = session.get("state")
+        if state == "not_started":
+            base.screen = "placement"
+            return base
+        if state in {"completed", "stopped"}:
+            base.screen, base.variant = "done", str(state)
+            return base
+        timer = session.get("timer")
+        if isinstance(timer, dict) and timer.get("for_current_step"):
+            if timer.get("elapsed"):
+                base.screen = "timeup"
+                return base
+            remaining = timer.get("remaining_seconds")
+            if isinstance(remaining, int):
+                base.screen = "timer"
+                base.timer = clock_text(remaining - (now - self.fetched_at))
+                return base
+        base.screen = "main"
+        return base
+
+    def _base(self, session: dict[str, Any] | None) -> Page:
+        page = Page("main")
+        if session is None:
+            return page
+        step = session.get("step") or {}
+        page.dish = str(session.get("dish_name") or "")
+        page.index = step.get("index") if isinstance(step.get("index"), int) else None
+        page.count = step.get("count") if isinstance(step.get("count"), int) else None
+        page.title = str(step.get("title") or "")
+        page.instructions = "".join(str(text) for text in step.get("instructions") or [])
+        page.prompt = str(step.get("completion_prompt") or "")
+        page.paused = session.get("state") == "paused"
+        page.buttons = [name for name in session.get("buttons") or [] if name in {"pause", "resume", "confirm"}]
+        return page
+
+    # 触摸
+
+    def show(self, page: Page, buttons: list[Button]) -> None:
+        """记下刚画出来的这一屏：点按按它判断，提交的也是这一屏对应的状态。"""
+        self.buttons = buttons
+        self.shown = self._session()
+
+    def tap(self, x: int, y: int, now: float) -> tuple[str, ...] | None:
+        for button in self.buttons:
+            if not button.hit(x, y):
+                continue
+            if button.name == "exit":
+                return self._exit(now)
+            if button.name == "restart":
+                if self.harness_exit is None or self.restart_used:
+                    return None
+                return ("restart",)
+            if self.pending:
+                return None
+            session = self.shown
+            view_ref = session.get("view_ref") if session else None
+            if not isinstance(view_ref, str) or button.name not in (session or {}).get("buttons", []):
+                return None
+            self.pending, self.pending_since = button.name, now
+            self.toast = None
+            return ("touch", button.name, view_ref)
+        return None
+
+    def _exit(self, now: float) -> tuple[str, ...] | None:
+        session = self._session()
+        cooking = session is not None and session.get("state") in {"in_progress", "paused"}
+        if cooking and self.notice is None and self.harness_exit is None and now >= self.exit_armed_until:
+            # 做菜中误触退出会停掉语音，先要求再点一次。
+            self.exit_armed_until = now + EXIT_CONFIRM
+            self.toast = ("再点一次“退出”就关闭 NomaCook", False, now + EXIT_CONFIRM)
+            return None
+        self.stop = True
+        return ("exit",)
