@@ -31,6 +31,7 @@ Bridge 提供以下工具。
 - 返回 `reread_required=true`、`CONTEXT_REQUIRED`，或者 Bridge 重启、换了做菜会话时，都要重新读取。
 - 动作结果未知后，下一次 `get_cooking_context` 会附上 `previous_action`，写明动作、提交时的步骤和状态是否已变化。
 - 动作因版本过期被拒（`REVISION_CONFLICT`）时，Bridge 自己取最新状态：优先用拒绝响应里的快照，没有时读一次控制快照。如果只是控制版本变了（例如计时到点），步骤、焦点、步骤版本、会话代数和状态都没变，Bridge 用新版本、新的 `request_id` 和 `input_turn_ref` 重新提交一次，最多一次。否则不提交，返回失败和新的 `context_ref`、`context`，口播说明没有提交、现在是第几步。用旧引用再提交会被拒绝。
+- 会话代数变了（Backend 在手机上开始或继续做菜时加 1）时不重新提交：不论返回 `GENERATION_STALE` 还是 `REVISION_CONFLICT`，都同样返回新的 `context_ref`、`context`，口播说明“做菜刚刚继续过”（或“刚刚开始”）和现在是第几步。
 - 会话还没在手机上开始（`ready`）时，读取和动作的口播都会提示先在手机上点开始。
 
 ### taskPrompt

@@ -171,6 +171,78 @@ class ConflictRecoveryTest(RecoveryCase):
         self.assertTrue(result["previous_action"]["state_changed"])
 
 
+class ResumedOnPhoneTest(RecoveryCase):
+    """手机上暂停再继续后，会话代数变了：不重新提交，返回新引用和如实口播。"""
+
+    def test_confirm_after_phone_pause_resume(self) -> None:
+        ref = self.ref()
+        self.backend.session.phone_pause_resume()
+        error = self.fails("submit_step_confirmation", context_ref=ref)
+        self.assertEqual(len(self.confirms()), 1)
+        self.assertEqual(self.backend.session.step, 0)
+        result = error.as_result()
+        self.assertIn("这次确认步骤没有提交，做菜刚刚继续过", result["speech"])
+        self.assertIn("现在是第1步", result["speech"])
+        self.assertLessEqual(size(result), MAX_CHARS)
+        self.assertTrue(
+            self.call("submit_step_confirmation", context_ref=result["context_ref"])["accepted"]
+        )
+        self.assertEqual(self.backend.session.step, 1)
+
+    def test_generation_stale_returns_new_ref(self) -> None:
+        ref = self.ref()
+        self.backend.session.phone_pause_resume()
+        error = self.fails("set_wait_timer", context_ref=ref, duration_seconds=30)
+        self.assertEqual(error.code, "GENERATION_STALE")
+        timers = [body for body in self.backend.posts if body["action"] == "set_wait_timer"]
+        self.assertEqual(len(timers), 1)
+        self.assertIsNone(self.backend.session.timer)
+        result = error.as_result()
+        self.assertIn("这次设置计时没有提交，做菜刚刚继续过", result["speech"])
+        self.assertIn("我已重新读取", result["speech"])
+        self.assertTrue(
+            self.call("set_wait_timer", context_ref=result["context_ref"], duration_seconds=30)[
+                "accepted"
+            ]
+        )
+        # 旧引用作废，不再发到 Backend。
+        sent = len(self.backend.calls)
+        self.assertEqual(self.fails("pause_cooking", context_ref=ref).code, "CONTEXT_REQUIRED")
+        self.assertEqual(len(self.backend.calls), sent)
+
+    def test_generation_stale_without_snapshot_reads_once(self) -> None:
+        ref = self.ref()
+        self.backend.session.phone_pause_resume()
+        self.backend.conflict_snapshot = False
+        error = self.fails("set_wait_timer", context_ref=ref, duration_seconds=30)
+        self.assertIn("context_ref", error.as_result())
+        reads = [path for path, body, _ in self.backend.calls if body is None]
+        self.assertTrue(reads[-1].endswith("/control-snapshot"))
+
+    def test_generation_stale_when_reread_fails(self) -> None:
+        ref = self.ref()
+        self.backend.session.phone_pause_resume()
+        self.backend.conflict_snapshot = False
+        self.backend.snapshot_status = 503
+        error = self.fails("set_wait_timer", context_ref=ref, duration_seconds=30)
+        result = error.as_result()
+        self.assertIn("没有提交", result["speech"])
+        self.assertNotIn("已重新读取", result["speech"])
+        self.assertNotIn("context_ref", result)
+        self.assertTrue(result["reread_required"])
+
+    def test_started_on_phone_says_started(self) -> None:
+        self.backend.session.status = "ready"
+        ref = self.ref()
+        session = self.backend.session
+        session.status = "cooking"
+        session.generation += 1
+        session.control += 1
+        error = self.fails("submit_step_confirmation", context_ref=ref)
+        self.assertIn("做菜刚刚开始", error.as_result()["speech"])
+        self.assertEqual(session.step, 0)
+
+
 class NotStartedTest(RecoveryCase):
     def setUp(self) -> None:
         super().setUp()

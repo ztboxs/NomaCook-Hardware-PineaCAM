@@ -93,6 +93,12 @@ class Session:
             if previous != raw:
                 raise Reject(409, "IDEMPOTENCY_CONFLICT")
             return {**response, "replayed": True}
+        # 与 Backend 一致：确认、暂停、继续、结束先由 ApplyCommand 比较控制版本，
+        # 纠正、计时和观察先比较会话代数。
+        if action in {"confirm_stage", "pause", "resume", "finish"} and (
+            body["base_control_revision"] != self.control
+        ):
+            raise Reject(409, "REVISION_CONFLICT")
         if body["session_generation"] != self.generation:
             raise Reject(409, "GENERATION_STALE")
         if (
@@ -130,6 +136,11 @@ class Session:
         """Backend tickTimersAt：计时到点只把计时标为 elapsed 并把控制版本加 1。"""
         self.timer = {**self.timer, "status": "elapsed", "elapsed_at": "2026-12-20T00:00:10Z"}
         self.control += 1
+
+    def phone_pause_resume(self) -> None:
+        """手机上暂停再继续。Backend 每次继续都让会话代数加 1。"""
+        self._pause({})
+        self._resume({})
 
     def phone_confirm(self) -> None:
         """手机上确认了当前步骤。"""
@@ -180,6 +191,7 @@ class Session:
         if self.status != "paused":
             raise Reject(409, "SESSION_NOT_ACTIVE")
         self.status = "waiting_conversation" if self.timer else "cooking"
+        self.generation += 1
         self.control += 1
 
     def _finish(self, _payload: dict) -> None:

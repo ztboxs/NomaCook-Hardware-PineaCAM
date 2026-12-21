@@ -25,6 +25,7 @@ MAX_TITLE_CHARS = 200
 MAX_PROMPT_CHARS = 500
 UNKNOWN = "ACTION_RESULT_UNKNOWN"
 CONFLICT = "REVISION_CONFLICT"
+STALE = "GENERATION_STALE"
 NOT_ACTIVE = "SESSION_NOT_ACTIVE"
 # 冲突后自动重新提交的前提：除控制版本（和计时）外，这些字段都没有变化。
 SAME_STEP_FIELDS = (
@@ -427,13 +428,16 @@ class BackendClient:
             with self._lock:
                 if exc.code == UNKNOWN:
                     self._unknown_action = UnknownAction(state, request_id, action, label)
-                elif exc.code == CONFLICT:
+                elif exc.code in (CONFLICT, STALE):
                     # 过期的引用不再接受任何动作，之后要用重新读取得到的引用。
                     state.used_by = f"{request_id}/conflict"
                 elif newly_claimed:
                     state.used_by = ""
             if exc.code == UNKNOWN:
                 raise
+            if exc.code == STALE:
+                # 会话代数变了（手机上开始或继续过），不重新提交，只返回最新状态。
+                raise self._failed(exc, label, state, self._latest(state, exc, deadline)) from exc
             if exc.code != CONFLICT:
                 raise self._rejected(state, label, exc, deadline) from exc
             return self._recover(state, request_id, action, confirmation, label, payload, exc, deadline)
@@ -459,7 +463,7 @@ class BackendClient:
         """版本冲突后读取最新状态。只有控制版本变了时，用新版本重新提交一次。"""
         latest = self._latest(state, conflict, deadline)
         if latest is None or not self._only_control_changed(state, latest[0]):
-            raise self._failed(conflict, label, latest)
+            raise self._failed(conflict, label, state, latest)
         fresh = latest[0]
         # 新的请求编号和话轮：Backend 不为被拒绝的请求登记幂等记录或消耗话轮。
         retry_id, retry_turn = f"cam-{uuid.uuid4().hex}", f"turn-{uuid.uuid4().hex}"
@@ -472,11 +476,11 @@ class BackendClient:
                 with self._lock:
                     self._unknown_action = UnknownAction(fresh, retry_id, action, label)
                 raise
-            if exc.code != CONFLICT:
+            if exc.code not in (CONFLICT, STALE):
                 raise self._rejected(fresh, label, exc, deadline) from exc
             # 重新提交仍然冲突：不再提交，只把最新状态告诉用户。
             latest = self._latest(fresh, exc, deadline)
-            raise self._failed(exc, label, latest) from exc
+            raise self._failed(exc, label, fresh, latest) from exc
         self._forget_unknown(request_id, retry_id)
         return self._action_result(fresh, action, result, result["replayed"])
 
@@ -509,20 +513,31 @@ class BackendClient:
             return error
         # 会话不在可操作状态：读取一次状态，按状态说明原因。
         latest = self._latest(state, error, deadline)
-        return self._failed(error, label, latest)
+        return self._failed(error, label, state, latest)
 
     def _failed(
         self,
         error: BridgeError,
         label: str,
+        old: ContextState,
         latest: tuple[ContextState, dict[str, Any]] | None,
     ) -> BridgeError:
         """没有提交的结果。读到了最新状态就附带新引用、上下文和当前步骤。"""
         lead = f"这次{label}没有提交，"
-        if error.code == CONFLICT:
+        renewed = error.code == STALE or (
+            latest is not None and latest[0].session_generation != old.session_generation
+        )
+        if renewed:
+            # Backend 只在开始、继续（含隐私等待后继续）和从检查点恢复时让会话代数加 1。
+            lead += "做菜刚刚开始。" if old.status == "ready" else "做菜刚刚继续过。"
+        elif error.code == CONFLICT:
             lead += "做菜状态已经变了。"
         if latest is None:
-            reason = "我还没读到最新步骤，需要先重新读取。" if error.code == CONFLICT else error.speech
+            reason = (
+                "我还没读到最新步骤，需要先重新读取。"
+                if error.code in (CONFLICT, STALE)
+                else error.speech
+            )
             error.extra = {"speech": lead + reason, "reread_required": True}
             return error
         fresh, context = latest
