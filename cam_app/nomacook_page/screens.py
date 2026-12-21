@@ -136,7 +136,10 @@ def dot_line(c: Canvas, line: Line, y: int, color: Color, size: int = 26, lines:
         c.text(LEFT + 26, top + i * height, row, color, size)
 
 
+# 字幕区三屏同一个起点。思源黑体 30px 的字形在行顶下 9–40px：三行时第三行下沿在 y=336，
+# 离按钮触摸区（按钮 y=356，热区向上多收 8px，从 348 起）还有 12px，点字幕不会点到按钮。
 SUBTITLE_SIZE, SUBTITLE_GAP, SUBTITLE_LINES = 30, 40, 3
+SUBTITLE_TOP = 216
 
 
 def said(page: Page) -> Line | None:
@@ -275,9 +278,9 @@ def draw_main(c: Canvas, page: Page) -> list[Button]:
     if said(page) is not None:
         # 有字幕（或触摸结果）：步骤说明让位，留标题、语音状态一行和 3 行大字；字幕淡出后说明回来。
         if page.status is not None:
-            dot_line(c, page.status, 178, mix(WHITE, INK, 0.9), 26, 1)
+            dot_line(c, page.status, 176, mix(WHITE, INK, 0.9), 26, 1)
         # 上面一行已有在说/在听的圆点，字幕不再加点，和状态文字对齐。
-        subtitle_block(c, page, 222, WHITE, INK, dot=False)
+        subtitle_block(c, page, SUBTITLE_TOP, WHITE, INK, dot=False)
         return buttons + cooking_buttons(c, page, INK, "fill")
     rows = c.wrap(page.instructions, 30, RIGHT - LEFT, 2)
     for i, row in enumerate(rows):
@@ -296,8 +299,8 @@ def draw_timer(c: Canvas, page: Page) -> list[Button]:
     c.center_text(320, 86, "已暂停" if page.paused else "计时中", soft, 26)
     if said(page) is not None:
         # 有字幕：计时数字缩小，让出 3 行大字。
-        c.center_text(320, 116, page.timer, WHITE, 88, bold=True)
-        subtitle_block(c, page, 236, WHITE, INK)
+        c.center_text(320, 104, page.timer, WHITE, 88, bold=True)
+        subtitle_block(c, page, SUBTITLE_TOP, WHITE, INK)
     else:
         c.center_text(320, 112, page.timer, WHITE, 132, bold=True)
         c.center_text(320, 296, "时间到了这里会提醒你", soft, 26)
@@ -309,10 +312,10 @@ def draw_timeup(c: Canvas, page: Page) -> list[Button]:
     left = f"{page.dish} · {page.title}" if page.dish else page.title
     header(c, page, left, WHITE, WHITE)
     buttons = [exit_pill(c, page, True)]
-    bell(c, LEFT, 132, WHITE)
-    c.text(LEFT + 90, 114, "时间到", WHITE, 88, bold=True)
+    bell(c, LEFT, 114, WHITE)
+    c.text(LEFT + 90, 96, "时间到", WHITE, 88, bold=True)
     if said(page) is not None:
-        subtitle_block(c, page, 236, WHITE, TIMEUP)
+        subtitle_block(c, page, SUBTITLE_TOP, WHITE, TIMEUP)
     else:
         prompt = page.prompt or "看看这一步好了没有。"
         c.text(LEFT, 232, c.fit(prompt, 32, RIGHT - LEFT), WHITE, 32)

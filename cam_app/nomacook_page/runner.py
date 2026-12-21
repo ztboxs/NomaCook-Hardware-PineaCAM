@@ -55,6 +55,7 @@ class App:
         self.next_frame = 0.0
         self.exit_requested = False
         self.unclean_shown = False  # 「后台还有语音程序没退出」的提示是否已经上过屏
+        self.shown_speaking = False  # 上一张上屏的画面是不是「在说」
         self.notice_until: float | None = None
         self.harness_started = False
         self.lock: int | None = None
@@ -118,13 +119,14 @@ class App:
             event = parse_line(line)
             if event is None:
                 continue
-            before = voice.speaking(now)
             voice.apply(event, now, wall)
-            if event.kind in {"dl", "flush"} and voice.speaking(now) == before:
-                continue  # 语音块每秒几十行：在说/在听没变就不重画
+            if event.kind in {"dl", "flush"}:
+                continue  # 语音块每秒几十行：整批处理完再和屏幕上显示的在说/在听比较
             if event.kind == "tool_done":
                 # 语音动作之后马上刷新屏幕上的步骤。
                 self.link.refresh()
+            self.dirty = True
+        if voice.speaking(now) != self.shown_speaking:
             self.dirty = True
 
     # 循环
@@ -166,6 +168,7 @@ class App:
         if not exiting and (self.controller.stop or self.exit_requested):
             return  # 画的途中收到退出信号：这一帧已失效，不上屏
         self.device.show(canvas)
+        self.shown_speaking = self.controller.voice.speaking(now)
         if not self.controller.harness_clean:
             self.unclean_shown = True
         self.dirty = False

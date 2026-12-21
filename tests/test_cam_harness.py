@@ -487,12 +487,33 @@ class RunnerTest(Fixture):
         app._apply([dl])
         self.assertTrue(app.dirty)  # 从在听变在说
         self.assertTrue(app.controller.voice.speaking(100.5))
-        app.dirty = False
+        app._draw(clock[0])  # 屏幕上现在是「在说」
         app._apply([dl, "12:00:07 INFO trace: [trace] 1 mic_unit rms=812", dl])
         self.assertFalse(app.dirty)  # 仍在说：语音块不触发重画
         app._apply(["12:00:08 INFO trace: [trace] 1 flush"])
         self.assertTrue(app.dirty)
         self.assertFalse(app.controller.voice.speaking(100.0))
+
+    def test_small_trace_chunks_redraw_only_when_shown_state_changes(self) -> None:
+        # 每 30ms 到一块 30ms 的语音、读日志晚 5ms：读到时上一块刚放完，但屏幕上一直是「在说」，不该每帧重画。
+        device = FakeDevice()
+        app, _ = self.app(device)
+        clock = [100.0]
+        app.clock = lambda: clock[0]
+        app._draw(clock[0])
+        before = device.shown
+        for _ in range(100):
+            clock[0] += 0.03
+            ms = int((time.time() - 0.005) * 1000)
+            app._apply([f"12:00:07 INFO trace: [trace] {ms} dl bytes=1440 rate=24000"])
+            if app.dirty:
+                app._draw(clock[0])
+        self.assertLessEqual(device.shown - before, 2)
+        self.assertTrue(app.shown_speaking)
+        # 放完后不再有语音块：下一次读日志就重画成在听，不用等定时刷新。
+        clock[0] += 1.0
+        app._apply([])
+        self.assertTrue(app.dirty)
 
     def test_playback_ready_shows_speaking_without_trace(self) -> None:
         app, _ = self.app(FakeDevice())

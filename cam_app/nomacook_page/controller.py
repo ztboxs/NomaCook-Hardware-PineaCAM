@@ -25,6 +25,10 @@ EXIT_CONFIRM = 3.0
 PENDING_LIMIT = 16.0
 UNKNOWN_TEXT = "没有等到结果，不确定有没有生效，请看手机上的步骤。"
 READ_TOOLS = {"get_cooking_context"}
+# 换步骤之前就到的字幕在新步骤里不再显示，把位置让给新步骤的说明。
+# 留 2 秒余量：确认步骤的那句口播可能比屏幕读到新步骤早一点点到。
+STEP_GRACE = 2.0
+_UNSET = object()
 
 
 def clock_text(seconds: int) -> str:
@@ -56,11 +60,20 @@ class Controller:
         self.buttons: list[Button] = []
         self.shown: dict[str, Any] | None = None
         self.stop = False
+        self._step_key: object = _UNSET
+        self.step_since = float("-inf")
 
     # 输入
 
     def update_status(self, status: dict[str, Any] | None, fetched_at: float, failed_since: float | None) -> None:
         self.status, self.fetched_at, self.bridge_failed_since = status, fetched_at, failed_since
+        session = self._session()
+        step = (session.get("step") or {}) if session else {}
+        key = None if session is None else (session.get("dish_id"), step.get("index"), step.get("title"))
+        if key != self._step_key:
+            if self._step_key is not _UNSET:
+                self.step_since = fetched_at
+            self._step_key = key
 
     def harness_exited(self, code: int, clean: bool = True) -> None:
         self.harness_exit = code
@@ -156,6 +169,8 @@ class Controller:
         base.line, base.pending, base.exit_armed = line, self.pending, armed
         base.status = line if line is None or line.kind != "toast" else self._status(now, session)
         base.subtitle, base.subtitle_alpha = self.voice.caption(now)
+        if base.subtitle and self.voice.subtitle_at < self.step_since - STEP_GRACE:
+            base.subtitle, base.subtitle_alpha = "", 0.0  # 上一步的话，不遮新步骤的说明
         base.speaking = self.voice.speaking(now)
         offline = self._offline(now)
         if offline is not None:

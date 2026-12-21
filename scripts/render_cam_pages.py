@@ -56,6 +56,13 @@ READY = [
 ]
 
 
+# 计时中和时间到两页正好排满三行的长句（第 9 轮审查的复现句子）。
+LONG_TURN = (
+    "10:00:09 INFO o5.main: [口播回合] 好的，番茄炒软出汁就差不多了。这期间别让它粘锅，火别太大，"
+    "等番茄炒软了再把刚才盛出来的鸡蛋倒回去翻炒均匀。"
+)
+
+
 def _seconds(line: str) -> int:
     hours, minutes, seconds = (int(part) for part in line.split()[0].split(":"))
     return hours * 3600 + minutes * 60 + seconds
@@ -113,6 +120,8 @@ def samples() -> dict[str, Controller]:
         "3-timer": controller(status(timer=timer, step=third)),
         "3-timer-subtitle": controller(status(timer=timer, step=third), timer_turn),
         "4-timeup": controller(status(timer=elapsed, step=third)),
+        "3-timer-subtitle-long": controller(status(timer=timer, step=third), READY + [LONG_TURN]),
+        "4-timeup-subtitle-long": controller(status(timer=elapsed, step=third), READY + [LONG_TURN]),
         "4-timeup-subtitle": controller(
             status(timer=elapsed, step=third),
             READY + ["10:00:09 INFO o5.main: [口播回合] 时间到了。看看番茄是不是已经软了、出汁了，好了就告诉我。"],

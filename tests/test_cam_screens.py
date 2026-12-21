@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from nomacook_page.canvas import HEIGHT, WIDTH, RecordingCanvas  # noqa: E402
 from nomacook_page.controller import BRIDGE_GRACE, Controller, clock_text  # noqa: E402
 from nomacook_page.logs import SUBTITLE_FADE, SUBTITLE_HOLD, Event  # noqa: E402
-from nomacook_page.screens import BUTTON_H, BUTTON_Y, draw  # noqa: E402
+from nomacook_page.screens import BUTTON_H, BUTTON_Y, INK, TIMEUP, draw  # noqa: E402
 
 NOW = 1000.0
 STEP = {
@@ -43,6 +43,13 @@ STATUS = {
     "ended": None,
 }
 TIMER = {"status": "scheduled", "remaining_seconds": 150, "elapsed": False, "for_current_step": True}
+# 第 9 轮审查的复现句子：计时中和时间到两页正好排满三行。
+LONG = "好的，番茄炒软出汁就差不多了。这期间别让它粘锅，火别太大，等番茄炒软了再把刚才盛出来的鸡蛋倒回去翻炒均匀。"
+# 按钮热区比画出来的按钮向上多收 8px。
+HIT_TOP = BUTTON_Y - 8
+# 思源黑体 30px 的字形在行顶下 9–40px（用真实字体量过，见 GlyphGapTest）。
+GLYPH_BOTTOM_30 = 40
+LEFT_X = 4  # 屏幕左边空白处，用来核对底色
 
 
 def status(**session: object) -> dict:
@@ -230,6 +237,53 @@ class LineTest(unittest.TestCase):
                 self.assertIn(keep, canvas.all_text())
                 for row in rows:
                     self.assertLessEqual(row["y"] + row["size"], BUTTON_Y - 8, row)
+
+    def test_subtitle_rows_clear_of_button_touch_area(self) -> None:
+        # 三屏三行字幕：最后一行字形下沿离按钮热区至少 8px（不依赖字体文件，按量好的字形高度算）。
+        for value in (status(), status(timer=TIMER), status(timer={**TIMER, "elapsed": True})):
+            c = make(value)
+            c.voice.apply(Event("speech", LONG * 2), NOW)
+            with self.subTest(screen=c.page(NOW).screen):
+                rows = self.subtitle_rows(render(c)[1])
+                self.assertEqual(len(rows), 3)
+                for row in rows:
+                    self.assertLessEqual(row["y"] + GLYPH_BOTTOM_30, HIT_TOP - 8, row)
+
+    def test_old_step_subtitle_yields_to_new_step(self) -> None:
+        c = make()
+        c.voice.apply(Event("speech", "把鸡蛋盛出备用。"), NOW)
+        c.voice.apply(Event("interrupt"), NOW + 1)
+        third = {**STEP, "index": 3, "title": "炒番茄", "instructions": ["把番茄炒软出汁。"]}
+        c.update_status(status(step=third), NOW + 5, None)
+        text = render(c, NOW + 8)[1].all_text()
+        self.assertIn("炒番茄", text)
+        self.assertIn("把番茄炒软出汁。", text)
+        self.assertNotIn("把鸡蛋盛出备用。", text)
+        # 新步骤里说的话照常显示。
+        c.voice.apply(Event("speech", "番茄切块下锅。"), NOW + 9)
+        self.assertIn("番茄切块下锅。", render(c, NOW + 9)[1].all_text())
+
+    def test_subtitle_right_before_step_change_is_kept(self) -> None:
+        # 确认步骤的那句口播可能比屏幕读到新步骤早一点到：2 秒内的不算上一步。
+        c = make()
+        c.voice.apply(Event("speech", "好的，进入下一步。"), NOW)
+        third = {**STEP, "index": 3, "title": "炒番茄", "instructions": ["把番茄炒软出汁。"]}
+        c.update_status(status(step=third), NOW + 1, None)
+        self.assertIn("好的，进入下一步。", render(c, NOW + 1)[1].all_text())
+
+    def test_first_status_is_not_a_step_change(self) -> None:
+        # Bridge 晚几秒才第一次回状态：之前 CAM 说的话照常显示。
+        c = ready(Controller(NOW - 60))
+        c.voice.apply(Event("speech", "我们开始做番茄炒蛋。"), NOW)
+        c.update_status(copy.deepcopy(STATUS), NOW + 5, None)
+        self.assertIn("我们开始做番茄炒蛋。", render(c, NOW + 5)[1].all_text())
+
+    def test_same_step_keeps_subtitle_after_interrupt(self) -> None:
+        c = make()
+        c.voice.apply(Event("speech", "把鸡蛋盛出备用。"), NOW)
+        c.voice.apply(Event("interrupt"), NOW + 1)
+        c.update_status(status(view_ref="view-2"), NOW + 5, None)  # 同一步刷新
+        self.assertIn("把鸡蛋盛出备用。", render(c, NOW + 8)[1].all_text())
 
     def test_no_line_starts_with_punctuation(self) -> None:
         c = make()
@@ -449,6 +503,79 @@ FONT_CANDIDATES = (
     os.environ.get("NOMACOOK_FONT", ""),
     "/maixapp/share/font/SourceHanSansCN-Regular.otf",
 )
+
+
+def real_font(case: unittest.TestCase) -> str:
+    try:
+        import PIL  # noqa: F401
+    except ImportError:
+        case.skipTest("Pillow not installed")
+    font = next((path for path in FONT_CANDIDATES if path and os.path.isfile(path)), "")
+    if not font:
+        case.skipTest("SourceHanSansCN-Regular.otf not found; set NOMACOOK_FONT")
+    return font
+
+
+class GlyphGapTest(unittest.TestCase):
+    """用真实字体渲染：字幕字形不进按钮热区，点字幕不触发按钮，点按钮照常。"""
+
+    def cases(self) -> list[tuple[str, Controller, tuple[int, int, int]]]:
+        out = []
+        for value, bg in ((status(), INK), (status(timer=TIMER), INK), (status(timer={**TIMER, "elapsed": True}), TIMEUP)):
+            c = make(value)
+            c.voice.apply(Event("speech", LONG), NOW)
+            out.append((c.page(NOW).screen, c, bg))
+        return out
+
+    def test_touch_band_above_buttons_has_no_glyphs(self) -> None:
+        font = real_font(self)
+        from nomacook_page.canvas import PillowCanvas
+
+        for screen, c, bg in self.cases():
+            with self.subTest(screen=screen):
+                page = c.page(NOW)
+                canvas = PillowCanvas(font)
+                buttons = draw(canvas, page)
+                # 同一屏去掉字幕再画一张：按钮自己的描边两张一样，多出来的像素就是字形。
+                page.subtitle = ""
+                plain = PillowCanvas(font)
+                draw(plain, page)
+                # 按钮上方那条多收的热区（y 348–355），以及再往上 8px 的间隔：两张必须一样。
+                for y in range(HIT_TOP - 8, BUTTON_Y):
+                    for x in range(0, WIDTH):
+                        self.assertEqual(canvas.image.getpixel((x, y)), plain.image.getpixel((x, y)), (x, y))
+                self.assertTrue(any(b.name == "confirm" for b in buttons))
+                self.assertEqual(canvas.image.getpixel((LEFT_X, HIT_TOP - 9)), bg)
+
+    def test_tap_on_subtitle_does_nothing_and_button_still_works(self) -> None:
+        font = real_font(self)
+        from nomacook_page.canvas import PillowCanvas
+
+        for screen, c, _ in self.cases():
+            with self.subTest(screen=screen):
+                canvas = PillowCanvas(font)
+                rows: list[tuple[int, int, str]] = []
+                real_text = canvas.text
+
+                def text(x, y, s, color, size, bold=False, real_text=real_text, rows=rows):  # noqa: ANN001, ANN202
+                    if size == 30 and 200 <= y < BUTTON_Y:
+                        rows.append((x, y, s))
+                    real_text(x, y, s, color, size, bold)
+
+                canvas.text = text  # type: ignore[method-assign]
+                page = c.page(NOW)
+                buttons = draw(canvas, page)
+                c.show(page, buttons)
+                self.assertEqual(len(rows), 3)
+                for x, y, s in rows:
+                    left, _, right, bottom = canvas.fonts[30].getbbox(s)
+                    # 每行字形最下面一排像素、左中右三处点按：都不是按钮。
+                    for tx in (x + left + 2, x + (left + right) // 2, x + right - 2):
+                        self.assertIsNone(c.tap(tx, y + bottom - 1, NOW), (screen, tx, y + bottom - 1))
+                self.assertIsNone(c.tap(381, 340, NOW))
+                (confirm,) = [b for b in buttons if b.name == "confirm"]
+                action = c.tap(confirm.x + confirm.w // 2, confirm.y + confirm.h // 2, NOW)
+                self.assertEqual(action[:2], ("touch", "confirm"))
 
 
 class PillowRenderTest(unittest.TestCase):
