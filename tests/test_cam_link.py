@@ -59,7 +59,7 @@ class LinkTest(BridgeCase):
         (button,) = [b for b in self.controller.buttons if b.name == name]
         action = self.controller.tap(button.x + 10, button.y + 10, time.monotonic())
         self.assertEqual(action[:2], ("touch", name))
-        self.link.touch(action[1], action[2])
+        self.link.touch(action[1], action[2], action[3])
 
     def test_screen_follows_phone_and_touch_confirms_once(self) -> None:
         self.wait(lambda: "准备食材" in self.frame()[1])

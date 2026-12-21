@@ -21,8 +21,10 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parent.parent
 EXAMPLE = "/maixapp/modelbest/current/apps/map_omni_cam2/config.example.json"
 OUT = "/root/nomacook_o5_config.json"
-# 首页 O5 Harness 的配置，任何情况下都不碰。
+# 首页 O5 Harness 的配置，任何情况下都不读也不写。
 HOME_CONFIG = "o5_config.json"
+# OTA 管理的目录，生成的配置不能放在里面（会被升级覆盖或干扰升级）。
+OTA_DIR = Path("/maixapp/modelbest")
 
 
 def task_prompt(readme: str) -> str:
@@ -55,10 +57,14 @@ def write_private(path: Path, config: dict) -> None:
 
 
 def generate(src: Path, example: Path, out: Path) -> dict:
-    if out.name == HOME_CONFIG or out.resolve().name == HOME_CONFIG:
+    # 名字和链接解析后的真实路径都要查：链接到 o5_config.json 的文件同样不碰。
+    if HOME_CONFIG in (out.name, out.resolve().name):
         raise SystemExit("不能写首页 O5 Harness 的配置 o5_config.json。")
-    if example.name == HOME_CONFIG:
-        raise SystemExit("底稿只能用官方 config.example.json。")
+    if HOME_CONFIG in (example.name, example.resolve().name):
+        raise SystemExit("底稿只能用官方 config.example.json，不能读首页 O5 Harness 的配置。")
+    for path in (Path(os.path.abspath(out)), out.resolve()):
+        if path == OTA_DIR or OTA_DIR in path.parents:
+            raise SystemExit("不能写到 OTA 管理的 /maixapp/modelbest/ 下，请用默认的 /root/nomacook_o5_config.json。")
     with example.open(encoding="utf-8") as file:
         base = json.load(file)
     prompt = task_prompt((src / "README.md").read_text(encoding="utf-8"))

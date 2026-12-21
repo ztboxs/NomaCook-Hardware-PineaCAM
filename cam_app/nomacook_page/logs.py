@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 
 LINE = re.compile(
@@ -26,6 +27,9 @@ TOOL_CALL = re.compile(r"^tool_call[:\s]\s*" + TOOL_NAME + r"(?:\s|$)")
 TOOL_DONE = re.compile(r"^前台工具\s+" + TOOL_NAME + r"(?::|\s|$)")
 TOOL_OK = re.compile(r"\bok=(true|false|True|False|1|0)\b")
 STATE = re.compile(r"state\s*->\s*(Ready|Failed|Closed)\b")
+SPEECH = "[口播回合]"
+SPEECH_MODULE = "o5.main"
+IGNORED_PREFIXES = ("[ASR", "[测试]")
 MAX_LINE = 8192
 MAX_READ = 256 * 1024
 
@@ -40,13 +44,16 @@ class Event:
 def parse_line(line: str) -> Event | None:
     match = LINE.match(line.strip())
     name, msg = (match.group("name"), match.group("msg")) if match else ("", line.strip())
-    # 口播先判断：字幕里的任何字都不能被当成连接或工具事件。
-    if "[口播回合]" in msg:
-        text = " ".join(msg.split("[口播回合]", 1)[1].split())
-        return Event("speech", text) if text else None
-    if msg.startswith("[ASR") or msg.startswith("[测试]"):
-        # 用户语音和测试通道的文字不显示，也不解析。
+    if msg.startswith(IGNORED_PREFIXES):
+        # 用户语音（含回声过滤、去重）和测试通道的文字不显示，也不解析。
         return None
+    if msg.startswith(SPEECH):
+        # 只认 o5.main 消息开头的口播标记（app.rs on_turn_end）；整行剩下的都是字幕，
+        # 不再当成连接或工具事件。别的模块或不在开头的同样标记不显示。
+        if name != SPEECH_MODULE:
+            return None
+        text = " ".join(msg[len(SPEECH) :].split())
+        return Event("speech", text) if text else None
     if msg.startswith("[打断]") or msg.startswith("打断：") or "打断清缓冲" in msg:
         return Event("interrupt")
     found = TOOL_CALL.match(msg)
@@ -82,6 +89,19 @@ def reset_log(path: str) -> None:
         os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
+
+
+def remove_log(path: str) -> None:
+    """退出时删除这次的 Harness 日志（里面有口播文字）。只删普通文件，不跟随链接。"""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISREG(info.st_mode):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 class LogFollower:

@@ -44,8 +44,11 @@ class Controller:
         self.harness_exit: int | None = None
         self.restart_used = False
         self.toast: tuple[str, bool, float] | None = None
+        # 正在等结果的那一笔：按钮名给屏幕显示，编号用来认领结果。
         self.pending = ""
+        self.pending_op = 0
         self.pending_since = 0.0
+        self._ops = 0
         self.exit_armed_until = 0.0
         self.buttons: list[Button] = []
         self.shown: dict[str, Any] | None = None
@@ -65,8 +68,9 @@ class Controller:
         self.restart_used = True
         self.voice = Voice()
 
-    def touch_result(self, button: str, result: dict[str, Any], now: float) -> None:
-        if button != self.pending:
+    def touch_result(self, op: int, result: dict[str, Any], now: float) -> None:
+        """只结算正在等的那一笔。重启语音、等太久之后才回来的旧结果直接丢弃。"""
+        if not self.pending or op != self.pending_op:
             return
         self.pending = ""
         ok = result.get("ok") is True and result.get("accepted") is True
@@ -212,9 +216,10 @@ class Controller:
             view_ref = session.get("view_ref") if session else None
             if not isinstance(view_ref, str) or button.name not in (session or {}).get("buttons", []):
                 return None
-            self.pending, self.pending_since = button.name, now
+            self._ops += 1
+            self.pending, self.pending_op, self.pending_since = button.name, self._ops, now
             self.toast = None
-            return ("touch", button.name, view_ref)
+            return ("touch", button.name, view_ref, self._ops)
         return None
 
     def _exit(self, now: float) -> tuple[str, ...] | None:

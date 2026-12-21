@@ -121,7 +121,10 @@ class StatusMonitor:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            self.refresh()
+            try:
+                self.refresh()
+            except Exception as exc:  # 任何意外都不能让拉取停下
+                self._failed(type(exc).__name__)
             self._wake.wait(self.interval())
             self._wake.clear()
 
@@ -131,11 +134,14 @@ class StatusMonitor:
         deadline = time.monotonic() + self.client.config.timeout_seconds
         try:
             found = self.client.read_session(deadline)
-            ended = None
+            ended = state = None
             with self._lock:
                 previous = self._view
             if found is None and previous is not None:
                 ended = self._final(previous, deadline)
+            if found is not None:
+                # 先校验快照，坏快照按拉取失败处理，不更新成功时间。
+                state = self.client.state_of(found[1], found[0])
         except BridgeError as exc:
             self._failed(exc.code)
             return
@@ -152,8 +158,8 @@ class StatusMonitor:
                 if ended is not None:
                     self._ended = {**ended, "ended_at": now}
                 return
-            session_id, snapshot = found
-            view = self._remember(session_id, snapshot)
+            view = self._remember(state, found[1])
+            self.client.observe(state)
             self._view = view
             if view.state.status in {"completed", "forced_stopped"}:
                 self._ended = {**self._summary(view), "ended_at": now}
@@ -176,8 +182,7 @@ class StatusMonitor:
                 LOG.warning("status backend unreachable: %s", reason)
             self._reachable = False
 
-    def _remember(self, session_id: str, snapshot: dict[str, Any]) -> View:
-        state = self.client.state_of(snapshot, session_id)
+    def _remember(self, state: ContextState, snapshot: dict[str, Any]) -> View:
         view = View(f"view-{uuid.uuid4().hex}", state, snapshot)
         current = self._view
         if current is not None and current.key == view.key:
@@ -192,8 +197,9 @@ class StatusMonitor:
     def view_state(self, ref: Any) -> ContextState | None:
         """屏幕点按时显示的那份状态。
 
-        刚刷新过的旧状态也接受：之后按版本冲突规则处理，只是计时到点就重新提交一次，
+        刚刷新过的旧状态也接受：同一会话同一代时按版本冲突规则处理，只是计时到点就重新提交一次，
         步骤已经变了就不提交并如实返回，不会把用户没看到的新步骤确认掉。
+        已知有更新的会话或会话代数时，由 BackendClient.touch 拒绝。
         """
         with self._lock:
             view = self._views.get(ref) if isinstance(ref, str) else None

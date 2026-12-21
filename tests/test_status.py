@@ -165,6 +165,18 @@ class StatusContentTest(StatusCase):
         self.assertEqual(status["last_refresh_at"], first["last_refresh_at"])
         self.assertEqual(status["refresh_age_seconds"], 7)
 
+    def test_bad_snapshot_marks_unreachable_without_raising(self) -> None:
+        first = self.status()
+        good = self.backend.session.snapshot
+        self.backend.session.snapshot = lambda: {k: v for k, v in good().items() if k != "goal_graph"}  # type: ignore[method-assign]
+        self.now += 7
+        status = self.status()
+        self.assertIs(status["backend_reachable"], False)
+        self.assertEqual(status["last_refresh_at"], first["last_refresh_at"])
+        self.assertEqual(status["session"]["step"]["title"], "准备食材")
+        self.backend.session.snapshot = good  # type: ignore[method-assign]
+        self.assertIs(self.status()["backend_reachable"], True)
+
     def test_before_first_refresh_reachability_is_unknown(self) -> None:
         status = self.monitor.status()
         self.assertIsNone(status["backend_reachable"])
@@ -198,6 +210,21 @@ class PollingTest(StatusCase):
         settled = self.assignment_reads()
         time.sleep(0.6)
         self.assertEqual(self.assignment_reads(), settled)
+
+    def test_bad_snapshot_does_not_stop_polling(self) -> None:
+        monitor = StatusMonitor(self.service.client, active_interval=0.05, idle_interval=0.05)
+        monitor.start()
+        self.addCleanup(monitor.stop)
+        time.sleep(0.2)
+        good = self.backend.session.snapshot
+        self.backend.session.snapshot = lambda: {k: v for k, v in good().items() if k != "goal_graph"}  # type: ignore[method-assign]
+        time.sleep(0.3)
+        self.assertIs(monitor.status()["backend_reachable"], False)
+        self.backend.session.snapshot = good  # type: ignore[method-assign]
+        before = self.assignment_reads()
+        time.sleep(0.3)
+        self.assertGreater(self.assignment_reads(), before)
+        self.assertIs(monitor.status()["backend_reachable"], True)
 
     def test_wake_polls_immediately(self) -> None:
         monitor = StatusMonitor(self.service.client, active_interval=5, idle_interval=5)
@@ -349,6 +376,26 @@ class TouchTest(StatusCase):
         self.assertEqual(second["error_code"], "TOUCH_BUSY")
         self.assertTrue(first["accepted"])
         self.assertEqual(self.actions("confirm_stage"), [])
+
+    def test_stale_view_after_phone_resume_keeps_new_voice_ref(self) -> None:
+        old = self.status()["session"]["view_ref"]
+        self.backend.session.phone_pause_resume()
+        voice = self.ref()  # 语音读到继续之后的新一代引用
+        result = self.touch("confirm", old)
+        self.assertFalse(result["ok"])
+        self.assertIn("做菜刚刚继续过", result["message"])
+        self.assertEqual(self.actions("confirm_stage"), [])
+        self.assertTrue(self.call("submit_step_confirmation", context_ref=voice)["accepted"])
+        self.assertEqual(self.backend.session.step, 1)
+
+    def test_stale_view_of_older_session_keeps_voice_ref(self) -> None:
+        old = self.status()["session"]["view_ref"]
+        self.backend.session = Session()
+        voice = self.ref()
+        result = self.touch("confirm", old)
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.actions("confirm_stage"), [])
+        self.assertTrue(self.call("pause_cooking", context_ref=voice)["accepted"])
 
     def test_touch_does_not_invalidate_model_ref(self) -> None:
         ref = self.ref()

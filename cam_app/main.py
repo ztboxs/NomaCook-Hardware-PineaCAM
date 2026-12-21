@@ -11,20 +11,28 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
-def stop_on_signal(signum, frame):
-    # SIGTERM 按正常退出处理：经过 finally 停掉 Harness、释放屏幕和 busy 标记。
-    raise SystemExit(128 + signum)
+def install_signals(app):
+    """SIGTERM、SIGINT 只设退出标记，由主循环收尾。
+
+    不在信号处理器里抛异常：清理途中（等 Harness 退出时）再收到信号，也不会打断清理，
+    Harness、busy 标记和屏幕都会照样处理完。
+    """
+
+    def request_exit(signum, frame):
+        app.request_exit()
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, request_exit)
 
 
 def main():
     from nomacook_page.maix_device import MaixDevice
     from nomacook_page.runner import App
 
-    signal.signal(signal.SIGTERM, stop_on_signal)
+    app = App(MaixDevice())
+    install_signals(app)
     try:
-        App(MaixDevice()).run()
-    except SystemExit:
-        raise
+        app.run()
     except Exception as exc:
         # 只打印类型：异常文字可能带字幕或路径。
         print("nomacook 提前结束，类型", type(exc).__name__)

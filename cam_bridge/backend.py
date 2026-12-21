@@ -118,6 +118,8 @@ class BackendClient:
         self.config = config
         self._lock = threading.Lock()
         self._contexts: OrderedDict[str, ContextState] = OrderedDict()
+        # 最近从 Backend 读到的 (会话, 会话代数)，语音读取和后台拉取都会更新。
+        self._latest_key: tuple[str, int] | None = None
         self._unknown_action: UnknownAction | None = None
         self._flights: dict[str, Flight] = {}
         self._observation_lock = threading.Lock()
@@ -359,8 +361,14 @@ class BackendClient:
 
     # 引用
 
+    def observe(self, state: ContextState) -> None:
+        """后台拉取读到的会话和代数。只用来判断屏幕点按时显示的状态是否已经过时。"""
+        with self._lock:
+            self._latest_key = state.session_key
+
     def _remember(self, state: ContextState) -> None:
         with self._lock:
+            self._latest_key = state.session_key
             for ref, old in list(self._contexts.items()):
                 if old.session_key != state.session_key:
                     del self._contexts[ref]
@@ -485,7 +493,18 @@ class BackendClient:
         """屏幕按钮：按屏幕显示的那份状态提交，和语音工具走同一条路径。
 
         每次点按都是新的请求和话轮，话轮以 touch- 开头，与语音区分。
+        屏幕显示的会话或会话代数已经不是最近从 Backend 读到的（手机上继续过、换了会话）时，
+        不提交，也不写进共享的引用表，语音手里的新引用保持可用。
+        同一代里的计时到点仍按冲突规则重新提交一次。
         """
+        label = ACTIONS[TOUCH_TOOLS[button]][2]
+        with self._lock:
+            latest = self._latest_key
+        if latest is not None and latest != view.session_key:
+            same = latest[0] == view.session_id
+            reason = "做菜刚刚继续过" if same else "做菜会话已经变了"
+            text = f"这次{label}没有提交，{reason}。屏幕已经更新，请看清后再点。"
+            raise BridgeError(STALE if same else "VIEW_STALE", text, 409, extra={"speech": text})
         deadline = time.monotonic() + self.config.timeout_seconds
         state = replace(view, context_ref=f"ctx-{uuid.uuid4()}", used_by="")
         self._remember(state)

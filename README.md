@@ -226,6 +226,7 @@ Bridge 后台定时向 Backend 拉取上下文，用的是 `get_cooking_context`
 - 和语音工具走同一条提交路径：同样带会话代数、全部版本字段、焦点和步骤版本，新的 `request_id`，`confirm` 的 `confirmation` 为 `explicit`。每次点按生成新的 `input_turn_ref`，以 `touch-` 开头。
 - 提交的是屏幕显示的那份状态，不是点按时 Bridge 刚拉到的新状态。冲突恢复规则和语音相同：只是计时到点等控制版本变化时重新提交一次（新的 `touch-` 话轮）；步骤已经被语音或手机确认过、会话在手机上继续过时不提交，如实返回原因。
 - `view_ref` 不认识（过旧或会话已结束）时不提交，返回 `VIEW_STALE`。上一次点按还在提交时返回 `TOUCH_BUSY`。
+- 屏幕显示的会话或会话代数已经不是 Bridge 最近从 Backend 读到的（语音或后台拉取已经看到手机上继续过、换了会话）时，不发给 Backend，返回 `GENERATION_STALE`（同一会话）或 `VIEW_STALE`（换了会话），也不改动语音手里的引用。
 - 成功返回 `{"ok": true, "accepted": true, "action", "replayed", "message"}`；失败返回 `{"ok": false, "error_code", "retryable", "message"}`，`message` 是给屏幕显示的一句话。结果未知时返回 `ACTION_RESULT_UNKNOWN`，不说成功。
 
 ## CAM 专属页面
@@ -241,11 +242,14 @@ cd /maixapp/modelbest/current/apps/map_omni_cam2
 
 1. 打开时检查：已有 `o5-harness-rs` 在运行时提示「请先退出 O5 Harness」并退出，不结束它；`/root/.config/modelbest/binding.json` 不存在时提示「请先在 O5 Harness 里扫码绑定」（只检查是否存在，不读内容）；没有 `/root/nomacook_o5_config.json` 时提示先生成配置。
 2. 写 `/maixapp/modelbest/run/busy`（本进程号）。已有别的标记时提示设备正忙，不删除它。
-3. 清空 `/tmp/nomacook_o5.log`（权限 600），在程序目录以子进程启动无界面 Harness，标准输出丢弃。等日志出现摄像头启动或会话就绪（最多 12 秒）后再打开屏幕和触摸：真机验证过的是 Harness 先运行、屏幕程序后打开，Harness 的旧版源码记录过屏幕先占用时摄像头初始化失败。
+3. 清空 `/tmp/nomacook_o5.log`（权限 600），在程序目录以子进程启动无界面 Harness（新会话，进程组号就是它的进程号），标准输出丢弃。等日志出现摄像头启动或会话就绪（最多 12 秒）后再打开屏幕和触摸：真机验证过的是 Harness 先运行、屏幕程序后打开，Harness 的旧版源码记录过屏幕先占用时摄像头初始化失败。
 4. 每 0.7 秒读一次 `/status`，跟随 Harness 日志，每 0.5 秒重画一次，有变化时立即重画；网络请求都在后台线程，触摸不会卡住。
-5. 退出（点两次「退出」、首页让应用退出、收到 SIGTERM）：先 SIGTERM Harness，5 秒后仍在再 SIGKILL，并结束它留下的子进程（按进程启动时间确认没有被复用）；只删除内容是自己进程号的 busy；释放屏幕和触摸。Harness 意外退出时屏幕提示，并允许重启一次。
+5. 退出（点两次「退出」、首页让应用退出、收到 SIGTERM 或 SIGINT）：信号只设退出标记，由主循环收尾，清理途中再收到信号也不会打断。先 SIGTERM Harness，5 秒后仍在再 SIGKILL，再结束它留下的进程；只删除内容是自己进程号的 busy；释放屏幕和触摸；删除这次的 Harness 日志。这几项各自执行，前一项出错不影响后面。
+6. Harness 意外退出时，先清掉它留下的进程，再在屏幕上提示，允许重启一次。重启前和第一次打开一样重新检查（别的 Harness、绑定、配置，busy 仍是自己的），不通过就显示原因并退出，别人的进程和标记不动。
 
-字幕来自 Harness 日志里每一轮的口播文字，只显示在屏幕上，页面不另存、不打印、不写日志。Harness 自己的日志 `/tmp/nomacook_o5.log` 里有这些文字，每次打开应用时清空。
+**进程归属**：运行中每秒记下 Harness 的子孙进程和启动时间。Linux 上用 `waitid(WNOWAIT)` 发现 Harness 退出但先不回收，它的进程号在清理完之前不会被复用；清理对象是它的进程组和记下的进程，只杀启动时间仍然一致的。根进程号已被别的程序占用时，不按进程组或子进程去找。Linux 上还给 Harness 设了 `PR_SET_PDEATHSIG`：本应用被强杀时，内核给 Harness 发 SIGTERM。
+
+字幕来自 Harness 日志里每一轮的口播文字，只显示在屏幕上，页面不另存、不打印、不写日志。只认 `o5.main` 模块、消息以 `[口播回合]` 开头的行；用户语音（`[ASR …]`）、测试通道和工具结果里即使出现同样的标记也不显示。Harness 自己的日志 `/tmp/nomacook_o5.log` 里有这些文字，打开应用时清空，退出时删除。
 
 ### 状态到屏幕
 
@@ -266,7 +270,7 @@ cd /maixapp/modelbest/current/apps/map_omni_cam2
 
 **在说/在听**：日志里每一轮口播写一行 `[口播回合] <文字>`，没有「说完」事件，声卡状态也不能用。页面按字幕字数估计说话时长（每秒 4 个字，最短 1.5 秒，最长 20 秒），收到打断（`[打断]`、`打断：…`）或新一轮时重置。日志行格式和文案对照拍学机源码（预装 Harness 的旧版），1.1.13 的写法以真机为准，解析规则见 `cam_app/nomacook_page/logs.py`。用户语音的识别文字（`[ASR …]`）不显示，也不解析。
 
-**按钮**：点下立即显示「提交中…」，同一时间只提交一个；结果回来后显示 Bridge 给的一句话。做菜进行中误触「退出」会停掉语音，所以要 3 秒内再点一次。
+**按钮**：点下立即显示「提交中…」，同一时间只提交一个；结果回来后显示 Bridge 给的一句话。每次点按有页面内部编号，只结算正在等的那一笔；语音重启或等待超时（16 秒）后才回来的旧结果直接丢弃，不会盖过新一笔的结果。做菜进行中误触「退出」会停掉语音，所以要 3 秒内再点一次。
 
 ### 安装
 
@@ -278,7 +282,7 @@ python3 scripts/make_harness_config.py           # 生成 /root/nomacook_o5_conf
 python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook/ 并刷新首页
 ```
 
-- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 8 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`。重新运行会覆盖这份 NomaCook 专用配置。
+- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 8 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
 - 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。

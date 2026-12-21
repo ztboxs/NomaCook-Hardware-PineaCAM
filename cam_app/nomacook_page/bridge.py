@@ -49,7 +49,8 @@ class BridgeLink:
         self._failed_since: float | None = None
         self._wake = threading.Event()
         self._stop = threading.Event()
-        self.results: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+        # (页面给这次点按的编号, 结果)
+        self.results: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue()
         self._thread = threading.Thread(target=self._run, name="bridge-status", daemon=True)
 
     def start(self) -> None:
@@ -86,8 +87,8 @@ class BridgeLink:
         with self._lock:
             return self._status, self._fetched_at, self._failed_since
 
-    def touch(self, button: str, view_ref: str) -> None:
-        """后台提交，结果放进 results，由画屏循环取走显示。"""
+    def touch(self, button: str, view_ref: str, op: int) -> None:
+        """后台提交，结果连同编号放进 results，由画屏循环按编号结算。"""
 
         def work() -> None:
             try:
@@ -98,7 +99,7 @@ class BridgeLink:
                     "error_code": "BRIDGE_UNREACHABLE",
                     "message": "没有收到结果，不确定有没有生效，请看手机上的步骤。",
                 }
-            self.results.put((button, result))
+            self.results.put((op, result))
             self.refresh()
 
         threading.Thread(target=work, name=f"touch-{button}", daemon=True).start()

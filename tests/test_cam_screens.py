@@ -222,7 +222,7 @@ class TapTest(unittest.TestCase):
 
     def test_confirm_sends_shown_view(self) -> None:
         c = make()
-        self.assertEqual(self.tap(c, "confirm"), ("touch", "confirm", "view-1"))
+        self.assertEqual(self.tap(c, "confirm"), ("touch", "confirm", "view-1", 1))
         self.assertEqual(c.pending, "confirm")
         _, canvas, _ = render(c)
         self.assertIn("提交中…", canvas.all_text())
@@ -233,7 +233,7 @@ class TapTest(unittest.TestCase):
         _, _, buttons = render(c)
         c.update_status(status(view_ref="view-2"), NOW, None)
         (button,) = [b for b in buttons if b.name == "confirm"]
-        self.assertEqual(c.tap(button.x + 5, button.y + 5, NOW), ("touch", "confirm", "view-1"))
+        self.assertEqual(c.tap(button.x + 5, button.y + 5, NOW), ("touch", "confirm", "view-1", 1))
 
     def test_second_tap_while_pending_is_ignored(self) -> None:
         c = make()
@@ -243,19 +243,19 @@ class TapTest(unittest.TestCase):
 
     def test_result_toast(self) -> None:
         c = make()
-        self.tap(c, "pause")
-        c.touch_result("pause", {"ok": True, "accepted": True, "message": "已暂停做菜。"}, NOW)
+        op = self.tap(c, "pause")[3]
+        c.touch_result(op, {"ok": True, "accepted": True, "message": "已暂停做菜。"}, NOW)
         self.assertEqual(c.pending, "")
         self.assertIn("已暂停做菜。", render(c)[1].all_text())
-        self.tap(c, "confirm")
+        op = self.tap(c, "confirm")[3]
         failure = "这次确认步骤没有提交，做菜状态已经变了。"
-        c.touch_result("confirm", {"ok": False, "error_code": "REVISION_CONFLICT", "message": failure}, NOW)
+        c.touch_result(op, {"ok": False, "error_code": "REVISION_CONFLICT", "message": failure}, NOW)
         self.assertIn(failure, render(c, NOW + 1)[1].all_text())
         self.assertNotIn(failure, render(c, NOW + 30)[1].all_text())
 
     def test_stale_result_is_ignored(self) -> None:
         c = make()
-        c.touch_result("confirm", {"ok": True, "accepted": True, "message": "已确认"}, NOW)
+        c.touch_result(1, {"ok": True, "accepted": True, "message": "已确认"}, NOW)
         self.assertNotIn("已确认", render(c)[1].all_text())
 
     def test_pending_expires(self) -> None:
@@ -285,6 +285,48 @@ class TapTest(unittest.TestCase):
     def test_exit_immediately_when_not_cooking(self) -> None:
         c = make({**STATUS, "active": False, "session": None})
         self.assertEqual(self.tap(c, "exit"), ("exit",))
+
+    def stale_and_new(self, old_first: bool) -> Controller:
+        """第一笔确认等结果时语音停了又重启，回到新一步后再点确认。"""
+        c = make()
+        first = self.tap(c, "confirm")[3]
+        c.harness_exited(1)
+        c.harness_restarted()
+        c.update_status(status(view_ref="view-2"), NOW, None)
+        second = self.tap(c, "confirm")[3]
+        self.assertNotEqual(first, second)
+        old = (first, {"ok": True, "accepted": True, "message": "已确认当前步骤。"})
+        new = (second, {"ok": False, "error_code": "REVISION_CONFLICT", "message": "这次确认步骤没有提交，做菜状态已经变了。"})
+        for op, result in (old, new) if old_first else (new, old):
+            c.touch_result(op, result, NOW)
+        return c
+
+    def test_old_result_after_restart_does_not_settle_new_tap(self) -> None:
+        c = self.stale_and_new(old_first=True)
+        self.assertEqual(c.toast[:2], ("这次确认步骤没有提交，做菜状态已经变了。", False))
+        self.assertEqual(c.pending, "")
+
+    def test_old_result_arriving_last_is_dropped(self) -> None:
+        c = self.stale_and_new(old_first=False)
+        self.assertEqual(c.toast[:2], ("这次确认步骤没有提交，做菜状态已经变了。", False))
+
+    def test_old_result_alone_does_not_end_waiting(self) -> None:
+        c = make()
+        first = self.tap(c, "confirm")[3]
+        c.harness_exited(1)
+        c.harness_restarted()
+        self.tap(c, "confirm")
+        c.touch_result(first, {"ok": True, "accepted": True, "message": "已确认当前步骤。"}, NOW)
+        self.assertEqual(c.pending, "confirm")
+        self.assertIsNone(c.toast)
+
+    def test_result_after_timeout_is_dropped(self) -> None:
+        c = make()
+        first = self.tap(c, "confirm")[3]
+        c.page(NOW + 20)  # 等太久，按钮恢复可点
+        self.assertEqual(c.pending, "")
+        c.touch_result(first, {"ok": True, "accepted": True, "message": "已确认当前步骤。"}, NOW + 21)
+        self.assertIsNone(c.toast)
 
     def test_restart_once(self) -> None:
         c = make()

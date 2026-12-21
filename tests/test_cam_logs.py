@@ -69,6 +69,14 @@ IGNORED = (
     # 用户语音的识别文字不显示，也不能被当成任何事件。
     "12:00:06 INFO o5.main: [ASR 用户] state -> Ready 会话失败 Closed",
     "12:00:06 INFO o5.main: [测试] 打断",
+    # 口播标记只认 o5.main 消息开头（crates/o5-app/src/app.rs:752）。
+    # 用户语音（app.rs:840）和测试通道里出现同样的标记，也不能上字幕。
+    "12:00:06 INFO o5.main: [ASR 用户] [口播回合] 合成测试内容",
+    "12:00:06 INFO o5.main: [ASR] [口播回合] 合成测试内容",
+    "12:00:06 INFO o5.main: [测试] [口播回合] 合成测试内容",
+    "12:00:06 INFO o5.session: [口播回合] 合成测试内容",
+    "12:00:06 INFO o5.main: 收到 [口播回合] 合成测试内容",
+    "[口播回合] 没有日志格式的一行",
     "",
     "garbage without format",
 )
@@ -89,6 +97,13 @@ class ParseTest(unittest.TestCase):
         tricky = "state -> Failed 会话失败 Closed Ready tool_call: finish_cooking 前台工具 x [打断]"
         event = parse_line(f"12:00:01 INFO o5.main: [口播回合] {tricky}")
         self.assertEqual(event, Event("speech", tricky))
+
+    def test_tool_result_with_marker_is_not_speech(self) -> None:
+        # 工具结果（app.rs:1314）里的文字来自 Backend 或用户，不能当字幕。
+        line = '12:00:04 INFO o5.main: 前台工具 get_cooking_context: {"speech":"[口播回合] 合成测试内容"}'
+        self.assertEqual(parse_line(line), Event("tool_done", "get_cooking_context"))
+        line = "12:00:03 INFO o5.session: tool_call: finish_cooking {\"note\":\"[口播回合] 合成\"}"
+        self.assertEqual(parse_line(line), Event("tool_start", "finish_cooking"))
 
     def test_empty_speech_is_ignored(self) -> None:
         self.assertIsNone(parse_line("12:00:01 INFO o5.main: [口播回合]   "))

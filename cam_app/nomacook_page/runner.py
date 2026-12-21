@@ -12,7 +12,7 @@ from typing import Any, Callable
 from .bridge import BridgeLink
 from .controller import Controller
 from .harness import Busy, Harness, Notice, Paths, preflight
-from .logs import LogFollower
+from .logs import LogFollower, remove_log
 from .screens import draw
 
 FRAME = 0.5  # 没有变化时每 0.5 秒重画一次（计时每秒变）
@@ -45,6 +45,16 @@ class App:
         self.pressed = False
         self.dirty = True
         self.next_frame = 0.0
+        self.exit_requested = False
+        self.notice_until: float | None = None
+        self.harness_started = False
+
+    def request_exit(self) -> None:
+        """信号处理器只调这个：设退出标记，由主循环收尾，不打断正在进行的清理。"""
+        self.exit_requested = True
+
+    def _should_exit(self) -> bool:
+        return self.exit_requested or bool(self.device.need_exit())
 
     # 启动
 
@@ -53,9 +63,10 @@ class App:
         if self.device.is_open:
             self.device.close()
         self.follower = LogFollower(self.paths.log)
+        self.harness_started = True
         self.harness.start()
         deadline = self.clock() + CAMERA_WAIT
-        while self.clock() < deadline and not self.device.need_exit():
+        while self.clock() < deadline and not self._should_exit():
             lines = self.follower.lines()
             self._apply(lines)
             if any(marker in line for line in lines for marker in CAMERA_MARKERS):
@@ -93,8 +104,8 @@ class App:
             controller.harness_exited(code)
             self.dirty = True
         while not self.link.results.empty():
-            button, result = self.link.results.get_nowait()
-            controller.touch_result(button, result, now)
+            op, result = self.link.results.get_nowait()
+            controller.touch_result(op, result, now)
             self.dirty = True
         status, fetched, failed = self.link.snapshot()
         if status is not controller.status or failed != controller.bridge_failed_since:
@@ -119,11 +130,25 @@ class App:
         if action is None:
             return
         if action[0] == "touch":
-            self.link.touch(action[1], action[2])
+            self.link.touch(action[1], action[2], action[3])
         elif action[0] == "restart":
-            self.harness.stop()
-            self.controller.harness_restarted()
-            self._launch_harness()
+            self._restart()
+
+    def _restart(self) -> None:
+        """重启前和第一次打开一样重新检查：别的 Harness、绑定、配置，以及 busy 仍是自己的。"""
+        self.harness.stop()
+        try:
+            preflight(self.paths)
+            if not self.busy.owned():
+                raise Notice("设备正忙", "另一个应用正在使用摄像头或麦克风，请先退出它。")
+        except Notice as notice:
+            # 不启动，显示原因后退出；别人的进程和标记不动。
+            self.controller.notice = (notice.title, notice.detail)
+            self.notice_until = self.clock() + NOTICE_SECONDS
+            self.dirty = True
+            return
+        self.controller.harness_restarted()
+        self._launch_harness()
 
     def run(self) -> None:
         try:
@@ -135,20 +160,33 @@ class App:
                 return
             self._launch_harness()
             self.link.start()
-            while not self.device.need_exit() and not self.controller.stop:
+            while not self._should_exit() and not self.controller.stop:
                 self.frame()
+                if self.notice_until is not None and self.clock() >= self.notice_until:
+                    break
                 self.sleep(TICK)
         finally:
-            self.link.stop()
-            self.harness.stop()
-            self.busy.release()
-            self.device.close()
+            self._shutdown()
+
+    def _shutdown(self) -> None:
+        """每一项各自收尾：前一项出错也照样停 Harness、归还自己的 busy、关屏幕和触摸、删日志。"""
+        steps = [self.link.stop, self.harness.stop, self.busy.release, self.device.close]
+        if self.harness_started:
+            steps.append(lambda: remove_log(self.paths.log))
+        errors = []
+        for step in steps:
+            try:
+                step()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
 
     def _notice(self, notice: Notice) -> None:
         """开不了：显示原因，点退出或一分钟后自己退出。不启动 Harness。"""
         self.controller.notice = (notice.title, notice.detail)
         self.device.open()
         until = self.clock() + NOTICE_SECONDS
-        while not self.device.need_exit() and not self.controller.stop and self.clock() < until:
+        while not self._should_exit() and not self.controller.stop and self.clock() < until:
             self.frame()
             self.sleep(TICK)

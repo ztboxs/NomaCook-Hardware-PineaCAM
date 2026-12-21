@@ -94,6 +94,20 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(self.home.read_text(), '{"foreground": {"taskPrompt": "用户自己的人设"}}')
         self.assertFalse(self.out.exists())
 
+    def test_refuses_example_linked_to_home_config(self) -> None:
+        self.home.chmod(0o600)
+        self.home.write_text(json.dumps({"foreground": {"taskPrompt": "x", "homeOnly": "synthetic"}}))
+        self.example.unlink()
+        self.example.symlink_to(self.home)
+        with self.assertRaises(SystemExit):
+            make_harness_config.generate(ROOT, self.example, self.out)
+        self.assertFalse(self.out.exists())
+
+    def test_refuses_output_in_ota_directory(self) -> None:
+        for out in ("/maixapp/modelbest/current/apps/map_omni_cam2/nomacook.json", "/maixapp/modelbest/x.json"):
+            with self.subTest(out=out), self.assertRaises(SystemExit):
+                make_harness_config.generate(ROOT, self.example, Path(out))
+
     def test_default_paths(self) -> None:
         self.assertEqual(make_harness_config.OUT, "/root/nomacook_o5_config.json")
         self.assertTrue(make_harness_config.EXAMPLE.endswith("map_omni_cam2/config.example.json"))
