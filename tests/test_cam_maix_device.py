@@ -128,7 +128,7 @@ class MaixDeviceTest(unittest.TestCase):
         (first,) = self.shows("screen")  # 打开时底层先是深色底
         self.assertEqual(first[2].ops, [("rect", 0, 0, 640, 480, ("rgb", *UNDER))])
         self.assertEqual(first[3], "cover")
-        device.show_base(FRAME)
+        self.assertIs(device.show_base(FRAME), True)
         self.assertIn(("from_bytes", 256, 192, "RGB888", 256 * 192 * 3), self.log)
         picture = self.shows("screen")[-1]
         self.assertEqual((picture[2].width, picture[3]), (256, "cover"))  # 缩小的画面由硬件放大到全屏
@@ -182,16 +182,25 @@ class MaixDeviceTest(unittest.TestCase):
 
         device = self.device(from_bytes_error=True)
         with redirect_stderr(self.err):
-            device.show_base(FRAME)
+            self.assertIs(device.show_base(FRAME), False)  # 告诉页面：画面没上屏
         self.assertIn("取景画面转不成图像", self.err.getvalue())
         self.assertEqual(self.shows("screen")[-1][2].ops, [("rect", 0, 0, 640, 480, ("rgb", *UNDER))])
+
+    def test_bad_frame_on_single_layer_is_reported_too(self) -> None:
+        from contextlib import redirect_stderr
+
+        device = self.device(channel_error=True, from_bytes_error=True)
+        with redirect_stderr(self.err):
+            device.show_base(FRAME)
+            device.canvas()  # 单层在重画界面时才转换
+            self.assertIs(device.show_base(FRAME), False)
 
     def test_base_layer_failure_does_not_stop_the_page(self) -> None:
         from contextlib import redirect_stderr
 
         device = self.device(show_error=True)  # 例如板上 show 不认 fit 参数
         with redirect_stderr(self.err):
-            device.show_base(FRAME)
+            self.assertIs(device.show_base(FRAME), False)
             device.show_base(None)
         self.assertEqual(self.err.getvalue().count("底层画面推不上去"), 1)  # 只提示一次
         canvas = device.canvas()

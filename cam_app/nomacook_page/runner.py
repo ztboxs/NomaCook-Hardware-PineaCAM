@@ -109,6 +109,7 @@ class App:
 
     def _open_screen(self) -> bool:
         """打开屏幕和触摸。失败（例如显示被别的程序占着）时记一行，不以未处理异常退出。"""
+        self.controller.picture = False  # 刚打开时底层是深色底
         try:
             self.device.open()
             return True
@@ -168,11 +169,19 @@ class App:
             return  # 要退出了：这一帧起不再画任何东西（照开源拍学机，点退出后 UI 立刻停）
         if self.preview.poll(now):
             # 新画面，或超过 1 秒没有新画面（退回深色底）。界面层不用跟着重画。
-            self.device.show_base(self.preview.frame)
+            self._show_picture()
         if self.dirty or now >= self.next_frame:
             self._draw(now)
         if not self.dirty and controller.auto_restart_due(now) and not self._should_exit():
             self._restart(auto=True)  # 「正在自动重启」已经上屏
+
+    def _show_picture(self) -> None:
+        """推取景画面。画面有没有真的上屏变了就重画界面：摆放页没有画面时要明说。"""
+        frame = self.preview.frame
+        picture = self.device.show_base(frame) is not False and frame is not None
+        if picture != self.controller.picture:
+            self.controller.picture = picture
+            self.dirty = True
 
     def _draw(self, now: float, exiting: bool = False) -> None:
         canvas = self.device.canvas()

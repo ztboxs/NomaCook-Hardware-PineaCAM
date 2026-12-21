@@ -317,24 +317,30 @@ def offline(layer: Layer) -> None:
     layer.text(LEFT + 26, 418, "正在重新连接…", (225, 225, 232), 24)
 
 
+def corner_marks(layer: Layer) -> None:
+    """取景角标贴着屏幕四角：画面全屏、不裁边，屏幕四角就是实际拍摄范围。"""
+    for size, thick, color, alpha in ((58, 8, INK, 150), (56, 6, WHITE, 255)):
+        for right in (False, True):
+            for bottom in (False, True):
+                x, y = W - size if right else 0, H - thick if bottom else 0
+                layer.box(x, y, x + size - 1, y + thick - 1, color, alpha)
+                x, y = W - thick if right else 0, H - size if bottom else 0
+                layer.box(x, y, x + thick - 1, y + size - 1, color, alpha)
+
+
 def placement(layer: Layer) -> None:
-    layer.box(0, 0, W, 76, INK, BAR)
-    layer.text(LEFT, 20, "番茄炒蛋", WHITE, 30, bold=True)
-    layer.text(330, 26, "做菜还没开始", (220, 220, 228), 24)
+    corner_marks(layer)
+    fold_button(layer, True)
     exit_pill(layer)
-    # 取景框：锅和操作台应该在框里
-    d = layer.d
-    x0, y0, x1, y1 = 72, 150, 568, 420
-    for x in range(x0, x1, 28):
-        d.line([(x, y0), (min(x + 16, x1), y0)], fill=(*WHITE, 230), width=4)
-        d.line([(x, y1), (min(x + 16, x1), y1)], fill=(*WHITE, 230), width=4)
-    for y in range(y0, y1, 28):
-        d.line([(x0, y), (x0, min(y + 16, y1))], fill=(*WHITE, 230), width=4)
-        d.line([(x1, y), (x1, min(y + 16, y1))], fill=(*WHITE, 230), width=4)
-    layer.box(LEFT - 8, 86, RIGHT + 8, 140, INK, PANEL, 16)
-    layer.text(LEFT + 6, 92, "让锅和操作台都在框里", WHITE, 30, bold=True)
-    layer.box(LEFT - 8, 430, RIGHT + 8, 472, INK, PANEL, 14)
-    layer.text(LEFT + 6, 436, "摆好后，在手机做菜页点开始", (230, 230, 236), 24)
+    text = "锅和操作台都要在画面里，摆好后在手机上点开始"
+    half = layer.measure(text, 22) // 2 + 16
+    layer.box(W // 2 - half, 428, W // 2 + half, 466, INK, PANEL, 19)
+    layer.center(W // 2, 432, text, WHITE, 22)
+
+
+def placement_collapsed(layer: Layer) -> None:
+    corner_marks(layer)
+    fold_button(layer, False)
 
 
 PAGES = {
@@ -345,7 +351,8 @@ PAGES = {
     "5-timer-collapsed": (timer_collapsed, "计时中再收起：角标显示倒计时，到点弹出时间到"),
     "6-timeup": (timeup, "时间到：必弹、不能收起，珊瑚色顶栏"),
     "7-offline": (offline, "断网：必弹，整屏压暗，画面隐约可见"),
-    "8-placement": (placement, "摆放确认：取景框直接框在真实画面上"),
+    "8-placement": (placement, "摆放确认：取景器，四角角标就是实际拍摄范围"),
+    "9-placement-collapsed": (placement_collapsed, "摆放确认收起：只留角标和「展开」"),
 }
 
 

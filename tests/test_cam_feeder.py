@@ -290,6 +290,26 @@ class PreviewFileTest(unittest.TestCase):
         self.assertEqual((w, h), (2, 2))
         self.assertEqual(small, bytes([0, 0, 0, 2, 0, 20, 0, 2, 2, 2, 2, 22]))
 
+    def test_shrink_keeps_whole_view_and_orientation(self) -> None:
+        # 摆放页用四个角对准：缩小后四角还是原来的四角（不裁边、不镜像、不颠倒），比例仍和屏幕一样是 4:3。
+        # 宽是 16 的倍数、比例相同时，MaixCDK 的 FIT_COVER 算出来的裁剪量是 0。
+        for width, height in ((512, 384), (640, 480)):
+            with self.subTest(width=width):
+                data = bytearray(width * height * 3)
+                marks = {(0, 0): 10, (1, 0): 20, (0, 1): 30, (1, 1): 40}  # (靠右, 靠下)：颜色
+                for (right, bottom), value in marks.items():
+                    for y in range(8):
+                        for x in range(8):
+                            at = ((height - 1 - y if bottom else y) * width + (width - 1 - x if right else x)) * 3
+                            data[at : at + 3] = bytes([value, value + 1, value + 2])
+                small, w, h = preview.shrink(bytes(data), width, height)
+                self.assertEqual((w, h), (width // 2, height // 2))
+                self.assertEqual(w * 480, h * 640)
+                self.assertEqual(w % 16, 0)
+                for (right, bottom), value in marks.items():
+                    at = ((h - 1 if bottom else 0) * w + (w - 1 if right else 0)) * 3
+                    self.assertEqual(small[at : at + 3], bytes([value, value + 1, value + 2]))
+
     def test_atomic_write_private_and_replaces(self) -> None:
         preview.write(self.path, preview.Frame(2, 1, 1, b"abcdef"))
         preview.write(self.path, preview.Frame(2, 1, 2, b"ghijkl"))

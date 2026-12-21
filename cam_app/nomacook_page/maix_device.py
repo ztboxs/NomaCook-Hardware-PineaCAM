@@ -138,6 +138,7 @@ class MaixDevice:
         self.ui = None  # 界面层；None 时单层
         self.touch = None
         self.base = None  # 单层时：最近一张取景画面（preview.Frame），重画界面时才转换
+        self._picture_ok = True  # 最近一次画面转成图像成功没有
         self._solid: dict[Color, object] = {}
         self._reported: set[str] = set()
 
@@ -227,21 +228,27 @@ class MaixDevice:
 
     def _image(self, frame):  # noqa: ANN001, ANN202
         try:
-            return self.image.from_bytes(frame.width, frame.height, self.image.Format.FMT_RGB888, frame.data)
+            img = self.image.from_bytes(frame.width, frame.height, self.image.Format.FMT_RGB888, frame.data)
+            self._picture_ok = True
+            return img
         except Exception as exc:
+            self._picture_ok = False
             self._report_once(f"取景画面转不成图像（{type(exc).__name__}），显示深色底")
             return None
 
-    def show_base(self, frame, color: Color = UNDER) -> None:  # noqa: ANN001
-        """底层换成这张取景画面（preview.Frame）；None 时换成纯色底（没有画面是深色底，退出时是黑）。"""
+    def show_base(self, frame, color: Color = UNDER) -> bool:  # noqa: ANN001
+        """底层换成这张取景画面（preview.Frame）；None 时换成纯色底（没有画面是深色底，退出时是黑）。
+        返回这张画面能不能看到：转不成图像或推不上去时是 False。"""
         if self.screen is None:
-            return
+            return False
         if self.ui is None:
-            self.base = frame  # 单层：下次重画界面时并进去
-            return
+            self.base = frame  # 单层：下次重画界面时并进去，成不成看上一张
+            return self._picture_ok
         img = self._image(frame) if frame is not None else None
         try:
             self.screen.show(img if img is not None else self._solid_image(color), fit=self.image.Fit.FIT_COVER)
         except Exception as exc:
             # 底层推不上去不影响界面层和做菜，只提示一次。
             self._report_once(f"底层画面推不上去（{type(exc).__name__}），界面照常")
+            return False
+        return img is not None

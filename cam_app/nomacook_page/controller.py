@@ -9,8 +9,9 @@
 - 当前步骤的计时已到点 → 时间到屏（本机倒数到零就算，不等 Backend 标记）；计时进行中 → 计时屏；
   其余（含暂停）→ 做菜中屏。时间到只是提醒，步骤仍要用户确认。
 
-收起 / 展开：每次打开都是展开的。只有做菜中、计时两屏能收起；开始计时自动展开一次（之后可以再收起），
-有触摸结果时也展开。时间到、断网、摆放确认、待机、做完和提示屏不管收没收起都整屏显示。
+收起 / 展开：每次打开都是展开的。只有做菜中、计时、摆放确认三屏能收起；进入摆放确认、开始做菜、
+开始计时各自动展开一次（之后可以再收起），有触摸结果时也展开。时间到、断网、待机、做完和提示屏
+不管收没收起都整屏显示。
 """
 
 from __future__ import annotations
@@ -74,6 +75,8 @@ class Controller:
         self._step_key: object = _UNSET
         self.step_since = float("-inf")
         self.collapsed = False
+        self.picture = False  # 取景画面在不在屏幕上，由主循环告诉
+        self._placing = False
         self._screen = ""
         self._timeup_since = 0.0
         self._dismissed: object = None  # 点过「收起」的那条按钮结果：不再把页面顶开
@@ -89,6 +92,10 @@ class Controller:
             if self._step_key is not _UNSET:
                 self.step_since = fetched_at
             self._step_key = key
+        placing = session is not None and session.get("state") == "not_started"
+        if placing != self._placing:
+            self._placing = placing
+            self.collapsed = False  # 进入摆放、开始做菜：都从展开开始
 
     def harness_exited(self, code: int, clean: bool = True) -> None:
         self.harness_exit = code
@@ -248,7 +255,7 @@ class Controller:
             return base
         state = session.get("state")
         if state == "not_started":
-            base.screen = "placement"
+            base.screen, base.picture = "placement", self.picture
             return base
         if state in {"completed", "stopped"}:
             base.screen, base.variant = "done", str(state)

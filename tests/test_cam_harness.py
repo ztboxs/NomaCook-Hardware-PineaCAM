@@ -719,7 +719,7 @@ class RunnerTest(Fixture):
 
         device.until = until
         app.run()
-        self.assertEqual(set(seen), {1})
+        self.assertEqual(seen, [1] * 50)  # 断网期间一直等着，没有重启
         self.assertEqual(self.starts(), 2)
 
     def crash_then_restart(self, before_restart, manual: bool = True) -> tuple[App, FakeDevice]:  # noqa: ANN001

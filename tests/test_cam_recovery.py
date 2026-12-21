@@ -670,6 +670,33 @@ class PreviewPageTest(Case):
         self.assertEqual(device.bases, [3, 6, (52, 54, 77)])  # feeder 停了：退回深色底
         self.assertGreater(device.shown, 0)  # 界面照常画
 
+    def test_placement_page_knows_whether_picture_is_on_screen(self) -> None:
+        # 摆放页靠画面对准：画面来了、断了、推不上屏，都马上重画，不等下一次定时刷新。
+        now = [100.0]
+        device = FakeDevice()
+        app = self.app(device, now)
+        waiting = {**SESSION, "session": {**SESSION["session"], "state": "not_started", "buttons": []}}
+        app.link.status = waiting
+        app.controller.voice.link, app.controller.voice.ever_ready = "ready", True
+        device.open()
+
+        def text() -> str:
+            app.frame()
+            return device.canvases[-1].all_text()
+
+        self.assertIn("没有摄像头画面", text())
+        preview.write(self.paths.preview, preview.Frame(2, 1, 3, b"abcdef"))
+        self.assertIn("都要在画面里", text())
+        now[0] += preview.STALE + 0.1
+        app.next_frame = now[0] + 100  # 不靠定时刷新
+        self.assertIn("没有摄像头画面", text())
+        # 画面文件是好的，但底层推不上去：屏幕上仍是深色底，照样说没有画面。
+        device.show_base = lambda *_args: False  # type: ignore[method-assign]
+        preview.write(self.paths.preview, preview.Frame(2, 1, 6, b"abcdef"))
+        app.frame()
+        app.next_frame = 0
+        self.assertIn("没有摄像头画面", text())
+
     def test_no_base_frames_once_exiting(self) -> None:
         now = [100.0]
         device = FakeDevice()

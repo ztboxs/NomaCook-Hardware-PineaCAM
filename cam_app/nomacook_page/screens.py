@@ -2,7 +2,8 @@
 
 取景式（docs/cam-page/viewfinder/）：摄像头画面全屏打底，做菜、计时、时间到、断网、摆放确认五屏
 画成盖在上面的半透明层，透明的地方露出画面。做菜和计时可以收起，只留左上角步骤角标和「展开」；
-开始计时自动弹出，时间到、断网、摆放确认、提示屏不能收起。待机、做完和提示屏仍是不透明的整屏。
+摆放确认是取景器：四角的取景角标贴着屏幕边缘，就是实际拍摄范围，收起后只留角标和「展开」。
+开始计时自动弹出，时间到、断网、提示屏不能收起。待机、做完和提示屏仍是不透明的整屏。
 
 尺寸：640×480，按钮 84px 高，字幕 30px、最多 3 行，次要文字不小于 22px。
 """
@@ -39,7 +40,9 @@ TITLE_W = FOLD_X - 12 - LEFT
 # 右上角只有「退出」的屏：顶部文字到 512 为止，离「退出」的热区（从 524 起）还有 12px。
 TOP_W = 512 - LEFT
 SOFT: Color = (225, 225, 232)
-FOLDABLE = {"main", "timer"}
+FOLDABLE = {"main", "timer"}  # 收起成步骤角标的屏；摆放页也能收起，由 draw_placement 自己画
+# 摆放页的取景角标：每边长、粗细、深色衬边。
+MARK, MARK_T, MARK_EDGE = 56, 6, 2
 
 
 @dataclass
@@ -87,7 +90,8 @@ class Page:
     subtitle_alpha: float = 0.0
     speaking: bool = False
     flash: bool = False  # 时间到：这半秒整屏铺满珊瑚色
-    collapsed: bool = False  # 用户点了收起；只有 FOLDABLE 里的屏照此收起
+    picture: bool = False  # 取景画面在不在屏幕上；只有摆放页用
+    collapsed: bool = False  # 用户点了收起；只有做菜中、计时、摆放确认照此收起
 
 
 LABELS = {"pause": "暂停", "resume": "继续", "confirm": "这一步好了", "restart": "重新启动语音", "exit": "退出"}
@@ -397,21 +401,37 @@ def draw_timeup(c: Canvas, page: Page) -> list[Button]:
     return buttons + cooking_buttons(c, page, "light", TIMEUP)
 
 
+def corner_marks(c: Canvas) -> None:
+    """四角的取景角标，外沿就是屏幕边缘：画面全屏显示、不裁边，屏幕四角就是拍到的四角。"""
+    for size, thick, color in ((MARK + MARK_EDGE, MARK_T + MARK_EDGE, glass(INK, PILL)), (MARK, MARK_T, WHITE)):
+        for right in (False, True):
+            for bottom in (False, True):
+                c.rect(640 - size if right else 0, 480 - thick if bottom else 0, size, thick, color)
+                c.rect(640 - thick if right else 0, 480 - size if bottom else 0, thick, size, color)
+
+
+def small_line(c: Canvas, text: str) -> None:
+    """底部居中一小行，两头让开角标。"""
+    text = c.fit(text, 22, 640 - 2 * (MARK + 6) - 32)
+    w = c.measure(text, 22) + 32
+    c.round_rect((640 - w) // 2, 428, w, 38, 19, glass(INK, PANEL))
+    c.center_text(320, 432, text, WHITE, 22)
+
+
 def draw_placement(c: Canvas, page: Page) -> list[Button]:
+    """取景器：看四个角有没有框住锅和操作台。没有画面时不画角标、不能收起，明说还不能对准。"""
     c.fill(CLEAR)
-    c.rect(0, 0, 640, 76, glass(INK, BAR))
-    c.text(LEFT, 20, c.fit(page.dish or "NomaCook", 30, 290), WHITE, 30, bold=True)
-    c.right_text(512, 26, "做菜还没开始", SOFT, 24)
-    buttons = [glass_exit(c, page)]
-    # 取景框直接框在画面上：锅和操作台应该在框里。
-    c.dashed(72, 150, 496, 270, glass(WHITE, 230), dash=16, gap=12, t=4)
-    c.round_rect(LEFT - 8, 86, RIGHT - LEFT + 16, 54, 16, glass(INK, PANEL))
-    c.text(LEFT + 6, 92, "让锅和操作台都在框里", WHITE, 30, bold=True)
     shown = said(page)
-    c.round_rect(LEFT - 8, 430, RIGHT - LEFT + 16, 42, 14, glass(INK, PANEL))
-    text = shown.text if shown is not None else "摆好后，在手机做菜页点开始"
-    c.text(LEFT + 6, 436, c.fit(text, 24, RIGHT - LEFT - 12), WHITE if shown is not None else SOFT, 24)
-    return buttons
+    if not page.picture:
+        panel(c, ["没有摄像头画面，还不能对准", "等画面出来再摆；一直没有就退出重开"], 190, INK, SCRIM)
+        if shown is not None:
+            small_line(c, shown.text)
+        return [glass_exit(c, page)]
+    corner_marks(c)
+    if page.collapsed:
+        return [fold_button(c, True)]
+    small_line(c, shown.text if shown is not None else "锅和操作台都要在画面里，摆好后在手机上点开始")
+    return [fold_button(c, False), glass_exit(c, page)]
 
 
 def chip(c: Canvas, x: int, y: int, label: str, ok: bool) -> int:

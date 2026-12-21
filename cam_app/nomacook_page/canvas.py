@@ -1,6 +1,6 @@
 """绘制接口。屏幕页面只用这里的几个基本操作，板上由 MaixPy 实现，电脑上由 Pillow 实现。
 
-基本操作：fill、rect、circle、text、measure。圆角、描边、虚线和换行都由它们组合，
+基本操作：fill、rect、circle、text、measure。圆角、描边和换行都由它们组合，
 两种实现画出来的布局一致。
 
 颜色可以带第四个分量 alpha（0–255）：取景式页面的界面层盖在摄像头画面上，半透明的地方露出画面。
@@ -80,16 +80,6 @@ class Canvas:
     def outline(self, x: int, y: int, w: int, h: int, r: int, color: Color, inside: Color, border: int = 2) -> None:
         self.round_rect(x, y, w, h, r, color)
         self.round_rect(x + border, y + border, w - 2 * border, h - 2 * border, r - border, inside)
-
-    def dashed(self, x: int, y: int, w: int, h: int, color: Color, dash: int = 14, gap: int = 10, t: int = 3) -> None:
-        for start in range(x, x + w, dash + gap):
-            length = min(dash, x + w - start)
-            self.rect(start, y, length, t, color)
-            self.rect(start, y + h - t, length, t, color)
-        for start in range(y, y + h, dash + gap):
-            length = min(dash, y + h - start)
-            self.rect(x, start, t, length, color)
-            self.rect(x + w - t, start, t, length, color)
 
     def thick_line(self, points: list[tuple[int, int]], color: Color, r: int) -> None:
         """用圆点连成粗线（MaixPy 没有可靠的粗线接口）。"""

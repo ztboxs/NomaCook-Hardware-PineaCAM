@@ -373,6 +373,13 @@ class LineTest(unittest.TestCase):
         self.assertGreater(done, NOW + 1)
         self.assertIn("好的，进入下一步。", render(c, done + 2.9)[1].all_text())
         self.assertNotIn("好的，进入下一步。", render(c, done + 3)[1].all_text())
+        # 上一步的话被打断，紧接着说了确认的那句：换步后照常显示确认的那句。
+        c = make()
+        c.voice.apply(Event("speech", "把鸡蛋盛出备用。"), NOW - 3)
+        c.voice.apply(Event("interrupt"), NOW - 1)
+        c.voice.apply(Event("speech", "好的，进入下一步。"), NOW)
+        c.update_status(third, NOW + 1, None)
+        self.assertIn("好的，进入下一步。", render(c, NOW + 1)[1].all_text())
         # 新步骤里说的话不受影响，照常保留。
         c.voice.apply(Event("speech", "番茄切块下锅。"), NOW + 9)
         self.assertIn("番茄切块下锅。", render(c, NOW + 20)[1].all_text())
@@ -622,7 +629,6 @@ class ViewfinderTest(unittest.TestCase):
         idle = {**STATUS, "active": False, "session": None}
         values = {
             "timeup": status(timer={**TIMER, "elapsed": True}),
-            "placement": status(state="not_started", buttons=[]),
             "offline": {**STATUS, "backend_reachable": False, "refresh_age_seconds": 30},
             "idle": idle,
             "done": {**idle, "ended": {"state": "completed", "stage_count": 5}},
@@ -640,6 +646,91 @@ class ViewfinderTest(unittest.TestCase):
         # 回到做菜：仍是用户收起的样子。
         c = make(collapsed=True)
         self.assertEqual([b.name for b in render(c)[2]], ["fold"])
+
+    @staticmethod
+    def corner_marks(canvas: RecordingCanvas) -> list[tuple[int, int, int, int]]:
+        """贴着屏幕四角的角标：盖住四个角上那个像素的白条，每个角一横一竖。"""
+        corners = [(0, 0), (WIDTH - 1, 0), (0, HEIGHT - 1), (WIDTH - 1, HEIGHT - 1)]
+        return [
+            (x, y, w, h)
+            for x, y, w, h, color in canvas.rects
+            if color[:3] == (255, 255, 255) and any(x <= cx < x + w and y <= cy < y + h for cx, cy in corners)
+        ]
+
+    def placement(self, **extra: object) -> Controller:
+        return make(status(state="not_started", buttons=[]), picture=True, **extra)
+
+    def test_placement_is_a_viewfinder(self) -> None:
+        c = self.placement()
+        speaking = self.placement()
+        speaking.voice.apply(Event("speech", "把锅放到画面中间，两边的操作台也要露出来，" * 3), NOW)
+        for name, page in {"静止": c, "在说": speaking}.items():
+            with self.subTest(name):
+                screen, canvas, buttons = render(page)
+                self.assertEqual(screen, "placement")
+                self.assertEqual(canvas.fills, [(0, 0, 0, 0)])
+                marks = self.corner_marks(canvas)
+                self.assertEqual(len(marks), 8)  # 四个角各一横一竖，外沿就是屏幕边缘
+                self.assertTrue(all(max(w, h) >= 40 for _, _, w, h in marks))
+                # 没有虚线框、整条的顶栏和底栏：除了角标，底板都不碰左右两边。
+                last = max(i for i, rect in enumerate(canvas.rects) if rect[:4] in marks)
+                self.assertFalse([r for r in canvas.rects[last + 1 :] if r[0] <= 0 or r[0] + r[2] >= WIDTH])
+                # 说明只有一小行；文字和按钮都不压角标。
+                (line,) = [t for t in canvas.texts if t["s"] not in {"收起", "退出"}]
+                self.assertEqual(line["size"], 22)
+                boxes = [r[:4] for r in canvas.rects[last + 1 :]]
+                boxes += [(x - r, y - r, 2 * r, 2 * r) for x, y, r, _ in canvas.circles]
+                boxes += [(t["x"], t["y"], t["w"], t["size"] * 3 // 2) for t in canvas.texts]
+                for x, y, w, h in boxes:
+                    for mx, my, mw, mh in marks:
+                        self.assertFalse(x < mx + mw and mx < x + w and y < my + mh and my < y + h, (x, y, w, h))
+                self.assertEqual([b.name for b in buttons], ["fold", "exit"])
+        text = render(c)[1].all_text()
+        for word in ("锅和操作台", "画面里", "手机上点开始"):
+            self.assertIn(word, text)
+
+    def test_placement_folds_to_marks_and_expand_only(self) -> None:
+        c = self.placement()
+        render(c)
+        self.assertIsNone(self.tap_button(c, "fold"))
+        _, canvas, buttons = render(c)
+        self.assertEqual([b.name for b in buttons], ["fold"])
+        self.assertEqual([t["s"] for t in canvas.texts], ["展开"])
+        self.assertEqual(len(self.corner_marks(canvas)), 8)
+        self.assertIsNone(c.tap(320, 240, NOW))  # 点画面没有反应
+        # 展开后能退出。
+        self.tap_button(c, "fold")
+        render(c)
+        self.assertEqual(self.tap_button(c, "exit"), ("exit",))
+
+    def test_placement_and_cooking_start_expanded(self) -> None:
+        idle = {**STATUS, "active": False, "session": None}
+        waiting = status(state="not_started", buttons=[])
+        c = make(status(), picture=True, collapsed=True)  # 上一道菜收起着
+        c.update_status(idle, NOW, None)
+        c.update_status(waiting, NOW, None)
+        self.assertEqual([b.name for b in render(c)[2]], ["fold", "exit"])  # 进入摆放页：展开
+        self.tap_button(c, "fold")
+        # 断网再恢复还在摆放：保持用户收起的样子。
+        c.update_status({**waiting, "backend_reachable": False, "refresh_age_seconds": 30}, NOW, None)
+        self.assertEqual(render(c)[0], "offline")
+        c.update_status(waiting, NOW, None)
+        self.assertEqual([b.name for b in render(c)[2]], ["fold"])
+        c.update_status(status(), NOW, None)  # 开始做菜：展开
+        self.assertEqual([b.name for b in render(c)[2]], ["fold", "exit", "pause", "confirm"])
+
+    def test_placement_without_picture_says_so(self) -> None:
+        # 没有画面：不画角标，明说看不到画面；收起着也要说。
+        for collapsed in (False, True):
+            with self.subTest(collapsed=collapsed):
+                c = self.placement(collapsed=collapsed)
+                c.picture = False
+                _, canvas, buttons = render(c)
+                self.assertEqual(self.corner_marks(canvas), [])
+                self.assertIn("没有摄像头画面", canvas.all_text())
+                self.assertIn("还不能对准", canvas.all_text())
+                self.assertNotIn("都要在画面里", canvas.all_text())
+                self.assertEqual([b.name for b in buttons], ["exit"])
 
     def test_touch_result_pops_up(self) -> None:
         c = make()

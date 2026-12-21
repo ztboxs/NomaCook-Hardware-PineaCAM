@@ -113,6 +113,7 @@ def settled(c: Controller) -> Controller:
 def samples() -> dict[str, Controller]:
     timer = {"status": "scheduled", "remaining_seconds": 150, "elapsed": False, "for_current_step": True}
     elapsed = {**timer, "remaining_seconds": 0, "elapsed": True}
+    waiting = status(state="not_started", buttons=[], backend_status="ready")
     third = {"index": 3, "title": "炒番茄", "completion_prompt": "看看番茄软了没有。"}
     # 预装 Harness 的日志顺序：播放通道就绪（开始出声）→ 一句话收齐后才写口播回合。
     playback = ["10:00:05 INFO o5.audio_io: 播放通道就绪: 24000 Hz"]
@@ -123,7 +124,9 @@ def samples() -> dict[str, Controller]:
     ]
     timer_turn = READY + ["10:00:09 INFO o5.main: [口播回合] 计时开始了，两分半。番茄炒软出汁就差不多了，这期间别让它粘锅。"]
     return {
-        "1-placement": controller(status(state="not_started", buttons=[], backend_status="ready")),
+        "1-placement": controller(waiting, picture=True),
+        "1-placement-collapsed": collapse(controller(waiting, picture=True)),
+        "1-placement-no-picture": controller(waiting),
         "2-main": controller(status()),
         "2-main-speaking": controller(status(), speaking),
         "2-main-speaking-long": controller(status(), long_turn),
@@ -157,6 +160,7 @@ def samples() -> dict[str, Controller]:
             None, [], notice=("请先退出 O5 Harness", "首页的 O5 Harness 正在运行，两个不能同时开。")
         ),
         "9-harness-exited": controller(status(), harness_exit=1),
+        "9-harness-exited-again": controller(status(), harness_exit=1, auto_restart_used=True),
     }
 
 
