@@ -5,24 +5,29 @@ import json
 import logging
 import signal
 import sys
+import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlsplit
 
-from .backend import BackendClient
+from .backend import TOUCH_TOOLS, BackendClient
 from .config import Config
 from .errors import BridgeError
 from .heartbeat import Heartbeat
 from .identity import create_claim, register
 from .schema import TOOL_SCHEMAS, validate_tool_input
+from .status import StatusMonitor
 
 LOG = logging.getLogger("nomacook.cam_bridge")
 
 
 class BridgeService:
-    def __init__(self, client: BackendClient) -> None:
+    def __init__(self, client: BackendClient, monitor: StatusMonitor | None = None) -> None:
         self.client = client
+        self.monitor = monitor or StatusMonitor(client)
+        # 屏幕一次只提交一个按钮，连点不会排队提交。
+        self._touch_lock = threading.Lock()
 
     def call(self, tool: str, values: dict[str, Any]) -> dict[str, Any]:
         errors = validate_tool_input(tool, values)
@@ -30,11 +35,34 @@ class BridgeService:
             raise BridgeError("CONTRACT_INVALID", "参数无效：" + "、".join(errors[:3]), 400)
         if tool == "get_cooking_context":
             return self.client.context()
-        return self.client.action(tool, values)
+        try:
+            return self.client.action(tool, values)
+        finally:
+            self.monitor.wake()
+
+    def touch(self, button: str, values: dict[str, Any]) -> dict[str, Any]:
+        """屏幕按钮。结果只给页面显示，失败如实返回原因。"""
+        view = self.monitor.view_state(values.get("view_ref"))
+        if view is None:
+            raise BridgeError("VIEW_STALE", "屏幕内容已经更新，请看清后再点。", 409)
+        if not self._touch_lock.acquire(blocking=False):
+            raise BridgeError("TOUCH_BUSY", "上一个操作还在提交，请稍等。", 409)
+        try:
+            result = self.client.touch(button, view)
+        finally:
+            self._touch_lock.release()
+            self.monitor.wake()
+        return {
+            "ok": True,
+            "accepted": result["accepted"],
+            "action": result["action"],
+            "replayed": result["replayed"],
+            "message": result["message"],
+        }
 
 
 class RequestHandler(BaseHTTPRequestHandler):
-    server_version = "NomaCookCAMBridge/0.3"
+    server_version = "NomaCookCAMBridge/0.4"
     protocol_version = "HTTP/1.1"
 
     @property
@@ -65,13 +93,48 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def do_GET(self) -> None:  # noqa: N802
-        if urlsplit(self.path).path == "/health":
+        path = urlsplit(self.path).path
+        if path == "/health":
             self._write(200, {"ok": True, "service": "nomacook-cam-bridge"})
+            return
+        if path == "/status":
+            self._write(200, self.service.monitor.status())
             return
         self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "speech": "没有找到这个工具。"})
 
+    def _body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "-1"))
+        if length < 0 or length > 65536:
+            raise BridgeError("CONTRACT_INVALID", "请求体大小无效。", 400)
+        values = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(values, dict):
+            raise BridgeError("CONTRACT_INVALID", "请求参数必须是对象。", 400)
+        return values
+
+    def _touch(self, button: str) -> None:
+        if button not in TOUCH_TOOLS:
+            self._drain_and_close()
+            self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "message": "没有这个按钮。"})
+            return
+        try:
+            self._write(200, self.service.touch(button, self._body()))
+        except BridgeError as exc:
+            result = exc.as_result()
+            # 页面只显示一句话，不需要上下文和引用。
+            self._write(200, {key: result[key] for key in ("ok", "error_code", "retryable")} | {
+                "message": result["speech"],
+            })
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            self._write(200, {"ok": False, "error_code": "CONTRACT_INVALID", "message": "请求体不是有效 JSON。"})
+        except Exception:
+            LOG.exception("touch request failed")
+            self._write(200, {"ok": False, "error_code": "MEDIA_UNAVAILABLE", "message": "做菜服务暂时不可用。"})
+
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        if path.startswith("/touch/"):
+            self._touch(path.removeprefix("/touch/"))
+            return
         if not path.startswith("/tools/"):
             self._drain_and_close()
             self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "speech": "没有找到这个工具。"})
@@ -82,14 +145,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "speech": "没有找到这个工具。"})
             return
         try:
-            length = int(self.headers.get("Content-Length", "-1"))
-            if length < 0 or length > 65536:
-                raise BridgeError("CONTRACT_INVALID", "请求体大小无效。", 400)
-            raw = self.rfile.read(length)
-            values = json.loads(raw.decode("utf-8"))
-            if not isinstance(values, dict):
-                raise BridgeError("CONTRACT_INVALID", "请求参数必须是对象。", 400)
-            result = self.service.call(tool, values)
+            result = self.service.call(tool, self._body())
             self._write(200, result)
         except BridgeError as exc:
             self._write(200, exc.as_result())
@@ -133,15 +189,18 @@ def _serve(config: Config) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     server = build_server(config)
     heartbeat = Heartbeat(config)
+    monitor = server.service.monitor  # type: ignore[attr-defined]
     LOG.info("listening on %s:%d", config.listen_host, server.server_port)
     try:
         # systemd 用 SIGTERM 停止服务，按 Ctrl-C 的方式退出。
         signal.signal(signal.SIGTERM, signal.default_int_handler)
         heartbeat.start()
+        monitor.start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        monitor.stop()
         heartbeat.stop()
         server.server_close()
 

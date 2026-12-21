@@ -1,0 +1,776 @@
+"""启动前检查、busy 标记、Harness 子进程的启停，以及主循环的开始和退出。"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import stat
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "cam_app"))
+
+from nomacook_page.canvas import RecordingCanvas  # noqa: E402
+from nomacook_page.home import Home  # noqa: E402
+from nomacook_page.harness import (  # noqa: E402
+    Busy,
+    Harness,
+    Notice,
+    Paths,
+    descendants,
+    harness_pids,
+    preflight,
+)
+from nomacook_page.runner import App  # noqa: E402
+
+FAKE_HARNESS = textwrap.dedent(
+    f"""\
+    #!{sys.executable}
+    import json, os, signal, sys, time
+    mode = open("mode").read().strip()
+    args = sys.argv[1:]
+    log = args[args.index("--log-file") + 1]
+    with open("started.json", "w") as f:
+        json.dump({{"argv": args, "cwd": os.getcwd(), "trace": os.environ.get("PAXUEJI_TRACE")}}, f)
+    with open("starts.log", "a") as f:
+        f.write("start\\n")
+    def line(text):
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(text + "\\n")
+    if mode in ("stubborn", "stubborn_helper"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    line("12:00:00 INFO o5.session: 连接 wss://example.invalid（mode=omni）")
+    line("12:00:01 INFO o5.camera: feeder_camera 子进程已启动：640x480")
+    line("12:00:01 INFO o5.session: state -> Ready (会话就绪)")
+    if mode == "crash":
+        sys.exit(1)
+    if mode == "orphan":
+        # 先起一个辅助进程（像 feeder_camera.py），自己马上退出。
+        import subprocess
+        helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        with open("helper.pid", "w") as f:
+            f.write(str(helper.pid))
+        time.sleep(0.5)  # 给测试一点时间把辅助进程写进模拟的 /proc
+        sys.exit(1)
+    if mode == "stubborn_helper":
+        # 不理 SIGTERM，还带一个同样不理 SIGTERM 的辅助进程。
+        import subprocess
+        helper = subprocess.Popen(
+            [sys.executable, "-c", "import signal, time; signal.signal(15, signal.SIG_IGN); time.sleep(60)"]
+        )
+        with open("helper.pid", "w") as f:
+            f.write(str(helper.pid))
+    while True:
+        time.sleep(0.05)
+    """
+)
+
+
+def write_proc(
+    proc: Path,
+    pid: int,
+    comm: str,
+    ppid: int,
+    start: int,
+    argv0: str = "",
+    group: int = 0,
+    session: int = 0,
+    cmdline: list[str] | None = None,
+) -> None:
+    """模拟 /proc/<pid>：stat 里进程名之后依次是状态、父进程、进程组、会话，第 20 个是启动时间。"""
+    folder = proc / str(pid)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "comm").write_text(comm + "\n")
+    args = cmdline or [argv0 or comm, "--headless"]
+    (folder / "cmdline").write_bytes("\0".join(args).encode() + b"\0")
+    fields = ["S", str(ppid), str(group), str(session)] + ["0"] * 15 + [str(start)] + ["0"] * 5
+    (folder / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields))
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        self.base = base
+        app_dir = base / "map_omni_cam2"
+        app_dir.mkdir()
+        binary = app_dir / "o5-harness-rs"
+        binary.write_text(FAKE_HARNESS)
+        binary.chmod(0o755)
+        (app_dir / "mode").write_text("normal")
+        (base / "binding.json").write_text("{}")
+        (base / "config.json").write_text("{}")
+        (base / "modelbest" / "run").mkdir(parents=True)
+        (base / "proc").mkdir()
+        self.paths = Paths(
+            app_dir=str(app_dir),
+            config=str(base / "config.json"),
+            log=str(base / "o5.log"),
+            busy=str(base / "modelbest" / "run" / "busy"),
+            binding=str(base / "binding.json"),
+            owner=str(base / "owner.json"),
+            lock=str(base / "nomacook.lock"),
+            proc=str(base / "proc"),
+        )
+        # 本测试进程就是“页面”：写进模拟的 /proc，运行记录里才有可核实的启动时间。
+        write_proc(base / "proc", os.getpid(), "python3", os.getppid(), 4242,
+                   group=os.getpgid(0), session=os.getsid(0))
+        boot = base / "proc" / "sys" / "kernel" / "random"
+        boot.mkdir(parents=True)
+        (boot / "boot_id").write_text("boot-a\n")
+
+    def live(self) -> int:
+        """一个真实在运行的进程号（模拟别人的程序），测试结束时收掉。"""
+        import subprocess
+
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
+        return sleeper.pid
+
+    def mode(self, value: str) -> None:
+        (Path(self.paths.app_dir) / "mode").write_text(value)
+
+
+class PreflightTest(Fixture):
+    def test_ready(self) -> None:
+        preflight(self.paths)
+
+    def test_running_harness_blocks_without_killing(self) -> None:
+        other = self.live()
+        write_proc(self.base / "proc", other, "o5-harness-rs", 1, 100)
+        with self.assertRaises(Notice) as caught:
+            preflight(self.paths)
+        self.assertEqual(caught.exception.title, "请先退出 O5 Harness")
+        os.kill(other, 0)  # 还活着
+
+    def test_running_harness_found_by_path(self) -> None:
+        harness, other = self.live(), self.live()
+        write_proc(self.base / "proc", harness, "o5-harness", 1, 1, "/maixapp/x/o5-harness-rs")
+        write_proc(self.base / "proc", other, "python3", 1, 1)
+        self.assertEqual(harness_pids(str(self.base / "proc")), [harness])
+
+    def test_exited_harness_is_not_running(self) -> None:
+        # 进程号没人用了（或是僵尸）：不算有别的 Harness 在运行。
+        write_proc(self.base / "proc", 999_201, "o5-harness-rs", 1, 100)
+        self.assertEqual(harness_pids(str(self.base / "proc")), [])
+
+    def test_missing_binding(self) -> None:
+        (self.base / "binding.json").unlink()
+        with self.assertRaises(Notice) as caught:
+            preflight(self.paths)
+        self.assertEqual(caught.exception.title, "请先在 O5 Harness 里扫码绑定")
+
+    def test_binding_is_not_read(self) -> None:
+        binding = self.base / "binding.json"
+        binding.chmod(0)
+        self.addCleanup(binding.chmod, 0o600)
+        preflight(self.paths)
+
+    def test_missing_config_or_binary(self) -> None:
+        (self.base / "config.json").unlink()
+        with self.assertRaises(Notice):
+            preflight(self.paths)
+        (self.base / "config.json").write_text("{}")
+        (Path(self.paths.app_dir) / "o5-harness-rs").chmod(0o644)
+        with self.assertRaises(Notice):
+            preflight(self.paths)
+
+
+class BusyTest(Fixture):
+    def test_claim_and_release_own_pid(self) -> None:
+        busy = Busy(self.paths.busy, pid=4321)
+        busy.claim()
+        self.assertEqual(Path(self.paths.busy).read_text(), "4321")
+        busy.release()
+        self.assertFalse(Path(self.paths.busy).exists())
+
+    def test_existing_busy_is_kept(self) -> None:
+        Path(self.paths.busy).write_text("99")
+        busy = Busy(self.paths.busy, pid=4321)
+        with self.assertRaises(Notice):
+            busy.claim()
+        busy.release()
+        self.assertEqual(Path(self.paths.busy).read_text(), "99")
+
+    def test_replaced_busy_is_not_deleted(self) -> None:
+        busy = Busy(self.paths.busy, pid=4321)
+        busy.claim()
+        Path(self.paths.busy).write_text("77")
+        busy.release()
+        self.assertEqual(Path(self.paths.busy).read_text(), "77")
+
+    def test_creates_run_directory(self) -> None:
+        (self.base / "modelbest" / "run").rmdir()
+        busy = Busy(self.paths.busy, pid=1)
+        busy.claim()
+        self.assertTrue(Path(self.paths.busy).exists())
+
+    def test_no_modelbest_directory(self) -> None:
+        busy = Busy(str(self.base / "none" / "run" / "busy"), pid=1)
+        busy.claim()
+        self.assertFalse(busy.claimed)
+
+
+class HarnessTest(Fixture):
+    def started(self) -> dict:
+        path = Path(self.paths.app_dir) / "started.json"
+        end = time.monotonic() + 5
+        while not path.exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        time.sleep(0.05)
+        return json.loads(path.read_text())
+
+    def test_command_cwd_and_log_reset(self) -> None:
+        Path(self.paths.log).write_text("上一次的字幕\n")
+        harness = Harness(self.paths)
+        harness.start()
+        self.addCleanup(harness.stop)
+        info = self.started()
+        self.assertEqual(
+            info["argv"], ["--headless", "--config", self.paths.config, "--log-file", self.paths.log]
+        )
+        self.assertEqual(os.path.realpath(info["cwd"]), os.path.realpath(self.paths.app_dir))
+        self.assertNotIn("上一次的字幕", Path(self.paths.log).read_text())
+        # 打开 trace 调试开关：支持的 Harness 会写语音块，屏幕据此判断在说；预装版不认，不影响。
+        self.assertEqual(info["trace"], "1")
+
+    def test_stop_with_sigterm(self) -> None:
+        harness = Harness(self.paths)
+        harness.start()
+        process = harness.process
+        self.started()
+        began = time.monotonic()
+        harness.stop()
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertIsNotNone(process.poll())
+        self.assertIsNone(harness.process)
+
+    def test_sigkill_after_wait(self) -> None:
+        self.mode("stubborn")
+        harness = Harness(self.paths, term_wait=0.5)
+        harness.start()
+        process = harness.process
+        self.started()
+        began = time.monotonic()
+        harness.stop()
+        self.assertGreaterEqual(time.monotonic() - began, 0.5)
+        self.assertEqual(process.returncode, -9)
+
+    def test_unexpected_exit_reported_but_requested_stop_is_not(self) -> None:
+        self.mode("crash")
+        harness = Harness(self.paths)
+        harness.start()
+        self.addCleanup(harness.stop)
+        end = time.monotonic() + 5
+        while harness.exited() is None and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual(harness.exited(), 1)
+        self.mode("normal")
+        harness.start()
+        self.started()
+        harness.stop()
+        self.assertIsNone(harness.exited())
+
+    def map_real(self, pid: int, comm: str, ppid: int, start: int) -> None:
+        """把真实进程的进程组和会话写进模拟的 /proc（电脑上没有 /proc）。"""
+        write_proc(self.base / "proc", pid, comm, ppid, start, group=os.getpgid(pid), session=os.getsid(pid))
+
+    def mapped_popen(self, start: int = 1000):  # noqa: ANN201
+        import subprocess
+
+        def popen(*args, **kwargs):  # noqa: ANN002, ANN003
+            process = subprocess.Popen(*args, **kwargs)
+            self.map_real(process.pid, "o5-harness-rs", os.getpid(), start)
+            return process
+
+        return popen
+
+    def wait_exit(self, harness: Harness) -> int:
+        end = time.monotonic() + 5
+        while (code := harness.exited()) is None and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertIsNotNone(code)
+        return code
+
+    def test_helper_left_by_crashed_harness_is_cleaned(self) -> None:
+        """Harness 先退出、辅助进程还活着（已经被系统收养）：发现退出时就清掉它。"""
+        self.mode("orphan")
+        harness = Harness(self.paths, popen=self.mapped_popen())
+        harness.start()
+        self.addCleanup(harness.stop)
+        pid_file = Path(self.paths.app_dir) / "helper.pid"
+        end = time.monotonic() + 5
+        while not pid_file.exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        time.sleep(0.05)
+        helper = int(pid_file.read_text())
+        self.addCleanup(lambda: _kill_quietly(helper))
+        self.map_real(helper, "python3", 1, 1001)
+        self.assertEqual(self.wait_exit(harness), 1)
+        # 发现退出时就已清完（之后才会显示重启按钮），不等到点重启或退出。
+        self.assertTrue(_gone(helper, timeout=0.5), "发现退出后辅助进程还在")
+        harness.stop()
+
+    def test_reused_root_pid_children_are_not_killed(self) -> None:
+        """Harness 已退出、进程号被别的程序复用：不能按进程号去杀新程序的子进程。"""
+        self.mode("crash")
+        harness = Harness(self.paths, popen=self.mapped_popen())
+        harness.start()
+        self.addCleanup(harness.stop)
+        root = harness.process.pid
+        end = time.monotonic() + 5
+        while harness.process.poll() is None and time.monotonic() < end:
+            time.sleep(0.02)
+        proc = self.base / "proc"
+        write_proc(proc, root, "other-app", 1, 5000, group=root, session=root)
+        write_proc(proc, 999_001, "other-child", root, 5001, group=root, session=root)
+        real_kill, killed = os.kill, []
+
+        def kill(pid: int, sig: int) -> None:
+            killed.append(pid)
+            if pid < 999_000:
+                real_kill(pid, sig)
+
+        from unittest import mock
+
+        with mock.patch("os.kill", kill):
+            harness.exited()
+            harness.stop()
+        self.assertNotIn(999_001, killed)
+        self.assertNotIn(root, killed)
+
+    def test_descendants_by_identity(self) -> None:
+        proc = self.base / "proc"
+        write_proc(proc, 100, "o5-harness-rs", 1, 50)
+        write_proc(proc, 101, "python3", 100, 51)
+        write_proc(proc, 102, "aplay", 101, 52)
+        write_proc(proc, 103, "other", 1, 53)
+        self.assertEqual(sorted(descendants(str(proc), 100)), [(101, "51"), (102, "52")])
+
+    def test_command_never_touches_home_config(self) -> None:
+        self.assertNotIn("/root/o5_config.json", Harness(Paths()).command())
+        self.assertIn("/root/nomacook_o5_config.json", Harness(Paths()).command())
+
+
+def _gone(pid: int, timeout: float = 3.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.05)
+    return False
+
+
+def _kill_quietly(pid: int) -> None:
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
+
+
+class FakeDevice:
+    def __init__(self, taps: list[tuple[int, int]] | None = None, frames: int = 1000, until=None) -> None:  # noqa: ANN001
+        # frames 只是上限；需要按条件结束时给 until，免得机器忙时帧数先用完。
+        self.until = until
+        self.is_open = False
+        self.opened = 0
+        self.taps = list(taps or [])
+        self.frames = frames
+        self.shown = 0
+        self.down = False
+        self.canvases: list[RecordingCanvas] = []
+        self.events: list[str] = []
+        # 显示相关的完整顺序：open、frame（普通一帧）、black（纯黑一帧）、close。
+        self.trace: list[str] = []
+
+    def open(self) -> None:
+        self.is_open = True
+        self.opened += 1
+        self.events.append("open")
+        self.trace.append("open")
+
+    def close(self) -> None:
+        if self.is_open:
+            self.events.append("close")
+            self.trace.append("close")
+        self.is_open = False
+
+    def need_exit(self) -> bool:
+        self.frames -= 1
+        return self.frames < 0 or bool(self.until and self.until())
+
+    def read_touch(self) -> tuple[int, int, bool]:
+        # 每次按下后松开一次，才算新的一次点按。
+        if self.down:
+            self.down = False
+            return 0, 0, False
+        if self.taps and self.shown:
+            self.down = True
+            x, y = self.taps.pop(0)
+            return x, y, True
+        return 0, 0, False
+
+    def canvas(self) -> RecordingCanvas:
+        canvas = RecordingCanvas()
+        self.canvases.append(canvas)
+        return canvas
+
+    def show(self, canvas: RecordingCanvas) -> None:
+        self.shown += 1
+        black = canvas.fills == [(0, 0, 0)] and not canvas.texts
+        self.trace.append("black" if black else "frame")
+
+
+class FakeLink:
+    def __init__(self, status: dict | None) -> None:
+        self.status = status
+        self.results: queue.Queue = queue.Queue()
+        self.touched: list[tuple[str, str]] = []
+        self.started = self.stopped = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def stop(self) -> None:
+        self.stopped = True
+
+    def refresh(self) -> None:
+        pass
+
+    def snapshot(self) -> tuple[dict | None, float, float | None]:
+        return self.status, time.monotonic(), None
+
+    def touch(self, button: str, view_ref: str, op: int) -> None:
+        self.touched.append((button, view_ref))
+        self.results.put((op, {"ok": True, "accepted": True, "message": "已暂停做菜。"}))
+
+
+SESSION = {
+    "ok": True,
+    "backend_reachable": True,
+    "refresh_age_seconds": 0.1,
+    "active": True,
+    "session": {
+        "state": "in_progress",
+        "step": {"index": 1, "count": 3, "title": "准备食材", "instructions": [], "awaiting_confirmation": True},
+        "timer": None,
+        "buttons": ["pause", "confirm"],
+        "view_ref": "view-9",
+    },
+    "ended": None,
+}
+
+
+class RunnerTest(Fixture):
+    def app(self, device: FakeDevice, status: dict | None = SESSION) -> tuple[App, FakeLink]:
+        link = FakeLink(status)
+        app = App(device, self.paths, harness=Harness(self.paths), link=link, home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
+        return app, link
+
+    def test_trace_lines_redraw_only_when_speaking_changes(self) -> None:
+        app, _ = self.app(FakeDevice())
+        clock = [100.0]
+        app.clock = lambda: clock[0]
+        app.dirty = False
+        dl = "12:00:07 INFO trace: [trace] 1 dl bytes=48000 rate=24000"  # 1 秒语音
+        app._apply([dl])
+        self.assertTrue(app.dirty)  # 从在听变在说
+        self.assertTrue(app.controller.voice.speaking(100.5))
+        app._draw(clock[0])  # 屏幕上现在是「在说」
+        app._apply([dl, "12:00:07 INFO trace: [trace] 1 mic_unit rms=812", dl])
+        self.assertFalse(app.dirty)  # 仍在说：语音块不触发重画
+        app._apply(["12:00:08 INFO trace: [trace] 1 flush"])
+        self.assertTrue(app.dirty)
+        self.assertFalse(app.controller.voice.speaking(100.0))
+
+    def test_small_trace_chunks_redraw_only_when_shown_state_changes(self) -> None:
+        # 每 30ms 到一块 30ms 的语音、读日志晚 5ms：读到时上一块刚放完，但屏幕上一直是「在说」，不该每帧重画。
+        device = FakeDevice()
+        app, _ = self.app(device)
+        clock = [100.0]
+        app.clock = lambda: clock[0]
+        app._draw(clock[0])
+        before = device.shown
+        for _ in range(100):
+            clock[0] += 0.03
+            ms = int((time.time() - 0.005) * 1000)
+            app._apply([f"12:00:07 INFO trace: [trace] {ms} dl bytes=1440 rate=24000"])
+            if app.dirty:
+                app._draw(clock[0])
+        self.assertLessEqual(device.shown - before, 2)
+        self.assertTrue(app.shown_speaking)
+        # 放完后不再有语音块：下一次读日志就重画成在听，不用等定时刷新。
+        clock[0] += 1.0
+        app._apply([])
+        self.assertTrue(app.dirty)
+
+    def test_playback_ready_shows_speaking_without_trace(self) -> None:
+        app, _ = self.app(FakeDevice())
+        clock = [100.0]
+        app.clock = lambda: clock[0]
+        app.dirty = False
+        app._apply(["12:00:07 INFO o5.audio_io: 播放通道就绪: 24000 Hz"])
+        self.assertTrue(app.dirty)
+        self.assertTrue(app.controller.voice.speaking(110.0))
+
+    def test_harness_starts_before_screen_and_everything_is_released(self) -> None:
+        device = FakeDevice(frames=40)
+        app, link = self.app(device)
+        app.run()
+        info = json.loads((Path(self.paths.app_dir) / "started.json").read_text())
+        self.assertIn("--headless", info["argv"])
+        self.assertEqual(device.events, ["open", "close"])
+        self.assertTrue(link.started and link.stopped)
+        self.assertIsNone(app.harness.process)
+        self.assertFalse(Path(self.paths.busy).exists())
+        self.assertEqual(app.controller.voice.link, "ready")
+        self.assertGreater(device.shown, 0)
+
+    def test_notice_without_starting_harness(self) -> None:
+        (self.base / "binding.json").unlink()
+        device = FakeDevice(frames=20)
+        app, link = self.app(device)
+        app.run()
+        self.assertFalse((Path(self.paths.app_dir) / "started.json").exists())
+        self.assertFalse(link.started)
+        # 最后一张是退出时的纯黑帧，提示页在它前一张。
+        self.assertEqual(device.trace[-2:], ["black", "close"])
+        self.assertIn("请先在 O5 Harness 里扫码绑定", device.canvases[-2].all_text())
+        self.assertFalse(Path(self.paths.busy).exists())
+
+    def test_busy_from_other_app_is_reported_and_kept(self) -> None:
+        import contextlib
+        import io
+
+        Path(self.paths.busy).write_text("99")
+        device = FakeDevice(frames=10)
+        app, _ = self.app(device)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            app.run()
+        # 别人占着设备：不开屏（屏幕可能在它手里），只写 stderr。
+        self.assertEqual(device.opened, 0)
+        self.assertIn("设备正忙", err.getvalue())
+        self.assertEqual(Path(self.paths.busy).read_text(), "99")
+        self.assertFalse((Path(self.paths.app_dir) / "started.json").exists())
+
+    def test_touch_goes_to_bridge_with_shown_view(self) -> None:
+        device = FakeDevice(taps=[(100, 400)], frames=60)
+        app, link = self.app(device)
+        app.run()
+        self.assertEqual(link.touched, [("pause", "view-9")])
+        self.assertTrue(any("已暂停做菜。" in c.all_text() for c in device.canvases))
+
+    def test_exit_button_stops_everything(self) -> None:
+        idle = {**SESSION, "active": False, "session": None}
+        device = FakeDevice(taps=[(580, 40)], frames=10_000)
+        app, link = self.app(device, idle)
+        began = time.monotonic()
+        app.run()
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertGreater(device.frames, 0)
+        self.assertTrue(app.controller.stop)
+        self.assertIsNone(app.harness.process)
+        self.assertFalse(Path(self.paths.busy).exists())
+
+    def test_harness_crash_shows_notice_and_restarts_once(self) -> None:
+        self.mode("crash")
+        device = FakeDevice(frames=20_000)
+        app, _ = self.app(device)
+        restart = (400, 400)
+        device.until = lambda: device.opened >= 2 and app.controller.voice.link == "ready" and device.shown > 5
+
+        def tap_when_ready() -> tuple[int, int, bool]:
+            # 等「重新启动语音」真的画出来再点，每次点完松开。
+            if not app.controller.restart_used and "restart" in [b.name for b in app.controller.buttons]:
+                self.mode("normal")
+                device.down = not device.down
+                return (*restart, device.down)
+            device.down = False
+            return 0, 0, False
+
+        device.read_touch = tap_when_ready  # type: ignore[method-assign]
+        app.run()
+        self.assertTrue(app.controller.restart_used)
+        self.assertIsNone(app.controller.harness_exit)
+        # 重启时先关屏幕，等 Harness 接上摄像头后再打开。
+        self.assertEqual(device.events, ["open", "close", "open", "close"])
+        self.assertIsNone(app.harness.process)
+
+
+    def crash_then_restart(self, before_restart) -> tuple[App, FakeDevice]:  # noqa: ANN001
+        self.mode("crash")
+        device = FakeDevice(frames=20_000)
+        app, _ = self.app(device)
+        # 重启被拦下后显示提示屏，画出来就结束；真的重启了也立刻结束，交给断言判断。
+        device.until = lambda: (app.controller.notice is not None and app.dirty is False) or (
+            app.controller.restart_used and device.opened >= 2
+        )
+
+        def tap_when_ready() -> tuple[int, int, bool]:
+            if not app.controller.restart_used and "restart" in [b.name for b in app.controller.buttons]:
+                if not getattr(app, "_prepared", False):
+                    app._prepared = True  # type: ignore[attr-defined]
+                    self.mode("normal")
+                    before_restart()
+                device.down = not device.down
+                return (400, 400, device.down)
+            device.down = False
+            return 0, 0, False
+
+        device.read_touch = tap_when_ready  # type: ignore[method-assign]
+        app.run()
+        return app, device
+
+    def starts(self) -> int:
+        return (Path(self.paths.app_dir) / "starts.log").read_text().count("start")
+
+    def test_restart_checks_other_harness_again(self) -> None:
+        proc = self.base / "proc"
+        other = self.live()
+        app, device = self.crash_then_restart(lambda: write_proc(proc, other, "o5-harness-rs", 1, 100))
+        self.assertEqual(self.starts(), 1)
+        self.assertTrue(any("请先退出 O5 Harness" in c.all_text() for c in device.canvases))
+        os.kill(other, 0)  # 别人的 Harness 没被动
+        self.assertFalse(Path(self.paths.busy).exists())
+
+    def test_restart_checks_busy_is_still_ours(self) -> None:
+        app, device = self.crash_then_restart(lambda: Path(self.paths.busy).write_text("77"))
+        self.assertEqual(self.starts(), 1)
+        self.assertTrue(any("设备正忙" in c.all_text() for c in device.canvases))
+        self.assertEqual(Path(self.paths.busy).read_text(), "77")
+
+    def test_restart_checks_binding_and_config_again(self) -> None:
+        app, device = self.crash_then_restart(lambda: (self.base / "config.json").unlink())
+        self.assertEqual(self.starts(), 1)
+        self.assertTrue(any("还没有 NomaCook 语音配置" in c.all_text() for c in device.canvases))
+
+    def test_log_removed_on_exit(self) -> None:
+        device = FakeDevice(frames=40)
+        app, _ = self.app(device)
+        app.run()
+        self.assertTrue(app.follower.path == self.paths.log)
+        self.assertFalse(Path(self.paths.log).exists())
+
+    def test_each_cleanup_step_runs_even_if_one_fails(self) -> None:
+        device = FakeDevice(frames=40)
+        app, link = self.app(device)
+        real_stop = app.harness.stop
+
+        def broken_stop() -> None:
+            real_stop()
+            raise RuntimeError("synthetic")
+
+        app.harness.stop = broken_stop  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            app.run()
+        # 停 Harness 出错：不知道收没收干净，busy 和运行记录留给下次启动的恢复；其余照样收尾。
+        self.assertTrue(Path(self.paths.busy).exists())
+        self.assertTrue(Path(self.paths.owner).exists())
+        self.assertFalse(device.is_open)
+        self.assertTrue(link.stopped)
+        self.assertFalse(Path(self.paths.log).exists())
+
+    def test_device_close_failure_still_releases_busy(self) -> None:
+        device = FakeDevice(frames=40)
+
+        def broken_close() -> None:
+            raise RuntimeError("synthetic")
+
+        device.close = broken_close  # type: ignore[method-assign]
+        app, _ = self.app(device)
+        with self.assertRaises(RuntimeError):
+            app.run()
+        self.assertIsNone(app.harness.process)
+        self.assertFalse(Path(self.paths.busy).exists())
+
+
+class SignalTest(Fixture):
+    def test_sigterm_during_cleanup_finishes_cleanup(self) -> None:
+        """need_exit 先触发退出，停 Harness 的等待中再收到 SIGTERM：清理照样做完。"""
+        import signal
+        import threading
+
+        main = _load_main()
+        self.mode("stubborn")
+        device = FakeDevice(frames=30)
+        app = App(device, self.paths, harness=Harness(self.paths, term_wait=1.0), link=FakeLink(SESSION), home=Home(enabled=False),
+                  sleep=lambda _s: time.sleep(0.005))
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        main.install_signals(app)
+        real_stop = app.harness.stop
+        process: list = []
+
+        def stop() -> bool:
+            process.append(app.harness.process)
+            for delay in (0.2, 0.4):
+                threading.Timer(delay, os.kill, (os.getpid(), signal.SIGTERM)).start()
+            return real_stop()
+
+        app.harness.stop = stop  # type: ignore[method-assign]
+        app.run()
+        self.assertIsNotNone(process[0].poll())
+        self.assertFalse(Path(self.paths.busy).exists())
+        self.assertFalse(device.is_open)
+
+    def test_sigterm_while_running_exits_cleanly(self) -> None:
+        import signal
+        import threading
+
+        main = _load_main()
+        device = FakeDevice(frames=100_000)
+        app = App(device, self.paths, harness=Harness(self.paths), link=FakeLink(SESSION), home=Home(enabled=False),
+                  sleep=lambda _s: time.sleep(0.005))
+        old = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        main.install_signals(app)
+        threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGTERM)).start()
+        began = time.monotonic()
+        device.until = lambda: time.monotonic() - began > 8  # 上限，信号没起作用时测试照样结束
+        app.run()
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertIsNone(app.harness.process)
+        self.assertFalse(Path(self.paths.busy).exists())
+        self.assertFalse(device.is_open)
+
+
+def _load_main():  # noqa: ANN202
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("cam_main", ROOT / "cam_app" / "main.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class MainEntryTest(unittest.TestCase):
+    def test_main_imports_without_maixpy(self) -> None:
+        source = (ROOT / "cam_app" / "main.py").read_text(encoding="utf-8")
+        compile(source, "main.py", "exec")
+        self.assertIn("signal.SIGTERM", source)
+        self.assertNotIn("print(exc", source)
+
+    def test_app_yaml(self) -> None:
+        text = (ROOT / "cam_app" / "app.yaml").read_text(encoding="utf-8")
+        self.assertIn("id: nomacook", text)
+        self.assertIn("name: NomaCook", text)
+        self.assertIn("icon: icon.png", text)
+        icon = ROOT / "cam_app" / "icon.png"
+        self.assertTrue(icon.read_bytes().startswith(b"\x89PNG"))
+        self.assertFalse(stat.S_IMODE(icon.stat().st_mode) & 0o111)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,178 @@
+"""在电脑上把 CAM 页面渲染成 PNG，供审查布局。不需要 MaixPy。
+
+数据走和板上相同的路径：/status 样例 + Harness 日志样例 → Controller → 绘制。
+需要 Pillow 和思源黑体 SourceHanSansCN-Regular.otf（板上自带，电脑上用 --font 指定）。
+
+    python scripts/render_cam_pages.py --font /path/SourceHanSansCN-Regular.otf --out docs/cam-page
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "cam_app"))
+
+from nomacook_page.canvas import PillowCanvas  # noqa: E402
+from nomacook_page.controller import Controller  # noqa: E402
+from nomacook_page.logs import parse_line  # noqa: E402
+from nomacook_page.screens import draw  # noqa: E402
+
+NOW = 1000.0
+
+STEP = {
+    "index": 2,
+    "count": 5,
+    "title": "炒鸡蛋并盛出",
+    "instructions": ["把鸡蛋炒成块后盛入备用盘。"],
+    "completion_prompt": "鸡蛋凝固成块就可以盛出。",
+    "awaiting_confirmation": True,
+}
+SESSION = {
+    "state": "in_progress",
+    "backend_status": "cooking",
+    "dish_name": None,
+    "dish_id": "tomato_egg",
+    "step": STEP,
+    "timer": None,
+    "buttons": ["pause", "confirm"],
+    "view_ref": "view-sample",
+}
+STATUS = {
+    "ok": True,
+    "backend_reachable": True,
+    "refresh_age_seconds": 0.4,
+    "active": True,
+    "session": SESSION,
+    "ended": None,
+}
+READY = [
+    "10:00:01 INFO o5.session: 连接 wss://example.invalid/v1/realtime（mode=omni, protocol=5）",
+    "10:00:03 INFO o5.session: session.created: id=sample",
+    "10:00:03 INFO o5.session: state -> Ready (会话就绪)",
+]
+
+
+# 计时中和时间到两页正好排满三行的长句（第 9 轮审查的复现句子）。
+LONG_TURN = (
+    "10:00:09 INFO o5.main: [口播回合] 好的，番茄炒软出汁就差不多了。这期间别让它粘锅，火别太大，"
+    "等番茄炒软了再把刚才盛出来的鸡蛋倒回去翻炒均匀。"
+)
+
+
+def _seconds(line: str) -> int:
+    hours, minutes, seconds = (int(part) for part in line.split()[0].split(":"))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def status(**changes: object) -> dict:
+    value = copy.deepcopy(STATUS)
+    session = value["session"]
+    for key, item in changes.items():
+        if key == "step":
+            session["step"].update(item)  # type: ignore[arg-type]
+        elif key in session:
+            session[key] = item
+        else:
+            value[key] = item
+    return value
+
+
+def controller(value: dict | None, log: list[str] = READY, **extra: object) -> Controller:
+    c = Controller(NOW - 60)
+    # 日志里每行相隔的秒数按行首时间算，最后一行在 NOW - 0.5 读到。
+    stamps = [_seconds(line) for line in log]
+    for line, stamp in zip(log, stamps):
+        event = parse_line(line)
+        if event is not None:
+            c.voice.apply(event, NOW - 0.5 - (stamps[-1] - stamp))
+    c.update_status(value, NOW, None)
+    for key, item in extra.items():
+        setattr(c, key, item)
+    return c
+
+
+def samples() -> dict[str, Controller]:
+    timer = {"status": "scheduled", "remaining_seconds": 150, "elapsed": False, "for_current_step": True}
+    elapsed = {**timer, "remaining_seconds": 0, "elapsed": True}
+    third = {"index": 3, "title": "炒番茄", "completion_prompt": "看看番茄软了没有。"}
+    # 预装 Harness 的日志顺序：播放通道就绪（开始出声）→ 一句话收齐后才写口播回合。
+    playback = ["10:00:05 INFO o5.audio_io: 播放通道就绪: 24000 Hz"]
+    speaking = READY + playback + ["10:00:09 INFO o5.main: [口播回合] 好的，鸡蛋已经盛出来了。下一步炒番茄，先把番茄切块。"]
+    long_turn = READY + playback + [
+        "10:00:09 INFO o5.main: [口播回合] 好的，鸡蛋已经盛出来了，放在旁边的盘子里备用。下一步是炒番茄，"
+        "先把两个番茄切成小块，锅里留一点底油，中火把番茄炒到出汁，再把鸡蛋倒回去一起翻炒，最后加一小勺盐和一点点糖。"
+    ]
+    timer_turn = READY + ["10:00:09 INFO o5.main: [口播回合] 计时开始了，两分半。番茄炒软出汁就差不多了，这期间别让它粘锅。"]
+    return {
+        "1-placement": controller(status(state="not_started", buttons=[], backend_status="ready")),
+        "2-main": controller(status()),
+        "2-main-speaking": controller(status(), speaking),
+        "2-main-speaking-long": controller(status(), long_turn),
+        "2-main-paused": controller(status(state="paused", buttons=["resume"], backend_status="paused")),
+        "2-main-touch-failed": controller(
+            status(),
+            toast=("这次确认步骤没有提交，做菜状态已经变了。我已重新读取，现在是第3步。", False, NOW + 5),
+        ),
+        "3-timer": controller(status(timer=timer, step=third)),
+        "3-timer-subtitle": controller(status(timer=timer, step=third), timer_turn),
+        "4-timeup": controller(status(timer=elapsed, step=third)),
+        "3-timer-subtitle-long": controller(status(timer=timer, step=third), READY + [LONG_TURN]),
+        "4-timeup-subtitle-long": controller(status(timer=elapsed, step=third), READY + [LONG_TURN]),
+        "4-timeup-subtitle": controller(
+            status(timer=elapsed, step=third),
+            READY + ["10:00:09 INFO o5.main: [口播回合] 时间到了。看看番茄是不是已经软了、出汁了，好了就告诉我。"],
+        ),
+        "5-idle": controller({**STATUS, "active": False, "session": None}),
+        "6-done": controller(
+            {**STATUS, "active": False, "session": None, "ended": {"state": "completed", "stage_count": 5}}
+        ),
+        "6-done-stopped": controller(
+            {**STATUS, "active": False, "session": None, "ended": {"state": "stopped", "stage_count": 5}}
+        ),
+        "7-offline": controller(status(backend_reachable=False, refresh_age_seconds=12, step=third)),
+        "8-notice-harness-running": controller(
+            None, [], notice=("请先退出 O5 Harness", "首页的 O5 Harness 正在运行，两个不能同时开。")
+        ),
+        "9-harness-exited": controller(status(), harness_exit=1),
+    }
+
+
+def icon(font: str, path: Path) -> None:
+    from PIL import Image, ImageDraw
+
+    del font
+    size = 110
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(image)
+    pen.rounded_rectangle((0, 0, size - 1, size - 1), radius=32, fill=(224, 122, 95, 255))
+    pen.pieslice((22, 26, 88, 92), 0, 180, fill=(255, 255, 255, 255))
+    pen.rounded_rectangle((18, 55, 92, 63), radius=4, fill=(255, 255, 255, 255))
+    for x, top in ((40, 26), (55, 20), (70, 26)):
+        pen.rounded_rectangle((x - 3, top, x + 3, top + 18), radius=3, fill=(255, 255, 255, 255))
+    image.save(path, optimize=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--font", required=True, help="SourceHanSansCN-Regular.otf 的路径")
+    parser.add_argument("--out", default=str(ROOT / "docs" / "cam-page"))
+    parser.add_argument("--icon", help="同时生成应用图标到这个路径")
+    args = parser.parse_args()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    for name, c in samples().items():
+        canvas = PillowCanvas(args.font)
+        page = c.page(NOW)
+        draw(canvas, page)
+        canvas.save(str(out / f"{name}.png"))
+        print(f"{name}.png  {page.screen}")
+    if args.icon:
+        icon(args.font, Path(args.icon))
+
+
+if __name__ == "__main__":
+    main()

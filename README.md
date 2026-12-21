@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-已实现主机可测试的第一阶段 Bridge，以及设备登记、绑定和 HTTP 在线上报。仓库没有 MAP API Key、设备令牌、Wi-Fi 信息、原始音视频或运行数据库。当前证据来自主机测试，不代表真实 PineaCAM、MAP、Backend 部署或完整做菜验收已经完成。
+已实现主机可测试的第一阶段 Bridge，设备登记、绑定和 HTTP 在线上报，以及 CAM 专属页面（`cam_app/`，见下文）。仓库没有 MAP API Key、设备令牌、Wi-Fi 信息、原始音视频或运行数据库。当前证据来自主机测试，不代表真实 PineaCAM、MAP、Backend 部署或完整做菜验收已经完成。
 
 ## CPM Harness 工具清单
 
@@ -62,10 +62,12 @@ python3 -m venv .venv
 python -m pip install -e '.[dev]'
 pytest -q
 python -m unittest discover -s tests -v
-ruff check cam_bridge tests scripts
-python -m compileall -q cam_bridge tests scripts
+ruff check cam_bridge cam_app tests scripts
+python -m compileall -q cam_bridge cam_app tests scripts
 git diff --check
 ```
+
+页面渲染测试需要思源黑体。电脑上没有时用 `NOMACOOK_FONT=/path/SourceHanSansCN-Regular.otf` 指定，没有指定会跳过这一项。
 
 假 Backend 的返回结构来自 `tests/fixtures/backend_ea98a3d.json`，由 Backend `ea98a3d` 的真实 handler 抓取后脱敏。
 
@@ -185,6 +187,134 @@ Bridge 启动后立即上报一次，之后每 15 秒一次。日志只在状态
 每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。这个时限不覆盖 DNS 解析和响应头逐字节缓慢到达。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不使用系统代理，也不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
 
 Bridge 不调用 `/api/ai/v1`、MAP 图像 API 或 NomaCook LiveKit，不启动 AI Worker，也不复制 Backend 状态机。`report_observation` 固定使用 `source_type=vision` 和 `availability=available`，每个会话和生成号使用独立的 `stream_id`，序号从 1 开始，在 Backend 接受后递增。结果未知时换新的 `stream_id`，不重试旧观察。
+
+## 屏幕状态接口
+
+Bridge 在同一个本机服务上为 CAM 页面提供两个接口，只监听 127.0.0.1。
+
+### `GET /status`
+
+Bridge 后台定时向 Backend 拉取上下文，用的是 `get_cooking_context` 已在用的 `cooking-session-assignments/current` 和 `control-snapshot`，不新增 Backend 接口。有进行中的会话时每 2 秒一次，没有时每 15 秒一次；语音动作和屏幕按钮之后立刻再拉一次。`/status` 只读内存，不会等 Backend。拉取不消耗模型的“刚才动作结果未知”提示，也不让模型手里的 `context_ref` 失效。
+
+| 字段 | 说明 |
+|---|---|
+| `backend_reachable` | 最近一次拉取是否成功。启动后还没拉过时为 `null`。网络失败不报错，只把它标成 `false`，其余字段保留上一次成功的内容 |
+| `last_refresh_at`、`refresh_age_seconds` | 最后一次成功拉取的时间（UTC）和距今秒数 |
+| `poll_seconds` | 当前拉取间隔，2 或 15 |
+| `active` | 是否有进行中的会话 |
+| `session` | 没有会话时为 `null`，否则见下表 |
+| `ended` | 会话刚结束（30 分钟内）时为 `{"state", "dish_id", "stage_count", "ended_at"}`，`state` 是 `completed`（做完）、`stopped`（被结束）或 `ended`（读不到最后状态） |
+
+`session` 的内容：
+
+| 字段 | 说明 |
+|---|---|
+| `state` | `not_started`（Backend `bound_not_ready`、`calibrating`、`ready`）、`in_progress`（`cooking` 和各种 `waiting_*`）、`paused`、`completed`、`stopped`（`forced_stopped`） |
+| `backend_status` | Backend 原始状态 |
+| `dish_name`、`dish_id` | Backend 快照只有菜谱编号，没有菜名，所以 `dish_name` 目前总是 `null` |
+| `step` | `index`、`count`、`title`、`instructions`、`completion_prompt`、`awaiting_confirmation` |
+| `timer` | 没有进行中或已到点的计时时为 `null`；否则为 `status`（`scheduled` 或 `elapsed`）、`due_at`、`remaining_seconds`（按板上时间计算，到点后为 0）、`elapsed`、`for_current_step` |
+| `buttons` | 屏幕可以显示的按钮：进行中为 `pause`、`confirm`，暂停时为 `resume`，其他状态为空。能否执行仍由 Backend 决定 |
+| `view_ref` | 这一份状态的引用。状态没变时保持不变，触摸时原样传回 |
+
+不含设备令牌、设备 ID、会话 ID、用户信息、计划引用或媒体端点。
+
+### `POST /touch/<button>`
+
+`button` 只能是 `pause`、`resume`、`confirm`（这一步好了），请求体为 `{"view_ref": "<屏幕显示的那份 /status 里的 view_ref>"}`。
+
+- 和语音工具走同一条提交路径：同样带会话代数、全部版本字段、焦点和步骤版本，新的 `request_id`，`confirm` 的 `confirmation` 为 `explicit`。每次点按生成新的 `input_turn_ref`，以 `touch-` 开头。
+- 提交的是屏幕显示的那份状态，不是点按时 Bridge 刚拉到的新状态。冲突恢复规则和语音相同：只是计时到点等控制版本变化时重新提交一次（新的 `touch-` 话轮）；步骤已经被语音或手机确认过、会话在手机上继续过时不提交，如实返回原因。
+- `view_ref` 不认识（过旧或会话已结束）时不提交，返回 `VIEW_STALE`。上一次点按还在提交时返回 `TOUCH_BUSY`。
+- 屏幕显示的会话或会话代数已经不是 Bridge 最近从 Backend 读到的（语音或后台拉取已经看到手机上继续过、换了会话）时，不发给 Backend，返回 `GENERATION_STALE`（同一会话）或 `VIEW_STALE`（换了会话），也不改动语音手里的引用。核对和登记在同一把锁里完成。Bridge 记着最近读到的会话和代数：同一会话里代数只增不减，并发时晚到的旧代数读数不会把记录拉回去、也不会清掉语音的新引用；换了会话按开始读取的先后判断。读到「没有会话」和动作回执也按请求发起的先后登记，晚到的旧结果只保留它自己的引用，不覆盖当前会话。
+- 成功返回 `{"ok": true, "accepted": true, "action", "replayed", "message"}`；失败返回 `{"ok": false, "error_code", "retryable", "message"}`，`message` 是给屏幕显示的一句话。结果未知时返回 `ACTION_RESULT_UNKNOWN`，不说成功。
+
+## CAM 专属页面
+
+`cam_app/` 是松果 CAM 首页应用 NomaCook：屏幕显示当前步骤、计时、CAM 在说什么、在听还是在说和连接状态，可以点「暂停 / 继续」「这一步好了」「退出」。语音、看画面、回声消除和调用做菜工具仍由预装 O5 Harness 负责，它以无界面模式运行：
+
+```text
+cd /maixapp/modelbest/current/apps/map_omni_cam2
+./o5-harness-rs --headless --config /root/nomacook_o5_config.json --log-file /tmp/nomacook_o5.log
+```
+
+应用做的事：
+
+1. 打开时检查：已有 `o5-harness-rs` 在运行时提示「请先退出 O5 Harness」并退出，不结束它；`/root/.config/modelbest/binding.json` 不存在时提示「请先在 O5 Harness 里扫码绑定」（只检查是否存在，不读内容）；没有 `/root/nomacook_o5_config.json` 时提示先生成配置。因别的应用占着设备而不启动时（已有 Harness 在运行、busy 是别人的、已有 NomaCook 实例）**不开屏**：屏幕可能正被它用着，开屏会和它抢显示。这时只往 stderr 写一行（`last_run.log` 能看到）后正常退出。屏幕或触摸打不开时同样写一行后照常收尾退出，不以未处理异常结束。
+2. 拿运行锁 `/root/nomacook_cam.lock`（锁被占说明已有 NomaCook 在运行，提示后退出，什么都不动；锁文件本身出错提示「无法取得运行锁」），收拾上一次被强杀留下的东西（见下面的「启动恢复」），再写 `/root/nomacook_cam_owner.json`（运行记录），然后写 `/maixapp/modelbest/run/busy`（本进程号）。已有别的标记时提示设备正忙，不删除它。
+3. 从首页打开时先脱离首页服务（见下面的「首页」），再清空 `/tmp/nomacook_o5.log`（权限 600），在程序目录以子进程启动无界面 Harness（新会话，进程组号就是它的进程号），标准输出丢弃。等日志出现摄像头启动或会话就绪（最多 12 秒）后再打开屏幕和触摸：真机验证过的是 Harness 先运行、屏幕程序后打开，Harness 的旧版源码记录过屏幕先占用时摄像头初始化失败。
+4. 每 0.7 秒读一次 `/status`，跟随 Harness 日志，每 0.5 秒重画一次，有变化时立即重画；网络请求都在后台线程，触摸不会卡住。
+5. 退出（点两次「退出」、首页让应用退出、收到 SIGTERM 或 SIGINT）：信号只设退出标记，由主循环收尾，清理途中再收到信号也不会打断。从要退出的那一帧起不再画任何东西；信号在画一帧的途中到达时，这一帧不上屏。顺序是：先往屏幕推一帧纯黑，立刻关屏幕和触摸（照开源拍学机：点退出后 UI 先停、显示先放，再停会话和摄像头；否则收 Harness 的几秒里屏幕停在最后一帧，关屏时就像闪了一下待机屏）；停后台连接；SIGTERM Harness，5 秒后仍在再 SIGKILL，再结束它留下的进程并核实都退出了；删除这次的 Harness 日志（只删本次建的那个文件，同名的新文件不动）；最后才归还 busy（只删内容是自己进程号的），busy 确实已经不在了才删除本实例写的运行记录；放开运行锁；本次杀过首页的，最后发后台命令在 NomaCook 退出后再拉起首页。这几项各自执行，前一项出错不影响后面。还有进程没退出、停的时候出错、或 busy 没删掉时，不删运行记录，交给下次打开时的启动恢复。例外：运行中 Harness 已经没收干净、屏幕上正提示「后台还有语音程序没退出」时，退出不先黑屏，提示留到收尾结束才关屏；刚发现没收干净、提示还没画出来就要退出时，先补画一次提示再停 Harness。MaixCAM2 的 `Display.close()` 只删显示通道（MaixCDK `maix_display_maixcam2.hpp` 的 `DisplayAx::close`），不关 VO 和背光，所以先推黑帧，关屏后留下的是黑屏。
+6. Harness 意外退出时，先清掉它留下的进程，再在屏幕上提示，允许重启一次。重启前再停一次、并和第一次打开一样重新检查（别的 Harness、绑定、配置，busy 仍是自己的），不通过就显示原因并退出，别人的进程和标记不动。它留下的进程清不掉时屏幕如实说「后台还有语音程序没退出，不能重启」，没有重启按钮，只能退出；屏幕和触摸照样关闭。
+
+**进程归属**：运行中每秒记下 Harness 的子孙进程和启动时间。Linux 上用 `waitid(WNOWAIT)` 发现 Harness 退出但先不回收，它的进程号在清理完之前不会被复用；清理对象是它的进程组和记下的进程，只杀启动时间仍然一致的。根进程号已被别的程序占用时，不按进程组或子进程去找。跟踪到的进程（进程号、启动时间、命令行）和清理后仍在的进程都写进运行记录，供下次启动时核实；已确认退出的（例如打断后重建的 aplay）随即从记录里拿掉，记录只留活着的。
+
+Harness 经 `nomacook_page/launch.py` 启动：这个小程序设好 `PR_SET_PDEATHSIG`（本应用被强杀时内核给 Harness 发 SIGTERM），核对父进程仍是本应用，再 `exec` 成 Harness，进程号不变。之所以不用 `preexec_fn`：本应用有后台线程，fork 之后在子进程里跑 Python 代码可能死锁。`prctl` 失败时照样启动，强杀后的残留由启动恢复收拾；父进程已经不在就不启动。
+
+**首页**：首页（`launcher.service`，Type=simple、Restart=no）拉起的应用在它的 cgroup 里。Harness 1.1.13 启动时会自己逃逸（只移它自己到根 cgroup、setsid、`pkill -9 -f launcher_daemon`），首页主进程被杀后 systemd 清理整个 cgroup，NomaCook 留在里面就会被一起杀掉（板上实测：黑屏、首页不回来）。所以启动 Harness 之前，NomaCook 照预装外壳的做法先检查 `/proc/self/cgroup`：含 `launcher.service` 时把自己的进程号写进 `/sys/fs/cgroup/cgroup.procs`，核实已经移出，`setsid`（失败忽略），再 `pkill -9 -f launcher_daemon`（必须 -9：daemon 处理 TERM 时会先杀它启动的应用）。只有写入后复读 `/proc/self/cgroup` 成功、每行都是「数字层级:控制器:绝对路径」、且确认已不含 `launcher.service` 才杀首页；第一次就读不了、写入失败、复读失败或内容解析不了，都不杀首页、不启动 Harness，提示「NomaCook 没能脱离首页」后退出。Harness 继承根 cgroup，它自己的逃逸检查会跳过。无界面的 Harness 退出时不会恢复首页，所以只有本实例这次真的杀过首页，退出的最后一步（屏幕和触摸已关、Harness 和辅助进程已收完）才发一条脱离本进程的后台命令：`sh -c` 在新会话里等 NomaCook 进程退出（最多约 20 秒；到时还在就放弃这次拉首页），再等 2 秒，然后 `systemctl start launcher.service`；NomaCook 发完立即退出。板上实测：NomaCook 还占着 `/dev/ax*`、`/dev/fb*` 时拉起首页，首页显示初始化失败退出，约 30 秒后才带着「App launcher error」回来。因已有实例、设备被占用等原因没走到这一步就退出的不拉首页：首页可能是别的前台应用让它停下的。
+
+NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首页打开。恢复办法：重启板子（最简单，能清掉一切）；或者 SSH 登录后 `systemctl start launcher.service`，再打开 NomaCook，由下面的启动恢复收拾残留。启动恢复不依赖首页，也不会去拉首页。
+
+**启动恢复**：原则是证据不足就不杀、不删，提示「请重启板子」后安全退出。本应用被强杀（SIGKILL）时来不及收尾，busy、日志、Harness（不理 SIGTERM 时）和它的辅助进程可能留下。拿到运行锁后（锁一直持有到退出，两个实例的检查、清理、写记录、写 busy、启动 Harness 不会交错），按运行记录 `/root/nomacook_cam_owner.json` 核实。记录权限 600、只属于 NomaCook，内容是开机编号、页面进程号和启动时间、写进 busy 的内容、日志 inode，以及 Harness 和平时跟踪到的辅助进程（进程号、启动时间、命令行）。只在两种情况下自动恢复：
+
+1. 记录的开机编号和当前 `/proc/sys/kernel/random/boot_id` 都读得到且不同：上次开机留下的，旧进程必然已死。不发任何信号，只删内容与记录一致的 busy、inode 一致的日志和记录。
+2. 同一次开机（两边都读得到且相同）：记录里每个还活着的进程都按进程号、启动时间、命令行逐一核实，命令行不能含 `/root/o5_config.json`，Harness 的命令行还要带 NomaCook 专用配置；旧 Harness 的会话或进程组里不能有记录之外的活进程（组长已死只剩辅助进程、组号被别的程序复用，都算核实不了）。只给核实过的进程发 SIGTERM，5 秒后仍在再 SIGKILL，核实都退出了，再删 busy、日志和记录。
+
+其他情况一律不动手：开机编号缺失、记录读不了、核实不了、收不掉，提示「上次没有正常退出，请重启板子」；没有记录却有 busy、busy 与记录里的页面进程号对不上、这个进程号现在有进程在用（同次开机被复用，或下次开机被首页 O5 等用上），提示「设备正忙」。日志 inode 不明的不删。首页 O5 用的是 `/root/o5_config.json`，不会被当成 NomaCook 的残留。记录和锁不放在 busy 旁边：`/maixapp/modelbest/` 由 OTA 管理，那里只写 busy。
+
+字幕来自 Harness 日志里每一轮的口播文字，只显示在屏幕上，页面不另存、不打印、不写日志。只认 `o5.main` 模块、消息以 `[口播回合]` 开头的行；用户语音（`[ASR …]`）、测试通道和工具结果里即使出现同样的标记也不显示。Harness 自己的日志 `/tmp/nomacook_o5.log` 里有这些文字，打开应用时清空，退出时删除。
+
+### 状态到屏幕
+
+| 条件（按顺序） | 屏幕 |
+|---|---|
+| 打开时检查不通过（屏幕归自己时） | 提示屏，只有「退出」，1 分钟后自动退出。别的应用占着设备时不开屏，只写 stderr |
+| Harness 意外退出 | 提示屏，「重新启动语音」只能用一次 |
+| 连不上本机 Bridge 超过 3 秒；Bridge 连不上 Backend 且上次成功已超过 5 秒；语音连上过之后又在重连 | 7 断网 |
+| 没有会话，30 分钟内刚结束 | 6 做完（做完 / 已结束两种） |
+| 没有会话 | 5 待机。三个状态点：联网（Backend 可达）、扫码绑定、语音就绪 |
+| 会话还没在手机上开始 | 1 摆放确认。摄像头由 Harness 使用，页面拿不到画面，只画摆放范围的示意 |
+| 会话做完或被结束 | 6 做完 |
+| 当前步骤的计时已到点 | 4 时间到 |
+| 当前步骤的计时进行中 | 3 计时中，倒计时在两次拉取之间按本机时钟走 |
+| 其他（含暂停） | 2 做菜中。暂停时只有「继续」 |
+
+**字幕**：做菜、计时、时间到三屏有独立的字幕区，30px、最多 3 行，长句保留开头、末行截断加省略号，行首不放标点。三屏字幕区都从 y=216 起：思源黑体 30px 的字形在行顶下 9–40px，三行时最后一行下沿在 y=336，离按钮触摸区（按钮 y=356，热区向上多收 8px）还有 12px，点字幕不会点到「这一步好了」；计时数字和「时间到」标题相应上移。CAM 最近说的那句一直保留，直到下一句出现，或说完后 20 秒没有新内容再用 2 秒淡出；打断不清字幕。换了步骤之后，换步骤前 2 秒以前说的话不再显示，把位置让给新步骤的说明（留 2 秒是因为确认步骤的那句可能比屏幕读到新步骤早一点到）；同一步里照常保留。有字幕时，做菜屏的步骤说明让位（标题和「在说 / 在听」一行保留），字幕淡出后说明回来；计时屏的数字从 132px 缩到 88px。按钮结果提示（成功 4 秒，失败 7 秒）出现时占用同一块大字区，结束后字幕回来。
+
+状态一行的优先级：在说 > 正在调用工具 > 语音启动中 > 已暂停 > 在听提示（字幕不再占这一行）。
+
+**预装版的限制**：预装 Harness 只在一句话的文字收齐后才写 `[口播回合]`，服务器下发约为实时的 1.5 倍，所以字幕要等这句话收齐才出现，这时 CAM 往往已经说了一大半（上板日志里，播放通道就绪后约 15 秒才出现口播回合）。屏幕只能尽早显示「在说」，字幕本身没法提前。
+
+**在说/在听**：预装 Harness 没有「开始说」「说完」的日志，声卡状态也不能用，按这几种日志估算：
+- `播放通道就绪: <采样率> Hz`（aplay 新建或重建后第一次出声，常在启动后第一句、打断后下一句的开头）：立刻显示在说，一直到这一句的口播回合到来，最多 30 秒；
+- `[口播回合] <文字>`：立刻显示在说。估算这句话的总时长（每秒 4.5 个字，逗号停 0.15 秒、句号停 0.35 秒，最短 1.5 秒、最长 50 秒）。知道开始出声的时间就在「开始 + 总时长」结束；不知道（同一条播放通道上的后续几句）就按下发比例估计还剩总时长的 1/3。至少再显示 1.5 秒；
+- `[打断]`、`打断：…`：立刻回到在听。
+启动 Harness 时设了调试开关 `PAXUEJI_TRACE=1`。支持它的 Harness 会给每块语音写 `[trace] <unix 毫秒> dl bytes=<n> rate=<hz>`，打断时写 `[trace] <unix 毫秒> flush`。见到这两种行后，改按实际收到的语音时长判断：从第一块到达时起累加（16 位单声道，时长 = bytes / 2 / rate，用行里的时间戳校正读取延迟），flush 或打断时截断，上面的估算停用。其余 trace 行（`mic_unit` 等）忽略。语音块整批处理完，再和上一张实际上屏的在说/在听比较，不同才重画，每秒几十块小语音块不会每帧重画。预装 1.1.13 里查不到这个开关，没有 trace 行时就用上面的估算，不报错；日志清理规则不变。日志行格式和文案对照拍学机源码（预装 Harness 的旧版），1.1.13 的写法以真机为准，解析规则见 `cam_app/nomacook_page/logs.py`。用户语音的识别文字（`[ASR …]`）不显示，也不解析。
+
+**按钮**：点下立即显示「提交中…」，同一时间只提交一个；结果回来后显示 Bridge 给的一句话。每次点按有页面内部编号，只结算正在等的那一笔；语音重启或等待超时（16 秒）后才回来的旧结果直接丢弃，不会盖过新一笔的结果。超时由结算和画屏共用同一个截止时间判断，到点就提示「没有等到结果，不确定有没有生效，请看手机上的步骤」，按钮恢复可点。做菜进行中误触「退出」会停掉语音，所以要 3 秒内再点一次。
+
+### 安装
+
+以下在板上用 root 运行，`/opt/nomacook-src` 是本仓库在板上的位置。先在首页退出 O5 Harness。
+
+```bash
+cd /opt/nomacook-src
+python3 scripts/make_harness_config.py           # 生成 /root/nomacook_o5_config.json，不改 /root/o5_config.json
+python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook/ 并刷新首页
+```
+
+- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 8 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
+- `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
+- 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
+- 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。
+
+### 电脑上预览
+
+```bash
+python scripts/render_cam_pages.py --font /path/SourceHanSansCN-Regular.otf --out docs/cam-page
+```
+
+用和板上相同的状态和日志路径渲染所有屏幕，结果在 [`docs/cam-page/`](docs/cam-page/)。板上用 MaixPy 的 `image` 绘制，字体是 `/maixapp/share/font/SourceHanSansCN-Regular.otf`，粗体用错开 1 像素重画模拟，细节会和 PNG 略有不同。
 
 ## 板端步骤（待负责人批准的测试环境）
 
