@@ -2,11 +2,12 @@
 
 状态到屏幕：
 - 开不了（O5 Harness 在运行、没扫码绑定、没配置）→ 提示屏，只能退出；
-- Harness 意外退出 → 提示屏，允许重启一次；
+- Harness 意外退出 → 自动重启一次；再退出 → 提示屏，用户可以手动重启一次；再退出 → 只能退出；
 - 连不上本机 Bridge 超过 3 秒、Bridge 连不上 Backend、或语音连接断开后在重连 → 断网屏；
 - 没有进行中的会话：30 分钟内刚做完 → 做完屏，否则 → 待机屏；
 - 会话还没在手机上开始 → 摆放确认屏；做完或被结束 → 做完屏；
-- 当前步骤的计时已到点 → 时间到屏；计时进行中 → 计时屏；其余（含暂停）→ 做菜中屏。
+- 当前步骤的计时已到点 → 时间到屏（本机倒数到零就算，不等 Backend 标记）；计时进行中 → 计时屏；
+  其余（含暂停）→ 做菜中屏。时间到只是提醒，步骤仍要用户确认。
 
 收起 / 展开：每次打开都是展开的。只有做菜中、计时两屏能收起；开始计时自动展开一次（之后可以再收起），
 有触摸结果时也展开。时间到、断网、摆放确认、待机、做完和提示屏不管收没收起都整屏显示。
@@ -31,6 +32,11 @@ READ_TOOLS = {"get_cooking_context"}
 # 换步骤之前就到的字幕在新步骤里不再显示，不让上一步的话盖在新步骤上。
 # 留 2 秒余量：确认步骤的那句口播可能比屏幕读到新步骤早一点点到。
 STEP_GRACE = 2.0
+# 这 2 秒里到的那句：换步前就被打断的立刻让开，没打断的说完再留 3 秒。
+STEP_LINGER = 3.0
+# 刚到点时整屏闪这么久，之后静止。
+FLASH_SECONDS = 10.0
+FLASH_HALF = 0.5
 _UNSET = object()
 
 
@@ -52,6 +58,8 @@ class Controller:
         self.harness_exit: int | None = None
         # Harness 退出后它留下的进程是否都收干净了。没收干净时不能重启。
         self.harness_clean = True
+        # 每次打开最多自动重启一次、手动重启一次，分开计。手动用过之后不再自动。
+        self.auto_restart_used = False
         self.restart_used = False
         self.toast: tuple[str, bool, float] | None = None
         # 正在等结果的那一笔：按钮名给屏幕显示，编号用来认领结果。
@@ -67,6 +75,7 @@ class Controller:
         self.step_since = float("-inf")
         self.collapsed = False
         self._screen = ""
+        self._timeup_since = 0.0
         self._dismissed: object = None  # 点过「收起」的那条按钮结果：不再把页面顶开
 
     # 输入
@@ -86,10 +95,24 @@ class Controller:
         self.harness_clean = clean
         self.pending = ""
 
-    def harness_restarted(self) -> None:
+    def harness_restarted(self, auto: bool = False) -> None:
         self.harness_exit = None
-        self.restart_used = True
+        if auto:
+            self.auto_restart_used = True
+        else:
+            self.restart_used = True
         self.voice = Voice()
+
+    def _can_auto_restart(self) -> bool:
+        return self.harness_exit is not None and self.harness_clean and not (self.auto_restart_used or self.restart_used)
+
+    def _online(self) -> bool:
+        return self.bridge_failed_since is None and (self.status or {}).get("backend_reachable") is True
+
+    def auto_restart_due(self, now: float) -> bool:
+        """现在该不该自动重启。断网时等网络恢复，免得白白用掉唯一一次；用户正在点退出时不重启。"""
+        leaving = self.stop or self.notice is not None or now < self.exit_armed_until
+        return self._can_auto_restart() and self._online() and not leaving
 
     def _expire(self, now: float) -> None:
         """等结果超过 PENDING_LIMIT：结算和画屏用同一个截止时间，超时就明说结果未知。"""
@@ -157,6 +180,11 @@ class Controller:
         page = self._page(now)
         if page.screen == "timer" and self._screen != "timer":
             self.collapsed = False  # 开始计时：收起着也弹出来
+        if page.screen == "timeup":
+            if self._screen != "timeup":
+                self._timeup_since = now
+            shown = now - self._timeup_since
+            page.flash = shown < FLASH_SECONDS and int(shown / FLASH_HALF) % 2 == 0
         self._screen = page.screen
         page.collapsed = self.collapsed and not self._popped()  # 哪些屏能收起由 screens.draw 决定
         return page
@@ -175,10 +203,16 @@ class Controller:
                 detail = "后台还有语音程序没退出，不能重启。请退出 NomaCook，等一会儿再打开；还不行就重启设备。"
                 buttons = []
             elif self.restart_used:
-                detail = "已经重启过一次。请退出后重新打开 NomaCook，或在手机上继续。"
+                detail = "已经重启过。请退出后重新打开 NomaCook，或在手机上继续。"
                 buttons: list[str] = []
+            elif self.auto_restart_used:
+                detail = "已经自动重启过一次，又停了。可以再手动重启一次，或在手机上继续。"
+                buttons = ["restart"]
+            elif self._online():
+                detail = "正在自动重启，请稍等。也可以在手机上继续。"
+                buttons = []
             else:
-                detail = "可能是网络断开或程序出错。可以重启一次，或在手机上继续。"
+                detail = "网络恢复后会自动重启一次。也可以现在手动重启，或在手机上继续。"
                 buttons = ["restart"]
             return Page("notice", heading="语音助手停了", detail=detail, buttons=buttons, pending=self.pending)
         session = self._session()
@@ -187,8 +221,8 @@ class Controller:
         base.line, base.pending, base.exit_armed = line, self.pending, armed
         base.status = line if line is None or line.kind != "toast" else self._status(now, session)
         base.subtitle, base.subtitle_alpha = self.voice.caption(now)
-        if base.subtitle and self.voice.subtitle_at < self.step_since - STEP_GRACE:
-            base.subtitle, base.subtitle_alpha = "", 0.0  # 上一步的话，不遮新步骤的说明
+        if base.subtitle and self._stale_subtitle(now):
+            base.subtitle, base.subtitle_alpha = "", 0.0  # 上一步的话，不留在新步骤上
         base.speaking = self.voice.speaking(now)
         offline = self._offline(now)
         if offline is not None:
@@ -221,16 +255,27 @@ class Controller:
             return base
         timer = session.get("timer")
         if isinstance(timer, dict) and timer.get("for_current_step"):
-            if timer.get("elapsed"):
+            remaining = timer.get("remaining_seconds")
+            left = remaining - (now - self.fetched_at) if isinstance(remaining, int) else None
+            # 本机倒数到零就提醒：Backend 每 5 秒才扫一次到点，再加上拉取间隔，等它标记会停在 00:00。
+            if timer.get("elapsed") or (left is not None and left <= 0):
                 base.screen = "timeup"
                 return base
-            remaining = timer.get("remaining_seconds")
-            if isinstance(remaining, int):
+            if left is not None:
                 base.screen = "timer"
-                base.timer = clock_text(remaining - (now - self.fetched_at))
+                base.timer = clock_text(left)
                 return base
         base.screen = "main"
         return base
+
+    def _stale_subtitle(self, now: float) -> bool:
+        """这句是不是换步骤之前说的、该让开了。"""
+        voice = self.voice
+        if voice.subtitle_at >= self.step_since:
+            return False
+        if voice.subtitle_at < self.step_since - STEP_GRACE or voice.cut:
+            return True
+        return now >= max(voice.subtitle_at, voice.speaking_until) + STEP_LINGER
 
     def _base(self, session: dict[str, Any] | None) -> Page:
         page = Page("main")

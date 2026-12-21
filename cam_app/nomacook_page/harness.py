@@ -40,6 +40,10 @@ class Paths:
 
 
 TRACE_ENV = "PAXUEJI_TRACE"
+BUSY_NOTICE = (
+    "摄像头或麦克风被占用",
+    "请回到首页，退出正在用摄像头或麦克风的应用，再打开 NomaCook。还不行就重启板子。",
+)
 FEEDER_STDERR_ENV = "NOMACOOK_FEEDER_STDERR"  # 和 feeder.STDERR_ENV 一致
 
 
@@ -205,7 +209,7 @@ class Busy:
             with self.path.open("x") as file:
                 file.write(self.pid)
         except FileExistsError:
-            raise Notice("设备正忙", "另一个应用正在使用摄像头或麦克风，请先退出它。", occupied=True) from None
+            raise Notice(*BUSY_NOTICE, occupied=True) from None
         self.claimed = True
 
     def owned(self) -> bool:

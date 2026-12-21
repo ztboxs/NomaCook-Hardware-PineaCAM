@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "cam_app"))
 
 from nomacook_page.canvas import PillowCanvas  # noqa: E402
-from nomacook_page.controller import Controller  # noqa: E402
+from nomacook_page.controller import FLASH_SECONDS, Controller  # noqa: E402
 from nomacook_page.logs import parse_line  # noqa: E402
 from nomacook_page.screens import draw  # noqa: E402
 
@@ -104,6 +104,12 @@ def collapse(c: Controller) -> Controller:
     return c
 
 
+def settled(c: Controller) -> Controller:
+    """时间到屏闪过之后静止的样子。"""
+    c.page(NOW - FLASH_SECONDS)
+    return c
+
+
 def samples() -> dict[str, Controller]:
     timer = {"status": "scheduled", "remaining_seconds": 150, "elapsed": False, "for_current_step": True}
     elapsed = {**timer, "remaining_seconds": 0, "elapsed": True}
@@ -131,13 +137,14 @@ def samples() -> dict[str, Controller]:
         "3-timer": controller(status(timer=timer, step=third)),
         "3-timer-subtitle": controller(status(timer=timer, step=third), timer_turn),
         "3-timer-collapsed": collapse(controller(status(timer=timer, step=third))),
-        "4-timeup": controller(status(timer=elapsed, step=third)),
+        "4-timeup": settled(controller(status(timer=elapsed, step=third))),
+        "4-timeup-flash": controller(status(timer=elapsed, step=third)),
         "3-timer-subtitle-long": controller(status(timer=timer, step=third), READY + [LONG_TURN]),
-        "4-timeup-subtitle-long": controller(status(timer=elapsed, step=third), READY + [LONG_TURN]),
-        "4-timeup-subtitle": controller(
+        "4-timeup-subtitle-long": settled(controller(status(timer=elapsed, step=third), READY + [LONG_TURN])),
+        "4-timeup-subtitle": settled(controller(
             status(timer=elapsed, step=third),
             READY + ["10:00:09 INFO o5.main: [口播回合] 时间到了。看看番茄是不是已经软了、出汁了，好了就告诉我。"],
-        ),
+        )),
         "5-idle": controller({**STATUS, "active": False, "session": None}),
         "6-done": controller(
             {**STATUS, "active": False, "session": None, "ended": {"state": "completed", "stage_count": 5}}

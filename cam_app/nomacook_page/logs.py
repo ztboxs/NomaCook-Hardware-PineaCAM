@@ -226,6 +226,7 @@ class Voice:
         self.ever_ready = False
         self.subtitle = ""
         self.subtitle_at = 0.0
+        self.cut = False  # 这句字幕已经被打断
         self.speaking_until = 0.0
         self.turn_start: float | None = None  # 这一轮开始出声的时间（播放通道就绪），不知道就是 None
         self.traced = False  # 见过 dl/flush trace：改用实际语音时长
@@ -238,7 +239,7 @@ class Voice:
         kind = event.kind
         if kind == "speech":
             # 新一句：字幕换成这一句，保留时间重新算。
-            self.subtitle, self.subtitle_at = event.text, now
+            self.subtitle, self.subtitle_at, self.cut = event.text, now, False
             if not self.traced:
                 total = speaking_seconds(event.text)
                 start = self.turn_start
@@ -256,6 +257,7 @@ class Voice:
             # 立刻回到在听；字幕留着，让人看清刚才那句。
             self.speaking_until = min(self.speaking_until, now)
             self.turn_start = None
+            self.cut = True
         elif kind in {"dl", "flush"}:
             at = self._arrival(event, now, wall)
             if not self.traced:
@@ -268,6 +270,7 @@ class Voice:
                 self.speaking_until = max(self.speaking_until, at) + event.seconds
             else:
                 self.speaking_until = min(self.speaking_until, at)
+                self.cut = True
         elif kind == "tool_start":
             self.tool, self.tool_since = event.text, now
         elif kind == "tool_done":

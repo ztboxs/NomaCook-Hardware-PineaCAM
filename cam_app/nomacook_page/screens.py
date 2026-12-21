@@ -36,6 +36,8 @@ BAR, PANEL, CHIP, PILL, SCRIM = 176, 168, 190, 150, 205
 BAR_H = 110
 FOLD_X, FOLD_Y, FOLD_W, FOLD_H = 412, 18, 100, 44
 TITLE_W = FOLD_X - 12 - LEFT
+# 右上角只有「退出」的屏：顶部文字到 512 为止，离「退出」的热区（从 524 起）还有 12px。
+TOP_W = 512 - LEFT
 SOFT: Color = (225, 225, 232)
 FOLDABLE = {"main", "timer"}
 
@@ -84,6 +86,7 @@ class Page:
     subtitle: str = ""
     subtitle_alpha: float = 0.0
     speaking: bool = False
+    flash: bool = False  # 时间到：这半秒整屏铺满珊瑚色
     collapsed: bool = False  # 用户点了收起；只有 FOLDABLE 里的屏照此收起
 
 
@@ -379,9 +382,9 @@ def draw_timer(c: Canvas, page: Page) -> list[Button]:
 
 def draw_timeup(c: Canvas, page: Page) -> list[Button]:
     c.fill(CLEAR)
-    c.rect(0, 0, 640, 196, glass(TIMEUP, 222))
+    c.rect(0, 0, 640, 480 if page.flash else 196, glass(TIMEUP, 222))
     top = " · ".join(part for part in (step_text(page), page.title or page.dish) if part)
-    c.text(LEFT, 18, c.fit(top, 22, 500), WHITE, 22)
+    c.text(LEFT, 18, c.fit(top, 22, TOP_W), WHITE, 22)
     buttons = [glass_exit(c, page)]
     bell(c, LEFT, 72, WHITE)
     c.text(LEFT + 90, 54, "时间到", WHITE, 88, bold=True)
@@ -398,7 +401,7 @@ def draw_placement(c: Canvas, page: Page) -> list[Button]:
     c.fill(CLEAR)
     c.rect(0, 0, 640, 76, glass(INK, BAR))
     c.text(LEFT, 20, c.fit(page.dish or "NomaCook", 30, 290), WHITE, 30, bold=True)
-    c.right_text(530, 26, "做菜还没开始", SOFT, 24)
+    c.right_text(512, 26, "做菜还没开始", SOFT, 24)
     buttons = [glass_exit(c, page)]
     # 取景框直接框在画面上：锅和操作台应该在框里。
     c.dashed(72, 150, 496, 270, glass(WHITE, 230), dash=16, gap=12, t=4)
@@ -472,7 +475,7 @@ def draw_offline(c: Canvas, page: Page) -> list[Button]:
     where = f"停在{step}" if step else ""
     top = " · ".join(part for part in (page.dish, where) if part)
     if top:
-        c.text(LEFT, 28, c.fit(top, 24, 500), SOFT, 24)
+        c.text(LEFT, 28, c.fit(top, 24, TOP_W), SOFT, 24)
     buttons = [glass_exit(c, page)]
     alert_badge(c, LEFT, 104)
     c.text(LEFT, 202, c.fit(page.heading or "网络断了", 52, RIGHT - LEFT), WHITE, 52, bold=True)

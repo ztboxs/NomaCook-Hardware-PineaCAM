@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cam_bridge.config import Config
@@ -90,8 +91,28 @@ class LinkTest(BridgeCase):
         self.wait(lambda: "没有提交" in self.frame()[1])
         self.assertEqual(self.backend.session.step, 1)
 
-    def test_timer_elapsed_shows_time_up(self) -> None:
+    def start_timer(self, seconds: float) -> None:
+        """样例里的到点时间是固定的过去时间，这里改成从现在算起。"""
         self.call("set_wait_timer", context_ref=self.ref(), duration_seconds=10)
+        due = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        self.backend.session.timer["due_at"] = due.isoformat().replace("+00:00", "Z")
+        self.backend.session.control += 1
+
+    def test_countdown_reaches_zero_before_backend_marks_it(self) -> None:
+        # Backend 还没标到点：屏幕自己倒数到零就提醒，但不提交任何动作，步骤不动。
+        self.start_timer(1.5)
+        self.wait(lambda: self.frame()[0] == "timer")
+        self.wait(lambda: self.frame()[0] == "timeup")
+        self.assertEqual(self.backend.session.timer["status"], "scheduled")
+        self.assertEqual(self.backend.session.step, 0)
+        self.assertEqual([b for b in self.backend.posts if b["action"] == "confirm_stage"], [])
+        # 计时取消：离开时间到屏，还在同一步。
+        self.backend.session.cancel_timer()
+        self.wait(lambda: self.frame()[0] == "main")
+        self.assertEqual(self.backend.session.step, 0)
+
+    def test_timer_elapsed_shows_time_up(self) -> None:
+        self.start_timer(600)
         self.wait(lambda: self.frame()[0] == "timer")
         self.backend.session.elapse_timer()
         self.wait(lambda: self.frame()[0] == "timeup")

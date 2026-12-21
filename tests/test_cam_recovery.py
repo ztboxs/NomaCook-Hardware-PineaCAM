@@ -114,7 +114,8 @@ class Case(Fixture):
 
     def run_app(self, device: FakeDevice | None = None) -> tuple[App, FakeDevice]:
         device = device or FakeDevice(frames=20_000)
-        app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
+        self.link = FakeLink(SESSION)
+        app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=self.link,
                   home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
         app.harness.GONE_WAIT = 0.5
         if device.until is None:
@@ -230,14 +231,14 @@ class RecoverRulesTest(Case):
 
     def test_other_app_busy_without_record_is_kept(self) -> None:
         Path(self.paths.busy).write_text("999101")
-        self.refuses("设备正忙")
+        self.refuses("摄像头或麦克风被占用")
         self.assertEqual(Path(self.paths.busy).read_text(), "999101")
 
     def test_busy_not_matching_record_page_is_kept(self) -> None:
         # busy 和记录里的 busy 一致，但不是记录里页面的进程号：对不上就不删。
         Path(self.paths.busy).write_text("999102")
         self.record(busy="999102")
-        self.refuses("设备正忙")
+        self.refuses("摄像头或麦克风被占用")
         self.assertEqual(Path(self.paths.busy).read_text(), "999102")
         self.assertTrue(Path(self.paths.owner).exists())
 
@@ -245,7 +246,7 @@ class RecoverRulesTest(Case):
         live = self.sleeper().pid
         Path(self.paths.busy).write_text(str(live))
         self.record(page=[live, "7000"], busy=str(live))
-        self.refuses("设备正忙")
+        self.refuses("摄像头或麦克风被占用")
         self.assertEqual(Path(self.paths.busy).read_text(), str(live))
 
     def home_o5(self) -> subprocess.Popen:
@@ -279,7 +280,7 @@ class RecoverRulesTest(Case):
         live = self.sleeper().pid
         Path(self.paths.busy).write_text(str(live))
         self.record(boot="boot-old", page=[live, "7000"], busy=str(live))
-        self.refuses("设备正忙")
+        self.refuses("摄像头或麦克风被占用")
         self.assertEqual(Path(self.paths.busy).read_text(), str(live))
 
     def test_previous_boot_clears_without_signals(self) -> None:
@@ -395,6 +396,16 @@ class LockTest(Case):
         with mock.patch.object(fcntl, "flock", side_effect=OSError(errno.EIO, "io")), self.assertRaises(Notice) as caught:
             hold_lock(self.paths.lock)
         self.assertEqual(caught.exception.title, "无法取得运行锁")
+
+    def test_lock_error_does_not_open_screen(self) -> None:
+        # 第 6 轮建议 1：没拿到运行锁就还没查过谁占着屏幕（可能是前台的 O5）：不开屏，只写 stderr。
+        Path(self.paths.busy).write_text("999101")
+        Path(self.paths.lock).mkdir()
+        device, err = self.run_quietly()
+        self.assertEqual(device.opened, 0)
+        self.assertIn("无法取得运行锁", err)
+        self.assertEqual(self.starts(), 0)
+        self.assertEqual(Path(self.paths.busy).read_text(), "999101")
 
     def test_lock_released_on_exit(self) -> None:
         self.run_app()
@@ -529,7 +540,7 @@ class OccupiedTest(Case):
         Path(self.paths.busy).write_text("999101")
         device, err = self.run_quietly()
         self.assertEqual(device.opened, 0)
-        self.assertIn("设备正忙", err)
+        self.assertIn("摄像头或麦克风被占用", err)
         self.assertEqual(Path(self.paths.busy).read_text(), "999101")
 
     def test_other_nomacook_does_not_open_screen(self) -> None:
@@ -568,9 +579,44 @@ class OccupiedTest(Case):
         device, err = self.run_quietly(device)
         self.assertIn("屏幕", err)
         self.assertEqual(self.starts(), 1)
+        self.assertFalse(self.link.started)  # 第 6 轮建议 2：直接收尾，不再开始读 Bridge
         self.assertFalse(Path(self.paths.busy).exists())
         self.assertFalse(Path(self.paths.owner).exists())
         self.assertFalse(Path(self.paths.log).exists())
+
+    def test_open_failure_on_restart_goes_straight_to_cleanup(self) -> None:
+        # 重启（自动、手动）时第二次开屏失败：不再取画布画图，直接收尾。
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                self.mode("crash")
+                device = FakeDevice(frames=20_000)
+                app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False),
+                          link=FakeLink(SESSION), home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
+                app.controller.auto_restart_used = manual
+                failed_at: list[int] = []
+                real_open = device.open
+
+                def open_(device=device, real_open=real_open, failed_at=failed_at) -> None:  # noqa: ANN001
+                    if device.opened:
+                        failed_at.append(len(device.canvases))
+                        raise RuntimeError("Open display failed")
+                    real_open()
+
+                def read_touch(app=app, device=device) -> tuple[int, int, bool]:  # noqa: ANN001
+                    device.down = "restart" in [b.name for b in app.controller.buttons] and not device.down
+                    return (400, 400, True) if device.down else (0, 0, False)
+
+                device.open = open_  # type: ignore[method-assign]
+                device.read_touch = read_touch  # type: ignore[method-assign]
+                import contextlib
+                import io
+
+                with contextlib.redirect_stderr(io.StringIO()):
+                    app.run()
+                self.assertEqual(failed_at, [len(device.canvases)])  # 失败之后没有再取画布
+                self.assertGreater(device.frames, 0)
+                self.assertIsNone(app.harness.process)
+                self.assertFalse(Path(self.paths.busy).exists())
 
     def test_maix_device_partial_open_releases_display(self) -> None:
         from nomacook_page.maix_device import MaixDevice
@@ -803,6 +849,30 @@ class ExitScreenTest(Case):
         self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
         self.assertEqual(device.bases[-1], (0, 0, 0))
 
+    def test_unclean_before_first_frame_still_shows_notice(self) -> None:
+        # 第 8 轮建议：Harness 在摄像头就绪前退出、辅助进程没收干净，同时收到退出请求，还没画过一帧。
+        for when in ("cleanup", "after_open"):
+            with self.subTest(when):
+                self.mode("crash_early")
+                device = FakeDevice(frames=20_000)
+                app = self.traced_app(device)
+                real_exited = app.harness.exited
+
+                def exited(app=app, real_exited=real_exited, when=when):  # noqa: ANN001, ANN202
+                    code = real_exited()
+                    if code is not None:
+                        app.harness.survivors = {999_601: "1"}
+                        if when == "cleanup":
+                            app.request_exit()
+                    return code
+
+                app.harness.exited = exited  # type: ignore[method-assign]
+                if when == "after_open":
+                    device.until = lambda device=device: device.is_open
+                app.run()
+                self.assertEqual(device.trace, ["open", "frame", "harness.stop", "close"])
+                self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
+
     def signal_inside(self, where: str) -> tuple[FakeDevice, int]:
         """SIGTERM 在一帧的某一步中途到达（取画布、画页面、上屏），返回到达时显示顺序的位置。"""
         device = FakeDevice(frames=20_000)
@@ -921,7 +991,7 @@ class UncleanTest(Case):
         self.assertTrue(_gone(helper))
         self.mode("normal")
         app2, device2 = self.run_app()
-        self.assertNotIn("设备正忙", self.texts(device2))
+        self.assertNotIn("摄像头或麦克风被占用", self.texts(device2))
         self.assertEqual(self.starts(), 2)
         self.assertFalse(Path(self.paths.busy).exists())
         self.assertFalse(Path(self.paths.owner).exists())

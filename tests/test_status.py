@@ -116,6 +116,18 @@ class StatusContentTest(StatusCase):
         self.assertTrue(timer["elapsed"])
         self.assertEqual(timer["remaining_seconds"], 0)
 
+    def test_cancelled_timer_leaves_the_screen(self) -> None:
+        # 到点前取消：Backend 标 cancelled。到点后取消：仍是 elapsed，只有 reminder_active 变 false。
+        for elapsed in (False, True):
+            with self.subTest(elapsed=elapsed):
+                self.backend.session.timer = None
+                self.call("set_wait_timer", context_ref=self.ref(), duration_seconds=90)
+                if elapsed:
+                    self.backend.session.elapse_timer()
+                self.assertIsNotNone(self.status()["session"]["timer"])
+                self.backend.session.cancel_timer()
+                self.assertIsNone(self.status()["session"]["timer"])
+
     def test_finished_session_is_reported_after_assignment_ends(self) -> None:
         for finish, expected in (("phone_finish", "stopped"), ("complete", "completed")):
             with self.subTest(finish=finish):

@@ -107,8 +107,55 @@ class ScreenChoiceTest(unittest.TestCase):
         c = make(status(timer=TIMER))
         self.assertIn("02:30", render(c)[1].all_text())
         self.assertIn("02:20", render(c, NOW + 10)[1].all_text())
-        self.assertIn("00:00", render(c, NOW + 400)[1].all_text())
+        self.assertIn("00:01", render(c, NOW + 149)[1].all_text())
         self.assertEqual(clock_text(3725), "1:02:05")
+
+    def test_local_zero_shows_time_up_without_waiting_for_backend(self) -> None:
+        # Backend 每 5 秒才扫一次到点，Bridge 2 秒拉一次：这几秒里不停在 00:00 的计时屏上。
+        c = make(status(timer=TIMER))
+        self.assertEqual(render(c, NOW + 149.9)[0], "timer")
+        screen, canvas, buttons = render(c, NOW + 150)
+        self.assertEqual(screen, "timeup")
+        self.assertIn("时间到", canvas.all_text())
+        # 只换画面，不推进步骤：还是同一步，要用户点了才提交。
+        self.assertIn("第 2 / 5 步", canvas.all_text())
+        self.assertEqual([b.name for b in buttons], ["exit", "pause", "confirm"])
+        # Backend 随后标成到点：还是时间到屏。
+        c.update_status(status(timer={**TIMER, "elapsed": True, "remaining_seconds": 0}), NOW + 156, None)
+        self.assertEqual(render(c, NOW + 156)[0], "timeup")
+
+    def test_time_up_leaves_when_handled(self) -> None:
+        up = status(timer={**TIMER, "elapsed": True, "remaining_seconds": 0})
+        cases = {
+            "确认后到了下一步": (status(step={**STEP, "index": 3, "title": "炒番茄"},
+                              timer={**TIMER, "elapsed": True, "for_current_step": False}), "main"),
+            "计时取消": (status(timer=None), "main"),
+            "延长计时": (status(timer={**TIMER, "remaining_seconds": 60}), "timer"),
+            "做完": (status(state="completed", buttons=[]), "done"),
+        }
+        for name, (value, expected) in cases.items():
+            with self.subTest(name):
+                c = make(up)
+                self.assertEqual(render(c)[0], "timeup")
+                self.assertEqual(render(c, NOW + 600)[0], "timeup")  # 没人处理就一直提醒
+                c.update_status(value, NOW + 600, None)
+                self.assertEqual(render(c, NOW + 600)[0], expected)
+
+    def test_time_up_flashes_at_first_then_stays_still(self) -> None:
+        def whole_screen(c: Controller, now: float) -> bool:
+            rects = render(c, now)[1].rects
+            return any(rect[:4] == (0, 0, WIDTH, HEIGHT) for rect in rects)
+
+        c = make(status(timer=TIMER), collapsed=True)
+        render(c)
+        c.collapsed = True  # 计时中又收起了
+        self.assertEqual([b.name for b in render(c, NOW + 149)[2]], ["fold"])
+        # 收起着也整屏弹出，头 10 秒整屏珊瑚色和平时的样子交替。
+        phases = [whole_screen(c, NOW + 150 + i / 2) for i in range(20)]
+        self.assertEqual(phases, [True, False] * 10)
+        self.assertFalse(any(whole_screen(c, NOW + 160 + i / 2) for i in range(20)))
+        # 闪的时候按钮照常在原位。
+        self.assertEqual([b.name for b in render(c, NOW + 150)[2]], ["exit", "pause", "confirm"])
 
     def test_completed_and_stopped_in_session(self) -> None:
         for state, words in (("completed", "做好了"), ("stopped", "已结束")):
@@ -164,14 +211,51 @@ class ScreenChoiceTest(unittest.TestCase):
         screen, canvas, buttons = render(make(notice=("请先退出 O5 Harness", "两个不能同时开。")))
         self.assertEqual(screen, "notice")
         self.assertEqual([b.name for b in buttons], ["exit"])
+
+    def test_harness_exit_auto_then_manual_then_neither(self) -> None:
+        # 第一次意外退出：自动重启。再退出：回到提示屏，由用户手动重启一次。再退出：只能退出。
         c = make()
+        self.assertFalse(c.auto_restart_due(NOW))
         c.harness_exited(1)
-        self.assertEqual([b.name for b in render(c)[2]], ["exit", "restart"])
+        self.assertTrue(c.auto_restart_due(NOW))
+        self.assertIn("正在自动重启", render(c)[1].all_text())
+        c.harness_restarted(auto=True)
+        c.harness_exited(1)
+        self.assertFalse(c.auto_restart_due(NOW))
+        _, canvas, buttons = render(c)
+        self.assertEqual([b.name for b in buttons], ["exit", "restart"])
+        self.assertIn("自动重启过一次", canvas.all_text())
         c.harness_restarted()
         c.harness_exited(1)
+        self.assertFalse(c.auto_restart_due(NOW))
         screen, canvas, buttons = render(c)
         self.assertEqual([b.name for b in buttons], ["exit"])
-        self.assertIn("已经重启过一次", canvas.all_text())
+        self.assertIn("已经重启过", canvas.all_text())
+
+    def test_no_auto_restart_when_not_allowed(self) -> None:
+        unclean = make()
+        unclean.harness_exited(1, False)  # 没确认清理干净
+        self.assertFalse(unclean.auto_restart_due(NOW))
+        manual = make()
+        manual.harness_exited(1)
+        manual.harness_restarted()  # 用户已经手动重启过
+        manual.harness_exited(1)
+        self.assertFalse(manual.auto_restart_due(NOW))
+        leaving = make(exit_armed_until=NOW + 2)  # 用户刚点了一次「退出」
+        leaving.harness_exited(1)
+        self.assertFalse(leaving.auto_restart_due(NOW))
+        self.assertTrue(leaving.auto_restart_due(NOW + 2))
+
+    def test_auto_restart_waits_for_network(self) -> None:
+        # 断网时重启多半再次失败，白白用掉唯一一次：等 Backend 连得上再重启，这时可以手动。
+        c = make({**status(), "backend_reachable": False, "refresh_age_seconds": 30})
+        c.harness_exited(1)
+        self.assertFalse(c.auto_restart_due(NOW))
+        _, canvas, buttons = render(c)
+        self.assertEqual([b.name for b in buttons], ["exit", "restart"])
+        self.assertIn("网络恢复", canvas.all_text())
+        c.update_status(status(), NOW + 40, None)
+        self.assertTrue(c.auto_restart_due(NOW + 40))
 
     def test_idle_chips(self) -> None:
         idle = {**STATUS, "active": False, "session": None, "backend_reachable": False, "refresh_age_seconds": 1}
@@ -273,6 +357,25 @@ class LineTest(unittest.TestCase):
         third = {**STEP, "index": 3, "title": "炒番茄", "instructions": ["把番茄炒软出汁。"]}
         c.update_status(status(step=third), NOW + 1, None)
         self.assertIn("好的，进入下一步。", render(c, NOW + 1)[1].all_text())
+
+    def test_subtitle_just_before_step_change_does_not_linger(self) -> None:
+        # 第 10 轮建议 2：换步前 2 秒内的旧话。已经被打断的，换步就让开；没打断的，说完 3 秒后让开。
+        third = status(step={**STEP, "index": 3, "title": "炒番茄"})
+        c = make()
+        c.voice.apply(Event("speech", "把鸡蛋盛出备用。"), NOW)
+        c.voice.apply(Event("interrupt"), NOW + 0.5)
+        c.update_status(third, NOW + 1, None)
+        self.assertNotIn("把鸡蛋盛出备用。", render(c, NOW + 1)[1].all_text())
+        c = make()
+        c.voice.apply(Event("speech", "好的，进入下一步。"), NOW)
+        c.update_status(third, NOW + 1, None)
+        done = c.voice.speaking_until
+        self.assertGreater(done, NOW + 1)
+        self.assertIn("好的，进入下一步。", render(c, done + 2.9)[1].all_text())
+        self.assertNotIn("好的，进入下一步。", render(c, done + 3)[1].all_text())
+        # 新步骤里说的话不受影响，照常保留。
+        c.voice.apply(Event("speech", "番茄切块下锅。"), NOW + 9)
+        self.assertIn("番茄切块下锅。", render(c, NOW + 20)[1].all_text())
 
     def test_first_status_is_not_a_step_change(self) -> None:
         # Bridge 晚几秒才第一次回状态：之前 CAM 说的话照常显示。
@@ -437,6 +540,7 @@ class TapTest(unittest.TestCase):
 
     def test_restart_once(self) -> None:
         c = make()
+        c.auto_restart_used = True
         c.harness_exited(1)
         self.assertEqual(self.tap(c, "restart"), ("restart",))
         c.harness_restarted()
@@ -530,7 +634,7 @@ class ViewfinderTest(unittest.TestCase):
                 self.assertEqual(screen, expected)
                 self.assertIn("exit", [b.name for b in buttons])
                 self.assertNotIn("fold", [b.name for b in buttons])
-        c = make(collapsed=True, notice=("设备正忙", "另一个应用正在使用摄像头。"))
+        c = make(collapsed=True, notice=("摄像头或麦克风被占用", "另一个应用正在使用。"))
         self.assertEqual(render(c)[0], "notice")
         self.assertNotIn("fold", [b.name for b in render(c)[2]])
         # 回到做菜：仍是用户收起的样子。
@@ -655,6 +759,41 @@ def real_font(case: unittest.TestCase) -> str:
 class GlyphGapTest(unittest.TestCase):
     """用真实字体渲染：字幕字形不进按钮热区，点字幕不触发按钮，点按钮照常。"""
 
+    def test_top_text_stays_out_of_exit_touch_area(self) -> None:
+        # 第 10 轮建议 1：顶栏文字（除「退出」两个字本身）不进「退出」的热区，点文字不会退出。
+        font = real_font(self)
+        from nomacook_page.canvas import PillowCanvas
+
+        import render_cam_pages
+
+        long = {**STEP, "index": 12, "count": 12, "title": "把番茄切成小块再下锅翻炒到出汁并且加入少许盐和糖再焖一会儿"}
+        cases = dict(render_cam_pages.samples())
+        cases["long-timeup"] = make(status(step=long, timer={**TIMER, "elapsed": True}))
+        cases["long-offline"] = make({**status(step=long, dish_name="家常番茄炒鸡蛋配米饭和一大碗紫菜蛋花汤再加一盘凉拌黄瓜"),
+                                      "backend_reachable": False, "refresh_age_seconds": 30})
+        cases["long-main"] = make(status(step=long, dish_name="家常番茄炒鸡蛋配米饭和一大碗紫菜蛋花汤"))
+        for name, c in cases.items():
+            with self.subTest(name=name):
+                canvas = PillowCanvas(font)
+                spans: list[tuple[str, int, int, int, int]] = []
+                real_text = canvas.text
+
+                def text(x, y, s, color, size, bold=False, canvas=canvas, real_text=real_text, spans=spans):  # noqa: ANN001, ANN202
+                    left, top, right, bottom = canvas.fonts[size].getbbox(s)
+                    spans.append((s, x + left, y + top, x + right + int(bold), y + bottom))
+                    real_text(x, y, s, color, size, bold)
+
+                canvas.text = text  # type: ignore[method-assign]
+                buttons = draw(canvas, c.page(render_cam_pages.NOW))
+                exits = [b for b in buttons if b.name == "exit"]
+                if not exits:
+                    continue
+                for s, left, top, right, bottom in spans:
+                    if s == "退出":
+                        continue
+                    hit = any(exits[0].hit(x, y) for x in range(left, right) for y in range(top, bottom))
+                    self.assertFalse(hit, (s, left, top, right, bottom))
+
     def cases(self) -> list[tuple[str, Controller]]:
         out = []
         for value in (status(), status(timer=TIMER), status(timer={**TIMER, "elapsed": True})):
@@ -670,6 +809,7 @@ class GlyphGapTest(unittest.TestCase):
         for screen, c in self.cases():
             with self.subTest(screen=screen):
                 page = c.page(NOW)
+                page.flash = False  # 时间到的闪烁会整屏铺色，这里看静止时的样子
                 canvas = PillowCanvas(font)
                 buttons = draw(canvas, page)
                 # 同一屏去掉字幕再画一张：按钮自己的描边两张一样，多出来的像素就是字形。

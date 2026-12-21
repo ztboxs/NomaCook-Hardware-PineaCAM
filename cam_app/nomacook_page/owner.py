@@ -14,7 +14,7 @@
      /root/o5_config.json；Harness 的命令行带 NomaCook 专用配置），旧 Harness 会话或进程组里
      不能有记录之外的活进程。只给核实过的进程发 SIGTERM、SIGKILL，确认都退出后再删。
   其他情况（开机编号缺失、核实不了、收不掉、busy 与记录对不上）一律不动手，提示重启板子；
-  busy 是别人的就提示设备正忙。
+  busy 是别人的就提示摄像头或麦克风被占用。
 """
 
 from __future__ import annotations
@@ -24,10 +24,9 @@ import json
 import os
 from typing import Any
 
-from .harness import Notice, Paths, _pids, _read, _stat_fields, boot_id, process_identity, running, terminate
+from .harness import BUSY_NOTICE, Notice, Paths, _pids, _read, _stat_fields, boot_id, process_identity, running, terminate
 from .logs import remove_log
 
-BUSY_NOTICE = ("设备正忙", "另一个应用正在使用摄像头或麦克风，请先退出它。")
 REBOOT_NOTICE = ("上次没有正常退出", "请重启板子后再打开 NomaCook。")
 HOME_CONFIG = "/root/o5_config.json"
 
@@ -35,7 +34,8 @@ HOME_CONFIG = "/root/o5_config.json"
 def hold_lock(path: str) -> int:
     """拿运行锁，返回文件描述符（关掉或进程退出即释放）。已有 NomaCook 在运行时抛 Notice。"""
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    failed = Notice("无法取得运行锁", "请重启板子后再打开 NomaCook。")
+    # 没拿到锁就还没查过谁占着设备，屏幕可能正被前台的应用用着：按占用处理，不开屏，只写 stderr。
+    failed = Notice("无法取得运行锁", "请重启板子后再打开 NomaCook。", occupied=True)
     try:
         fd = os.open(path, flags, 0o600)
     except OSError:

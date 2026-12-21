@@ -14,7 +14,7 @@ from typing import Any, Callable
 from . import preview
 from .bridge import BridgeLink
 from .controller import Controller
-from .harness import Busy, Harness, Notice, Paths, preflight
+from .harness import BUSY_NOTICE, Busy, Harness, Notice, Paths, preflight
 from .logs import LogFollower, remove_log
 from .home import Home
 from .owner import OwnerRecord, hold_lock, recover
@@ -88,12 +88,24 @@ class App:
                 break
             if self.controller.voice.link in {"ready", "failed", "closed"}:
                 break
-            if self.harness.exited() is not None:
-                break
+            if self._check_harness() is not None:
+                break  # 立刻记下退出和有没有收干净：还没画过一帧就要退出时，收尾照样能提示
             self.sleep(0.1)
         if not self._open_screen():
             self.request_exit()  # 屏幕打不开：照常收尾退出
         self.dirty = True
+
+    def _check_harness(self) -> int | None:
+        """看 Harness 退出没有。退出了就告诉 controller，并把没收干净的进程写进运行记录。"""
+        code = self.harness.exited()
+        if self.harness.changed:
+            self._record_harness()
+        if code is not None and self.controller.harness_exit is None:
+            self.controller.harness_exited(code, self.harness.clean)
+            # 记下没收干净的进程：本应用之后被强杀时，下次启动的恢复按记录核实。
+            self._record_harness()
+            self.dirty = True
+        return code
 
     def _open_screen(self) -> bool:
         """打开屏幕和触摸。失败（例如显示被别的程序占着）时记一行，不以未处理异常退出。"""
@@ -138,14 +150,7 @@ class App:
         now = self.clock()
         controller = self.controller
         self._apply(self.follower.lines())
-        code = self.harness.exited()
-        if self.harness.changed:
-            self._record_harness()
-        if code is not None and controller.harness_exit is None:
-            controller.harness_exited(code, self.harness.clean)
-            # 记下没收干净的进程：本应用之后被强杀时，下次启动的恢复按记录核实。
-            self._record_harness()
-            self.dirty = True
+        self._check_harness()
         while not self.link.results.empty():
             op, result = self.link.results.get_nowait()
             controller.touch_result(op, result, now)
@@ -166,6 +171,8 @@ class App:
             self.device.show_base(self.preview.frame)
         if self.dirty or now >= self.next_frame:
             self._draw(now)
+        if not self.dirty and controller.auto_restart_due(now) and not self._should_exit():
+            self._restart(auto=True)  # 「正在自动重启」已经上屏
 
     def _draw(self, now: float, exiting: bool = False) -> None:
         canvas = self.device.canvas()
@@ -191,8 +198,11 @@ class App:
         elif action[0] == "restart":
             self._restart()
 
-    def _restart(self) -> None:
-        """重启前和第一次打开一样重新检查：别的 Harness、绑定、配置，以及 busy 仍是自己的。"""
+    def _restart(self, auto: bool = False) -> None:
+        """重启前和第一次打开一样重新检查：别的 Harness、绑定、配置，以及 busy 仍是自己的。
+
+        auto：Harness 意外退出后的那一次自动重启，检查和手动的完全一样，只是分开计数。
+        """
         if not self.harness.stop():
             self._record_harness()
             self.controller.harness_exited(self.controller.harness_exit or 0, False)
@@ -201,14 +211,14 @@ class App:
         try:
             preflight(self.paths)
             if not self.busy.owned():
-                raise Notice("设备正忙", "另一个应用正在使用摄像头或麦克风，请先退出它。")
+                raise Notice(*BUSY_NOTICE)
         except Notice as notice:
             # 不启动，显示原因后退出；别人的进程和标记不动。
             self.controller.notice = (notice.title, notice.detail)
             self.notice_until = self.clock() + NOTICE_SECONDS
             self.dirty = True
             return
-        self.controller.harness_restarted()
+        self.controller.harness_restarted(auto)
         self._launch_harness()
 
     def run(self) -> None:
@@ -232,7 +242,8 @@ class App:
                     self._notice(notice)
                 return
             self._launch_harness()
-            self.link.start()
+            if not self.exit_requested:  # 屏幕打不开或已收到退出信号：直接收尾
+                self.link.start()
             while not self._should_exit() and not self.controller.stop:
                 self.frame()
                 if self.notice_until is not None and self.clock() >= self.notice_until:

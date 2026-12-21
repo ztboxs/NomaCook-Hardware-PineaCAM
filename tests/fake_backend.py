@@ -148,6 +148,12 @@ class Session:
         self.timer = {**self.timer, "status": "elapsed", "elapsed_at": "2026-12-20T00:00:10Z"}
         self.control += 1
 
+    def cancel_timer(self) -> None:
+        """Backend StopWait：没到点的标 cancelled；已到点的保留 elapsed，只把 reminder_active 置 false。"""
+        status = "cancelled" if self.timer["status"] == "scheduled" else self.timer["status"]
+        self.timer = {**self.timer, "status": status, "reminder_active": False, "cancellation_reason": "user_cancelled"}
+        self.control += 1
+
     def phone_pause_resume(self) -> None:
         """手机上暂停再继续。Backend 每次继续都让会话代数加 1。"""
         self._pause({})

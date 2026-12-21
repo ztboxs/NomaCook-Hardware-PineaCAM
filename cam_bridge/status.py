@@ -244,7 +244,12 @@ class StatusMonitor:
             "view_ref": view.ref,
         }
         timer = snapshot.get("wait_timer")
-        if isinstance(timer, dict) and timer.get("status") in {"scheduled", "elapsed"}:
+        # 到点后才取消（或已换步）的计时，Backend 仍记 elapsed，只把 reminder_active 置 false：不再提醒。
+        if (
+            isinstance(timer, dict)
+            and timer.get("status") in {"scheduled", "elapsed"}
+            and timer.get("reminder_active") is not False
+        ):
             due = _epoch(timer.get("due_at"))
             elapsed = timer.get("status") == "elapsed"
             remaining = None
