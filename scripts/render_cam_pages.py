@@ -56,6 +56,11 @@ READY = [
 ]
 
 
+def _seconds(line: str) -> int:
+    hours, minutes, seconds = (int(part) for part in line.split()[0].split(":"))
+    return hours * 3600 + minutes * 60 + seconds
+
+
 def status(**changes: object) -> dict:
     value = copy.deepcopy(STATUS)
     session = value["session"]
@@ -71,10 +76,12 @@ def status(**changes: object) -> dict:
 
 def controller(value: dict | None, log: list[str] = READY, **extra: object) -> Controller:
     c = Controller(NOW - 60)
-    for line in log:
+    # 日志里每行相隔的秒数按行首时间算，最后一行在 NOW - 0.5 读到。
+    stamps = [_seconds(line) for line in log]
+    for line, stamp in zip(log, stamps):
         event = parse_line(line)
         if event is not None:
-            c.voice.apply(event, NOW - 0.5)
+            c.voice.apply(event, NOW - 0.5 - (stamps[-1] - stamp))
     c.update_status(value, NOW, None)
     for key, item in extra.items():
         setattr(c, key, item)
@@ -85,18 +92,31 @@ def samples() -> dict[str, Controller]:
     timer = {"status": "scheduled", "remaining_seconds": 150, "elapsed": False, "for_current_step": True}
     elapsed = {**timer, "remaining_seconds": 0, "elapsed": True}
     third = {"index": 3, "title": "炒番茄", "completion_prompt": "看看番茄软了没有。"}
-    speaking = READY + ["10:00:09 INFO o5.main: [口播回合] 好的，鸡蛋已经盛出来了。下一步是炒番茄，先把番茄切块，锅里留一点底油。"]
+    # 预装 Harness 的日志顺序：播放通道就绪（开始出声）→ 一句话收齐后才写口播回合。
+    playback = ["10:00:05 INFO o5.audio_io: 播放通道就绪: 24000 Hz"]
+    speaking = READY + playback + ["10:00:09 INFO o5.main: [口播回合] 好的，鸡蛋已经盛出来了。下一步炒番茄，先把番茄切块。"]
+    long_turn = READY + playback + [
+        "10:00:09 INFO o5.main: [口播回合] 好的，鸡蛋已经盛出来了，放在旁边的盘子里备用。下一步是炒番茄，"
+        "先把两个番茄切成小块，锅里留一点底油，中火把番茄炒到出汁，再把鸡蛋倒回去一起翻炒，最后加一小勺盐和一点点糖。"
+    ]
+    timer_turn = READY + ["10:00:09 INFO o5.main: [口播回合] 计时开始了，两分半。番茄炒软出汁就差不多了，这期间别让它粘锅。"]
     return {
         "1-placement": controller(status(state="not_started", buttons=[], backend_status="ready")),
         "2-main": controller(status()),
         "2-main-speaking": controller(status(), speaking),
+        "2-main-speaking-long": controller(status(), long_turn),
         "2-main-paused": controller(status(state="paused", buttons=["resume"], backend_status="paused")),
         "2-main-touch-failed": controller(
             status(),
             toast=("这次确认步骤没有提交，做菜状态已经变了。我已重新读取，现在是第3步。", False, NOW + 5),
         ),
         "3-timer": controller(status(timer=timer, step=third)),
+        "3-timer-subtitle": controller(status(timer=timer, step=third), timer_turn),
         "4-timeup": controller(status(timer=elapsed, step=third)),
+        "4-timeup-subtitle": controller(
+            status(timer=elapsed, step=third),
+            READY + ["10:00:09 INFO o5.main: [口播回合] 时间到了。看看番茄是不是已经软了、出汁了，好了就告诉我。"],
+        ),
         "5-idle": controller({**STATUS, "active": False, "session": None}),
         "6-done": controller(
             {**STATUS, "active": False, "session": None, "ended": {"state": "completed", "stage_count": 5}}

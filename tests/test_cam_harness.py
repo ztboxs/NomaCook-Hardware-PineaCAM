@@ -37,7 +37,7 @@ FAKE_HARNESS = textwrap.dedent(
     args = sys.argv[1:]
     log = args[args.index("--log-file") + 1]
     with open("started.json", "w") as f:
-        json.dump({{"argv": args, "cwd": os.getcwd()}}, f)
+        json.dump({{"argv": args, "cwd": os.getcwd(), "trace": os.environ.get("PAXUEJI_TRACE")}}, f)
     with open("starts.log", "a") as f:
         f.write("start\\n")
     def line(text):
@@ -238,6 +238,8 @@ class HarnessTest(Fixture):
         )
         self.assertEqual(os.path.realpath(info["cwd"]), os.path.realpath(self.paths.app_dir))
         self.assertNotIn("上一次的字幕", Path(self.paths.log).read_text())
+        # 打开 trace 调试开关：支持的 Harness 会写语音块，屏幕据此判断在说；预装版不认，不影响。
+        self.assertEqual(info["trace"], "1")
 
     def test_stop_with_sigterm(self) -> None:
         harness = Harness(self.paths)
@@ -475,6 +477,31 @@ class RunnerTest(Fixture):
         link = FakeLink(status)
         app = App(device, self.paths, harness=Harness(self.paths), link=link, home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
         return app, link
+
+    def test_trace_lines_redraw_only_when_speaking_changes(self) -> None:
+        app, _ = self.app(FakeDevice())
+        clock = [100.0]
+        app.clock = lambda: clock[0]
+        app.dirty = False
+        dl = "12:00:07 INFO trace: [trace] 1 dl bytes=48000 rate=24000"  # 1 秒语音
+        app._apply([dl])
+        self.assertTrue(app.dirty)  # 从在听变在说
+        self.assertTrue(app.controller.voice.speaking(100.5))
+        app.dirty = False
+        app._apply([dl, "12:00:07 INFO trace: [trace] 1 mic_unit rms=812", dl])
+        self.assertFalse(app.dirty)  # 仍在说：语音块不触发重画
+        app._apply(["12:00:08 INFO trace: [trace] 1 flush"])
+        self.assertTrue(app.dirty)
+        self.assertFalse(app.controller.voice.speaking(100.0))
+
+    def test_playback_ready_shows_speaking_without_trace(self) -> None:
+        app, _ = self.app(FakeDevice())
+        clock = [100.0]
+        app.clock = lambda: clock[0]
+        app.dirty = False
+        app._apply(["12:00:07 INFO o5.audio_io: 播放通道就绪: 24000 Hz"])
+        self.assertTrue(app.dirty)
+        self.assertTrue(app.controller.voice.speaking(110.0))
 
     def test_harness_starts_before_screen_and_everything_is_released(self) -> None:
         device = FakeDevice(frames=40)

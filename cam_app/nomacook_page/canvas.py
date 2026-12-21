@@ -11,6 +11,7 @@ from typing import Any
 WIDTH, HEIGHT = 640, 480
 FONT = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
 # 页面用到的全部字号。MaixPy 每个字号单独载入一次。
+NO_LINE_START = "，。、；：！？）」』”’…,.;:!?)"
 SIZES = (22, 24, 26, 28, 30, 32, 44, 52, 56, 60, 88, 132)
 
 Color = tuple[int, int, int]
@@ -95,6 +96,10 @@ class Canvas:
                 current = ""
             elif self.measure(current + char, size) <= width:
                 current += char
+            elif char in NO_LINE_START and len(current) > 1:
+                # 标点不放行首：把前一个字带到下一行。
+                lines.append(current[:-1])
+                current = current[-1] + char
             else:
                 lines.append(current)
                 current = char.lstrip()

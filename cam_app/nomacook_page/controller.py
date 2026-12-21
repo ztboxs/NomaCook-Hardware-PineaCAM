@@ -108,13 +108,18 @@ class Controller:
         return None
 
     def _line(self, now: float, session: dict[str, Any] | None) -> Line | None:
+        """触摸结果优先，其次是语音状态。"""
         if self.toast and now >= self.toast[2]:
             self.toast = None
         if self.toast:
             text, ok, _ = self.toast
             return Line(text, SAGE if ok else CORAL, "toast")
-        if self.voice.speaking(now) and self.voice.subtitle:
-            return Line(self.voice.subtitle, CORAL, "speech")
+        return self._status(now, session)
+
+    def _status(self, now: float, session: dict[str, Any] | None) -> Line | None:
+        """在说、在听、正在调用工具、启动中、已暂停。字幕另外显示，不和这一行抢位置。"""
+        if self.voice.speaking(now):
+            return Line("在说", CORAL)
         tool = self.voice.current_tool(now)
         if tool:
             return Line("正在读取步骤…" if tool in READ_TOOLS else "正在提交…", AMBER)
@@ -149,6 +154,9 @@ class Controller:
         line = self._line(now, session)
         base = self._base(session)
         base.line, base.pending, base.exit_armed = line, self.pending, armed
+        base.status = line if line is None or line.kind != "toast" else self._status(now, session)
+        base.subtitle, base.subtitle_alpha = self.voice.caption(now)
+        base.speaking = self.voice.speaking(now)
         offline = self._offline(now)
         if offline is not None:
             base.screen, base.heading, base.detail = "offline", offline[0], offline[1]

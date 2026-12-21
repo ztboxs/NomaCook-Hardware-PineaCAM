@@ -37,6 +37,9 @@ class Paths:
         return os.path.join(self.app_dir, NAME)
 
 
+TRACE_ENV = "PAXUEJI_TRACE"
+
+
 class Notice(Exception):
     """开不了的原因，只含适合显示在屏幕上的短句。
 
@@ -299,6 +302,8 @@ class Harness:
             stderr=subprocess.DEVNULL,
             close_fds=True,
             start_new_session=True,
+            # 支持的 Harness 会写语音块 trace，屏幕据此判断在说；预装版不认这个变量，不影响运行。
+            env={**os.environ, TRACE_ENV: "1"},
         )
         self.identity = _start_time(self.paths.proc, self.process.pid)
         self._next_track = 0.0

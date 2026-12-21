@@ -15,8 +15,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from nomacook_page.canvas import HEIGHT, WIDTH, RecordingCanvas  # noqa: E402
 from nomacook_page.controller import BRIDGE_GRACE, Controller, clock_text  # noqa: E402
-from nomacook_page.logs import Event  # noqa: E402
-from nomacook_page.screens import BUTTON_H, draw  # noqa: E402
+from nomacook_page.logs import SUBTITLE_FADE, SUBTITLE_HOLD, Event  # noqa: E402
+from nomacook_page.screens import BUTTON_H, BUTTON_Y, draw  # noqa: E402
 
 NOW = 1000.0
 STEP = {
@@ -177,18 +177,67 @@ class LineTest(unittest.TestCase):
     def test_listening_hint(self) -> None:
         self.assertIn("在听 · 说“好了”进入下一步", render(make())[1].all_text())
 
-    def test_subtitle_at_most_two_lines_and_truncated(self) -> None:
+    def subtitle_rows(self, canvas) -> list[dict]:  # noqa: ANN001
+        return [t for t in canvas.texts if t["size"] == 30 and 200 <= t["y"] < BUTTON_Y]
+
+    def test_cooking_subtitle_three_big_lines_truncated(self) -> None:
         c = make()
         long = "好的，" + "这一步要把鸡蛋炒成块，" * 12 + "最后一句不会显示"
         c.voice.apply(Event("speech", long), NOW)
         _, canvas, _ = render(c)
-        # 做菜中屏只有字幕行用 26px。
-        rows = [t for t in canvas.texts if t["size"] == 26]
-        self.assertEqual(len(rows), 2)
+        rows = self.subtitle_rows(canvas)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(rows[0]["s"].startswith("好的，这一步"))
         self.assertTrue(rows[-1]["s"].endswith("…"))
         self.assertNotIn("最后一句不会显示", canvas.all_text())
-        # 估计的口播结束后回到在听。
-        self.assertIn("在听", render(c, NOW + 30)[1].all_text())
+        for row in rows:
+            self.assertLessEqual(row["y"] + row["size"], BUTTON_Y - 8, row)
+        # 说的时候步骤说明让位给字幕，状态行显示在说。
+        self.assertNotIn("把鸡蛋炒成块后盛入备用盘", canvas.all_text())
+        self.assertIn("在说", canvas.all_text())
+
+    def test_status_follows_speaking_and_subtitle_stays(self) -> None:
+        c = make()
+        c.voice.apply(Event("playback"), NOW)
+        text = render(c)[1].all_text()
+        self.assertIn("在说", text)  # 刚出声，文字还没收齐：已经显示在说
+        self.assertNotIn("在听", text)
+        c.voice.apply(Event("speech", "鸡蛋盛出来了。"), NOW + 4)
+        c.voice.apply(Event("interrupt"), NOW + 5)
+        text = render(c, NOW + 5)[1].all_text()
+        self.assertIn("在听", text)
+        self.assertIn("鸡蛋盛出来了。", text)  # 打断不清字幕
+
+    def test_subtitle_fades_and_instructions_return(self) -> None:
+        c = make()
+        c.voice.apply(Event("speech", "鸡蛋盛出来了。"), NOW)
+        end = c.voice.speaking_until
+        self.assertIn("鸡蛋盛出来了。", render(c, end + SUBTITLE_HOLD - 1)[1].all_text())
+        self.assertIn("鸡蛋盛出来了。", render(c, end + SUBTITLE_HOLD + SUBTITLE_FADE / 2)[1].all_text())
+        text = render(c, end + SUBTITLE_HOLD + SUBTITLE_FADE + 0.1)[1].all_text()
+        self.assertNotIn("鸡蛋盛出来了。", text)
+        self.assertIn("把鸡蛋炒成块后盛入备用盘", text)
+
+    def test_timer_and_timeup_show_big_subtitle(self) -> None:
+        for value, keep in ((status(timer=TIMER), "02:30"), (status(timer={**TIMER, "elapsed": True}), "时间到")):
+            c = make(value)
+            c.voice.apply(Event("speech", "番茄炒软出汁就差不多了，这期间别让它粘锅，火别太大。" * 3), NOW)
+            with self.subTest(screen=c.page(NOW).screen):
+                _, canvas, _ = render(c)
+                rows = self.subtitle_rows(canvas)
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(rows[-1]["s"].endswith("…"))
+                self.assertIn(keep, canvas.all_text())
+                for row in rows:
+                    self.assertLessEqual(row["y"] + row["size"], BUTTON_Y - 8, row)
+
+    def test_no_line_starts_with_punctuation(self) -> None:
+        c = make()
+        c.voice.apply(Event("speech", "好的，鸡蛋已经盛出来了。下一步炒番茄，先把番茄切块。"), NOW)
+        rows = self.subtitle_rows(render(c)[1])
+        self.assertGreaterEqual(len(rows), 2)
+        for row in rows:
+            self.assertNotIn(row["s"][:1], "，。、；：！？")
 
     def test_subtitle_shown_on_every_screen(self) -> None:
         idle = {**STATUS, "active": False, "session": None}
@@ -250,7 +299,7 @@ class TapTest(unittest.TestCase):
         op = self.tap(c, "confirm")[3]
         failure = "这次确认步骤没有提交，做菜状态已经变了。"
         c.touch_result(op, {"ok": False, "error_code": "REVISION_CONFLICT", "message": failure}, NOW)
-        self.assertIn(failure, render(c, NOW + 1)[1].all_text())
+        self.assertIn(failure, render(c, NOW + 1)[1].all_text().replace("\n", ""))
         self.assertNotIn(failure, render(c, NOW + 30)[1].all_text())
 
     def test_stale_result_is_ignored(self) -> None:

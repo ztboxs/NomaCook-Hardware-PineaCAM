@@ -112,12 +112,16 @@ class App:
     def _apply(self, lines: list[str]) -> None:
         from .logs import parse_line
 
-        now = self.clock()
+        now, wall = self.clock(), time.time()
+        voice = self.controller.voice
         for line in lines:
             event = parse_line(line)
             if event is None:
                 continue
-            self.controller.voice.apply(event, now)
+            before = voice.speaking(now)
+            voice.apply(event, now, wall)
+            if event.kind in {"dl", "flush"} and voice.speaking(now) == before:
+                continue  # 语音块每秒几十行：在说/在听没变就不重画
             if event.kind == "tool_done":
                 # 语音动作之后马上刷新屏幕上的步骤。
                 self.link.refresh()

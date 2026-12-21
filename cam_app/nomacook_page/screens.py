@@ -1,7 +1,7 @@
 """七个设计稿屏幕和两个提示屏的绘制。只依赖 canvas.Canvas，不依赖 MaixPy。
 
-尺寸按设计稿：640×480，做菜时正文不小于 28px（字幕和次要说明 24–26px），
-步骤标题 56px，按钮 96px 高。
+尺寸按设计稿：640×480，做菜时正文不小于 28px（次要说明 24–26px），
+步骤标题 56px，按钮 96px 高。做菜、计时、时间到三屏的字幕有独立区域：30px、最多 3 行。
 """
 
 from __future__ import annotations
@@ -45,11 +45,11 @@ class Button:
 
 @dataclass
 class Line:
-    """屏幕下方那一行：字幕、结果提示或在听提示。"""
+    """一行提示：触摸结果，或在说、在听等语音状态。"""
 
     text: str
     dot: Color
-    kind: str = "hint"  # hint / speech / toast
+    kind: str = "hint"  # hint / toast
 
 
 @dataclass
@@ -71,6 +71,10 @@ class Page:
     heading: str = ""
     detail: str = ""
     variant: str = ""
+    status: Line | None = None  # 语音状态（line 是触摸结果时，状态在这里）
+    subtitle: str = ""
+    subtitle_alpha: float = 0.0
+    speaking: bool = False
 
 
 LABELS = {"pause": "暂停", "resume": "继续", "confirm": "这一步好了", "restart": "重新启动语音", "exit": "退出"}
@@ -130,6 +134,33 @@ def dot_line(c: Canvas, line: Line, y: int, color: Color, size: int = 26, lines:
     c.circle(LEFT + 7, top + size // 2 + 3, 7, line.dot)
     for i, row in enumerate(rows):
         c.text(LEFT + 26, top + i * height, row, color, size)
+
+
+SUBTITLE_SIZE, SUBTITLE_GAP, SUBTITLE_LINES = 30, 40, 3
+
+
+def said(page: Page) -> Line | None:
+    """大字区域里放什么：触摸结果优先，其次是 CAM 最近说的那句。"""
+    if page.line is not None and page.line.kind == "toast":
+        return page.line
+    if page.subtitle:
+        return Line(page.subtitle, CORAL if page.speaking else MUTED, "speech")
+    return None
+
+
+def subtitle_block(c: Canvas, page: Page, top: int, color: Color, bg: Color, dot: bool = True) -> None:
+    """字幕：30px、最多 3 行，长句保留开头、末行截断加省略号；淡出时按不透明度和底色混合。"""
+    shown = said(page)
+    if shown is None:
+        return
+    alpha = 1.0 if shown.kind == "toast" else max(0.0, min(1.0, page.subtitle_alpha))
+    rows = c.wrap(shown.text, SUBTITLE_SIZE, RIGHT - LEFT - 26, SUBTITLE_LINES)
+    if dot or shown.kind == "toast":
+        # 时间到的底色本身是珊瑚色，圆点改用白色才看得见。
+        color_dot = WHITE if bg == TIMEUP and shown.kind != "toast" else shown.dot
+        c.circle(LEFT + 7, top + SUBTITLE_SIZE // 2 + 3, 7, mix(color_dot, bg, alpha))
+    for i, row in enumerate(rows):
+        c.text(LEFT + 26, top + i * SUBTITLE_GAP, row, mix(color, bg, alpha), SUBTITLE_SIZE)
 
 
 def centered_lines(c: Canvas, text: str, y: int, color: Color, size: int, lines: int = 2) -> None:
@@ -240,12 +271,19 @@ def draw_main(c: Canvas, page: Page) -> list[Button]:
     title = page.title or "当前没有步骤说明"
     size = 56 if c.measure(title, 56) <= RIGHT - LEFT else 44
     c.text(LEFT, 100, c.fit(title, size, RIGHT - LEFT), WHITE, size, bold=True)
+    soft = mix(WHITE, INK, 0.84)
+    if said(page) is not None:
+        # 有字幕（或触摸结果）：步骤说明让位，留标题、语音状态一行和 3 行大字；字幕淡出后说明回来。
+        if page.status is not None:
+            dot_line(c, page.status, 178, mix(WHITE, INK, 0.9), 26, 1)
+        # 上面一行已有在说/在听的圆点，字幕不再加点，和状态文字对齐。
+        subtitle_block(c, page, 222, WHITE, INK, dot=False)
+        return buttons + cooking_buttons(c, page, INK, "fill")
     rows = c.wrap(page.instructions, 30, RIGHT - LEFT, 2)
     for i, row in enumerate(rows):
-        c.text(LEFT, 184 + i * 42, row, mix(WHITE, INK, 0.84), 30)
+        c.text(LEFT, 184 + i * 42, row, soft, 30)
     if page.line is not None:
-        color = WHITE if page.line.kind != "hint" else mix(WHITE, INK, 0.9)
-        dot_line(c, page.line, 304, color)
+        dot_line(c, page.line, 304, mix(WHITE, INK, 0.9))
     return buttons + cooking_buttons(c, page, INK, "fill")
 
 
@@ -256,10 +294,12 @@ def draw_timer(c: Canvas, page: Page) -> list[Button]:
     buttons = [exit_pill(c, page, True)]
     soft = mix(WHITE, INK, 0.84)
     c.center_text(320, 86, "已暂停" if page.paused else "计时中", soft, 26)
-    c.center_text(320, 112, page.timer, WHITE, 132, bold=True)
-    if page.line is not None and page.line.kind != "hint":
-        centered_lines(c, page.line.text, 286, WHITE, 24)
+    if said(page) is not None:
+        # 有字幕：计时数字缩小，让出 3 行大字。
+        c.center_text(320, 116, page.timer, WHITE, 88, bold=True)
+        subtitle_block(c, page, 236, WHITE, INK)
     else:
+        c.center_text(320, 112, page.timer, WHITE, 132, bold=True)
         c.center_text(320, 296, "时间到了这里会提醒你", soft, 26)
     return buttons + cooking_buttons(c, page, INK, "outline")
 
@@ -271,10 +311,8 @@ def draw_timeup(c: Canvas, page: Page) -> list[Button]:
     buttons = [exit_pill(c, page, True)]
     bell(c, LEFT, 132, WHITE)
     c.text(LEFT + 90, 114, "时间到", WHITE, 88, bold=True)
-    if page.line is not None and page.line.kind != "hint":
-        rows = c.wrap(page.line.text, 28, RIGHT - LEFT, 2)
-        for i, row in enumerate(rows):
-            c.text(LEFT, 236 + i * 40, row, WHITE, 28)
+    if said(page) is not None:
+        subtitle_block(c, page, 236, WHITE, TIMEUP)
     else:
         prompt = page.prompt or "看看这一步好了没有。"
         c.text(LEFT, 232, c.fit(prompt, 32, RIGHT - LEFT), WHITE, 32)
@@ -295,8 +333,9 @@ def draw_placement(c: Canvas, page: Page) -> list[Button]:
     bottom = mix(INK, FEED, 0.92)
     c.rect(0, 362, 640, 118, bottom)
     c.text(28, 378, "让锅和操作台都在镜头前", WHITE, 30, bold=True)
-    if page.line is not None and page.line.kind != "hint":
-        c.text(28, 426, c.fit(page.line.text, 24, 584), WHITE, 24)
+    shown = said(page)
+    if shown is not None:
+        c.text(28, 426, c.fit(shown.text, 24, 584), WHITE, 24)
     else:
         c.text(28, 426, "摆好后，在手机做菜页点开始", mix(WHITE, bottom, 0.84), 24)
     return buttons
@@ -316,8 +355,9 @@ def draw_idle(c: Canvas, page: Page) -> list[Button]:
     c.text(LEFT + 56, 34, "NomaCook", INK, 30, bold=True)
     buttons = [exit_pill(c, page, False)]
     c.text(LEFT, 140, "在手机上选一道菜", INK, 52, bold=True)
-    if page.line is not None and page.line.kind != "hint":
-        dot_line(c, page.line, 256, INK, 28)
+    shown = said(page)
+    if shown is not None:
+        dot_line(c, shown, 256, INK, 28)
     else:
         rows = c.wrap("点“用松果 CAM 做”，这里就会开始陪你做。", 28, RIGHT - LEFT, 2)
         for i, row in enumerate(rows):
@@ -346,8 +386,9 @@ def draw_done(c: Canvas, page: Page) -> list[Button]:
     rows = c.wrap(sub, 28, RIGHT - LEFT, 2)
     for i, row in enumerate(rows):
         c.text(LEFT, 300 + i * 40, row, GREY, 28)
-    if page.line is not None and page.line.kind != "hint":
-        dot_line(c, page.line, 420, INK, 24, 1)
+    shown = said(page)
+    if shown is not None:
+        dot_line(c, shown, 420, INK, 24, 1)
     elif not stopped:
         c.text(LEFT, 420, "想记下这次的味道，在手机上打个分。", GREY, 24)
     return buttons
