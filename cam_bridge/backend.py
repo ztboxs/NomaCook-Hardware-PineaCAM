@@ -24,6 +24,17 @@ MAX_CONTEXTS = 16
 MAX_TITLE_CHARS = 200
 MAX_PROMPT_CHARS = 500
 UNKNOWN = "ACTION_RESULT_UNKNOWN"
+CONFLICT = "REVISION_CONFLICT"
+NOT_ACTIVE = "SESSION_NOT_ACTIVE"
+# 冲突后自动重新提交的前提：除控制版本（和计时）外，这些字段都没有变化。
+SAME_STEP_FIELDS = (
+    "session_generation",
+    "world_model_version",
+    "goal_graph_version",
+    "focus_goal_id",
+    "stage_revision",
+    "status",
+)
 # 动作接口会用 5xx 返回的明确拒绝。其余 5xx 都无法确定动作是否已经生效。
 REJECTED_5XX = {"DEVICE_OFFLINE"}
 
@@ -51,6 +62,7 @@ class ContextState:
     focus_goal_id: str
     stage_revision: int
     step_title: str
+    status: str = ""
     used_by: str = ""
 
     @property
@@ -150,7 +162,8 @@ class BackendClient:
                 404: "RESOURCE_NOT_FOUND",
             }.get(status, "MEDIA_UNAVAILABLE")
         message = source.get("suggestion") or source.get("message") or "Backend 请求被拒绝。"
-        return BridgeError(code, message, status, False)
+        snapshot = data.get("session_snapshot") if source is data else None
+        return BridgeError(code, message, status, False, snapshot=snapshot)
 
     @staticmethod
     def _data(payload: dict[str, Any] | None) -> dict[str, Any]:
@@ -195,6 +208,7 @@ class BackendClient:
             step_title=str(guidance.get("title") or "")[:MAX_TITLE_CHARS]
             if isinstance(guidance, dict)
             else "",
+            status=str(snapshot.get("status") or ""),
         )
 
     @staticmethod
@@ -229,6 +243,8 @@ class BackendClient:
         # 最后一步确认后，guidance 仍然保留那一步的内容。
         if context.get("status") == "completed":
             return "所有步骤都已完成。"
+        if context.get("status") == "forced_stopped":
+            return "这次做菜已经结束。"
         guidance = context.get("guidance") or {}
         if not guidance.get("title"):
             return "当前没有可以朗读的步骤说明。"
@@ -239,7 +255,9 @@ class BackendClient:
         if full:
             parts += [*(guidance.get("instructions") or []), guidance.get("completion_prompt") or ""]
         if context.get("status") == "paused":
-            parts.insert(0, "做菜已暂停")
+            parts.insert(0, "做菜现在是暂停状态")
+        if context.get("status") == "ready":
+            parts.insert(0, "做菜还没开始，请先在手机上点开始")
         return "".join(f"{part.rstrip('。')}。" for part in parts if part)
 
     def _fits(self, result: dict[str, Any]) -> bool:
@@ -409,13 +427,125 @@ class BackendClient:
             with self._lock:
                 if exc.code == UNKNOWN:
                     self._unknown_action = UnknownAction(state, request_id, action, label)
+                elif exc.code == CONFLICT:
+                    # 过期的引用不再接受任何动作，之后要用重新读取得到的引用。
+                    state.used_by = f"{request_id}/conflict"
                 elif newly_claimed:
                     state.used_by = ""
-            raise
-        with self._lock:
-            if self._unknown_action and self._unknown_action.request_id == request_id:
-                self._unknown_action = None
+            if exc.code == UNKNOWN:
+                raise
+            if exc.code != CONFLICT:
+                raise self._rejected(state, label, exc, deadline) from exc
+            return self._recover(state, request_id, action, confirmation, label, payload, exc, deadline)
+        self._forget_unknown(request_id)
         return self._action_result(state, action, result, result["replayed"])
+
+    def _forget_unknown(self, *request_ids: str) -> None:
+        with self._lock:
+            if self._unknown_action and self._unknown_action.request_id in request_ids:
+                self._unknown_action = None
+
+    def _recover(
+        self,
+        state: ContextState,
+        request_id: str,
+        action: str,
+        confirmation: str,
+        label: str,
+        payload: dict[str, Any],
+        conflict: BridgeError,
+        deadline: float,
+    ) -> dict[str, Any]:
+        """版本冲突后读取最新状态。只有控制版本变了时，用新版本重新提交一次。"""
+        latest = self._latest(state, conflict, deadline)
+        if latest is None or not self._only_control_changed(state, latest[0]):
+            raise self._failed(conflict, label, latest)
+        fresh = latest[0]
+        # 新的请求编号和话轮：Backend 不为被拒绝的请求登记幂等记录或消耗话轮。
+        retry_id, retry_turn = f"cam-{uuid.uuid4().hex}", f"turn-{uuid.uuid4().hex}"
+        try:
+            result = self._send(
+                fresh, action, confirmation, retry_id, retry_turn, payload, deadline
+            )
+        except BridgeError as exc:
+            if exc.code == UNKNOWN:
+                with self._lock:
+                    self._unknown_action = UnknownAction(fresh, retry_id, action, label)
+                raise
+            if exc.code != CONFLICT:
+                raise self._rejected(fresh, label, exc, deadline) from exc
+            # 重新提交仍然冲突：不再提交，只把最新状态告诉用户。
+            latest = self._latest(fresh, exc, deadline)
+            raise self._failed(exc, label, latest) from exc
+        self._forget_unknown(request_id, retry_id)
+        return self._action_result(fresh, action, result, result["replayed"])
+
+    @staticmethod
+    def _only_control_changed(old: ContextState, new: ContextState) -> bool:
+        return new.control_revision > old.control_revision and all(
+            getattr(old, name) == getattr(new, name) for name in SAME_STEP_FIELDS
+        )
+
+    def _latest(
+        self, state: ContextState, error: BridgeError, deadline: float
+    ) -> tuple[ContextState, dict[str, Any]] | None:
+        """优先用拒绝响应里的快照，没有时读一次 control-snapshot。读不到返回 None。"""
+        path = f"/api/hardware/v1/cooking-sessions/{state.session_id}/control-snapshot"
+        try:
+            snapshot = error.snapshot
+            if not isinstance(snapshot, dict):
+                snapshot = self._data(self._request("GET", path, deadline)[1])
+            return self._state(snapshot, state.session_id), self._project(snapshot)
+        except (BridgeError, AttributeError, KeyError, TypeError) as exc:
+            LOG.warning("latest snapshot unavailable: %s", type(exc).__name__)
+            return None
+
+    def _rejected(
+        self, state: ContextState, label: str, error: BridgeError, deadline: float
+    ) -> BridgeError:
+        """Backend 明确拒绝或请求没有发出：说明这次没有提交，不说成功，也不承诺会重新读取。"""
+        if error.code != NOT_ACTIVE:
+            error.extra.setdefault("speech", f"这次{label}没有提交，{error.speech}")
+            return error
+        # 会话不在可操作状态：读取一次状态，按状态说明原因。
+        latest = self._latest(state, error, deadline)
+        return self._failed(error, label, latest)
+
+    def _failed(
+        self,
+        error: BridgeError,
+        label: str,
+        latest: tuple[ContextState, dict[str, Any]] | None,
+    ) -> BridgeError:
+        """没有提交的结果。读到了最新状态就附带新引用、上下文和当前步骤。"""
+        lead = f"这次{label}没有提交，"
+        if error.code == CONFLICT:
+            lead += "做菜状态已经变了。"
+        if latest is None:
+            reason = "我还没读到最新步骤，需要先重新读取。" if error.code == CONFLICT else error.speech
+            error.extra = {"speech": lead + reason, "reread_required": True}
+            return error
+        fresh, context = latest
+        if error.code == NOT_ACTIVE and fresh.status not in {
+            "ready",
+            "paused",
+            "completed",
+            "forced_stopped",
+        }:
+            lead += error.speech
+        step = self._step_speech(context, full=False)
+        speech = lead + "我已重新读取，" + step
+        error.extra = {
+            "reread_required": False,
+            "context_ref": fresh.context_ref,
+            "context": context,
+            "speech": speech,
+        }
+        if self._fit(error.as_result(), speech):
+            self._remember(fresh)
+        else:
+            error.extra = {"speech": lead + "这一步内容太长，需要先重新读取。", "reread_required": True}
+        return error
 
     def _action_result(
         self, state: ContextState, action: str, result: dict[str, Any], replayed: bool
@@ -423,7 +553,7 @@ class BackendClient:
         """Backend 已经接受动作，这里的任何问题都不能再变成失败。"""
         common = {"ok": True, "accepted": True, "action": action, "replayed": replayed}
         if replayed:
-            text = "这个操作之前已经提交过，我先重新读取当前步骤。"
+            text = "这个操作之前已经提交过，需要先重新读取当前步骤。"
             return {**common, "reread_required": True, "message": text, "speech": text}
         message = str(result.get("message") or "操作已完成")[:200].rstrip("。") + "。"
         try:
@@ -450,7 +580,7 @@ class BackendClient:
                 **common,
                 "reread_required": True,
                 "message": message,
-                "speech": message + "我再读取一下当前步骤。",
+                "speech": message + "需要再读取一下当前步骤。",
             }
 
     def _observe(self, values: dict[str, Any], deadline: float) -> dict[str, Any]:
@@ -542,7 +672,8 @@ class BackendClient:
             raise _unknown()
         code = result.get("error_code")
         if result.get("accepted") is False and isinstance(code, str) and code:
-            raise BridgeError(code, str(result.get("suggestion") or "Backend 拒绝了这个操作。"), 409)
+            message = str(result.get("suggestion") or "Backend 拒绝了这个操作。")
+            raise BridgeError(code, message, 409, snapshot=result.get("session_snapshot"))
         if (
             result.get("accepted") is not True
             or result.get("request_id") != request_id

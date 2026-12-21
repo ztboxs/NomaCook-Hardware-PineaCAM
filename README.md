@@ -30,6 +30,8 @@ Bridge 提供以下工具。
 - 用过的引用只能原样重放同一个动作，其他动作会被 Bridge 拒绝。重放返回 `replayed=true`，不代表当前状态。
 - 返回 `reread_required=true`、`CONTEXT_REQUIRED`，或者 Bridge 重启、换了做菜会话时，都要重新读取。
 - 动作结果未知后，下一次 `get_cooking_context` 会附上 `previous_action`，写明动作、提交时的步骤和状态是否已变化。
+- 动作因版本过期被拒（`REVISION_CONFLICT`）时，Bridge 自己取最新状态：优先用拒绝响应里的快照，没有时读一次控制快照。如果只是控制版本变了（例如计时到点），步骤、焦点、步骤版本、会话代数和状态都没变，Bridge 用新版本、新的 `request_id` 和 `input_turn_ref` 重新提交一次，最多一次。否则不提交，返回失败和新的 `context_ref`、`context`，口播说明没有提交、现在是第几步。用旧引用再提交会被拒绝。
+- 会话还没在手机上开始（`ready`）时，读取和动作的口播都会提示先在手机上点开始。
 
 ### taskPrompt
 
@@ -40,11 +42,11 @@ Bridge 提供以下工具。
 
 只有用户明确说出已经完成当前步骤、确认继续、纠正步骤、需要等待、暂停、继续或结束时，才调用对应工具。confirmation=explicit 由 Bridge 固定发送。只有用户明确说完成才允许调用 submit_step_confirmation，画面判断、你的猜测或用户只说“看起来可以”都不算明确确认。画面判断只能用于回答，或调用 report_observation。report_observation 不会推进步骤。
 
-每次动作都使用最新的 context_ref，它来自最近一次 get_cooking_context 或最近一次成功的动作。不要自行生成编号、版本或会话 ID。返回 reread_required=true 或 CONTEXT_REQUIRED 时，先重新读取上下文。
+每次动作都使用最新的 context_ref，它来自最近一次 get_cooking_context 或最近一次动作的返回。不要自行生成编号、版本或会话 ID。返回 reread_required=true 或 CONTEXT_REQUIRED 时，先重新读取上下文。
 
-accepted=true 且 replayed=false 时才播报操作成功。replayed=true 表示这个操作之前已经提交过，要重新读取后再说当前步骤。
+确认、纠正、计时、暂停、继续和结束：调用前最多说“好的，稍等”，不要先说“已暂停”“已确认”这类结果。只有返回 accepted=true 且 replayed=false 后才能说成功。replayed=true 表示这个操作之前已经提交过，要重新读取后再说当前步骤。
 
-收到冲突、离线或服务不可用时，明确告诉用户操作没有成功，并重新读取当前步骤。结果未知时，告诉用户不确定是否成功，然后重新读取一次。返回里有 previous_action 时，把它的情况告诉用户。不得把用户的同一句确认再次提交，必须等用户知道当前步骤后重新明确表示完成。
+失败时照返回的 speech 说，不要自己改成成功。失败结果带 context_ref 时，下一个动作直接用它。结果未知时，告诉用户不确定是否成功，然后重新读取一次。返回里有 previous_action 时，把它的情况告诉用户。不得把用户的同一句确认再次提交，必须等用户知道当前步骤后重新明确表示完成。
 
 只有看清楚画面时才调用 report_observation，看不清就直接告诉用户，不要调用。纠正步骤时，target_goal_id 只能取 correctable_goals 里的值。
 ```

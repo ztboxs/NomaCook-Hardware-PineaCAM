@@ -106,6 +106,11 @@ class Session:
             or payload["stage_revision"] != self.stage_revision
         ):
             raise Reject(409, "REVISION_CONFLICT")
+        # 与 Backend 状态机一致：会话还没在手机上开始时，动作都被拒绝。
+        if self.status == "ready" and action != "report_observation":
+            raise Reject(409, "SESSION_NOT_ACTIVE")
+        if self.status == "paused" and action in {"confirm_stage", "correct_stage", "pause"}:
+            raise Reject(409, "SESSION_NOT_ACTIVE")
         getattr(self, "_" + action)(payload)
         self.turns.add(body["input_turn_ref"])
         response = {
@@ -120,6 +125,15 @@ class Session:
         }
         self.receipts[request_id] = (raw, response)
         return response
+
+    def elapse_timer(self) -> None:
+        """Backend tickTimersAt：计时到点只把计时标为 elapsed 并把控制版本加 1。"""
+        self.timer = {**self.timer, "status": "elapsed", "elapsed_at": "2026-12-20T00:00:10Z"}
+        self.control += 1
+
+    def phone_confirm(self) -> None:
+        """手机上确认了当前步骤。"""
+        self._confirm_stage({})
 
     def _move(self, step: int) -> None:
         self.step = step
@@ -242,6 +256,11 @@ class FakeBackend:
         self.calls: list[tuple[str, dict | None, dict[str, str]]] = []
         self.fault = ""
         self.reject: tuple[int, dict] | None = None
+        # Backend 4cef12e 的 409 REVISION_CONFLICT 和 GENERATION_STALE 带最新 session_snapshot。
+        self.conflict_snapshot = True
+        self.snapshot_status = 200
+        # 每次收到动作时先执行，用来模拟动作之间别处改了状态。
+        self.before_action = None
         self.delay = 0.0
         self.device = FakeDevice()
         self.lock = threading.Lock()
@@ -287,6 +306,10 @@ class _Handler(BaseHTTPRequestHandler):
                 "control_snapshot_url": prefix + "/control-snapshot",
             }
         elif session and self.path.endswith(f"/{session.id}/control-snapshot"):
+            if backend.snapshot_status != 200:
+                code = backend.snapshot_status
+                self._json(code, {"error": {"code": "MEDIA_UNAVAILABLE", "message": "synthetic"}})
+                return
             value = session.snapshot()
         else:
             self._json(404, {"error": {"code": "RESOURCE_NOT_FOUND", "message": "missing"}})
@@ -341,6 +364,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             with backend.lock:
+                if backend.before_action is not None:
+                    backend.before_action(session)
                 data = session.apply(body, raw)
         except Reject as exc:
             data = {
@@ -349,6 +374,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "action": body["action"],
                 "error_code": exc.code,
             }
+            if backend.conflict_snapshot and exc.code in {"REVISION_CONFLICT", "GENERATION_STALE"}:
+                data["session_snapshot"] = session.snapshot()
             self._json(exc.status, {"data": data, "error": {"code": exc.code, "message": ""}})
             return
         self._reply(data)
