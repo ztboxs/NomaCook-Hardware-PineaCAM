@@ -24,6 +24,7 @@ TICK = 0.03
 CAMERA_WAIT = 12.0
 NOTICE_SECONDS = 60.0
 CAMERA_MARKERS = ("feeder_camera", "摄像头")
+BLACK = (0, 0, 0)
 
 
 class App:
@@ -148,6 +149,8 @@ class App:
         self.pressed = down
         if tap:
             self._tap(x, y, now)
+        if self.controller.stop or self.exit_requested:
+            return  # 要退出了：这一帧起不再画任何东西（照开源拍学机，点退出后 UI 立刻停）
         if self.dirty or now >= self.next_frame:
             canvas = self.device.canvas()
             page = controller.page(now)
@@ -227,7 +230,7 @@ class App:
     def _shutdown(self) -> None:
         """收尾。每一项各自执行，前一项出错不影响后面。
 
-        先停 Harness、关屏幕和触摸、删这次的日志（这时仍持有 busy，别的实例起不来）；
+        正常退出先推一帧纯黑并关屏幕和触摸，再停 Harness、删这次的日志（这时仍持有 busy，别的实例起不来）；
         Harness 和它留下的进程都收干净了，才核对归属并归还 busy、删运行记录。
         没收干净（或停的时候出错）就留着 busy 和记录，屏幕上已经如实提示，下次启动的恢复接手。
         """
@@ -241,6 +244,10 @@ class App:
                 errors.append(exc)
                 return False
 
+        # 正常退出：第一件事是推一帧纯黑、关屏幕和触摸，再去停 Harness，收尾期间不再画任何东西。
+        # Harness 留下的进程没收干净时，屏幕上的如实提示要留到收尾结束，不先黑屏关屏。
+        if self.device.is_open and self.harness.clean and self.controller.harness_clean:
+            attempt(self._blank_and_close)
         attempt(self.link.stop)
         clean = [False]
         attempt(lambda: clean.__setitem__(0, self.harness.stop()))
@@ -262,6 +269,16 @@ class App:
         attempt(self.home.restore)
         if errors:
             raise errors[0]
+
+    def _blank_and_close(self) -> None:
+        """推一帧纯黑再关屏。MaixCAM2 的 Display.close() 只删显示通道，不关 VO 和背光，
+        最后一帧可能还留在屏上；先推黑帧，留下的就是黑屏。"""
+        try:
+            canvas = self.device.canvas()
+            canvas.fill(BLACK)
+            self.device.show(canvas)
+        finally:
+            self.device.close()
 
     def _notice(self, notice: Notice) -> None:
         """开不了：显示原因，点退出或一分钟后自己退出。不启动 Harness。"""

@@ -389,15 +389,19 @@ class FakeDevice:
         self.down = False
         self.canvases: list[RecordingCanvas] = []
         self.events: list[str] = []
+        # 显示相关的完整顺序：open、frame（普通一帧）、black（纯黑一帧）、close。
+        self.trace: list[str] = []
 
     def open(self) -> None:
         self.is_open = True
         self.opened += 1
         self.events.append("open")
+        self.trace.append("open")
 
     def close(self) -> None:
         if self.is_open:
             self.events.append("close")
+            self.trace.append("close")
         self.is_open = False
 
     def need_exit(self) -> bool:
@@ -422,6 +426,8 @@ class FakeDevice:
 
     def show(self, canvas: RecordingCanvas) -> None:
         self.shown += 1
+        black = canvas.fills == [(0, 0, 0)] and not canvas.texts
+        self.trace.append("black" if black else "frame")
 
 
 class FakeLink:
@@ -490,7 +496,9 @@ class RunnerTest(Fixture):
         app.run()
         self.assertFalse((Path(self.paths.app_dir) / "started.json").exists())
         self.assertFalse(link.started)
-        self.assertIn("请先在 O5 Harness 里扫码绑定", device.canvases[-1].all_text())
+        # 最后一张是退出时的纯黑帧，提示页在它前一张。
+        self.assertEqual(device.trace[-2:], ["black", "close"])
+        self.assertIn("请先在 O5 Harness 里扫码绑定", device.canvases[-2].all_text())
         self.assertFalse(Path(self.paths.busy).exists())
 
     def test_busy_from_other_app_is_reported_and_kept(self) -> None:

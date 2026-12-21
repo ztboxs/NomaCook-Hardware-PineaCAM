@@ -572,6 +572,93 @@ class OccupiedTest(Case):
         self.assertFalse(device.is_open)
 
 
+class ExitScreenTest(Case):
+    """退出时先推一帧纯黑并关屏，再停 Harness；收尾期间不再画任何东西（照开源拍学机：UI 先停、显示先放）。"""
+
+    def traced_app(self, device: FakeDevice) -> App:
+        app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
+                  home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
+        app.harness.GONE_WAIT = 0.5
+        real_stop = app.harness.stop
+
+        def stop() -> bool:
+            device.trace.append("harness.stop")
+            return real_stop()
+
+        app.harness.stop = stop  # type: ignore[method-assign]
+        return app
+
+    def after_last_frame(self, device: FakeDevice) -> list[str]:
+        trace = device.trace
+        last = max(i for i, step in enumerate(trace) if step == "frame")
+        return trace[last + 1 :]
+
+    def test_exit_button_blanks_and_closes_before_stopping_harness(self) -> None:
+        device = FakeDevice(frames=20_000)
+        app = self.traced_app(device)
+        tapped: list = []
+
+        def read_touch() -> tuple[int, int, bool]:
+            # 做菜中误触「退出」要 3 秒内再点一次：语音就绪、画过几帧后按下、松开、再按下。
+            if len(tapped) < 3 and app.controller.voice.link == "ready" and device.shown > 3:
+                buttons = {b.name: b for b in app.controller.buttons}
+                if "exit" in buttons:
+                    b = buttons["exit"]
+                    tapped.append(len(device.trace))
+                    return b.x + 5, b.y + 5, len(tapped) != 2
+            return 0, 0, False
+
+        device.read_touch = read_touch  # type: ignore[method-assign]
+        device.frames = 3000  # 上限：点两次「退出」应早就结束循环
+        app.run()
+        self.assertEqual(len(tapped), 3)
+        # 第二次按下「退出」之后：一帧普通画面都不再画，先一帧纯黑、关屏，然后才停 Harness。
+        self.assertEqual(device.trace[tapped[-1]:], ["black", "close", "harness.stop"])
+        self.assertEqual(self.starts(), 1)
+        self.assertFalse(Path(self.paths.busy).exists())
+
+    def test_need_exit_blanks_and_closes_before_stopping_harness(self) -> None:
+        device = FakeDevice(frames=20_000)
+        app = self.traced_app(device)
+        device.until = lambda: app.controller.voice.link == "ready" and device.shown > 3
+        app.run()
+        self.assertEqual(self.after_last_frame(device), ["black", "close", "harness.stop"])
+
+    def test_sigterm_blanks_and_closes_before_stopping_harness(self) -> None:
+        device = FakeDevice(frames=20_000)
+        app = self.traced_app(device)
+        def sigterm() -> bool:
+            if app.controller.voice.link == "ready" and device.shown > 3:
+                app.request_exit()  # 信号处理器只做这一件事
+            return False
+
+        device.until = sigterm
+        app.run()
+        self.assertEqual(self.after_last_frame(device), ["black", "close", "harness.stop"])
+
+    def test_unclean_notice_stays_until_cleanup_done(self) -> None:
+        # Harness 留下的进程没收干净：屏幕上如实提示，不先黑屏关屏。
+        device = FakeDevice(frames=20_000)
+        app = self.traced_app(device)
+        shown_notice: list = []
+
+        def until() -> bool:
+            if app.controller.voice.link == "ready" and device.shown > 3 and not shown_notice:
+                # 模拟清理没收干净：记下一个仍在的进程（模拟进程表里没有它，收尾时会被认作已退出）。
+                app.harness.survivors = {999_601: "1"}
+                app.controller.harness_exited(1, False)
+                app.dirty = True
+                shown_notice.append(device.shown)
+            return bool(shown_notice) and device.shown > shown_notice[0]
+
+        device.until = until
+        app.run()
+        self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
+        tail = self.after_last_frame(device)
+        self.assertNotIn("black", tail)
+        self.assertEqual(tail, ["harness.stop", "close"])
+
+
 class UncleanTest(Case):
     """Harness 异常退出，它的辅助进程清不掉：不能重启，不让出 busy；下次启动接手。"""
 
