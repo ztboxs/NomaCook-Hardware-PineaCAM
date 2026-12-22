@@ -160,6 +160,7 @@ def dot_line(c: Canvas, line: Line, y: int, color: Color, size: int = 26, lines:
 # 大字底板：28px、每行 40px、最多 3 行。下沿固定在 372（按钮热区从 376 起，点字幕不会点到按钮），
 # 行数少时上沿往下收，多露画面。
 TEXT_SIZE, TEXT_LINE, TEXT_BOTTOM = 28, 40, 372
+TIMEUP_CARD = 104, 165, 432, 150  # 「时间到」大卡，左、上、宽、高
 NOTE_Y, NOTE_H = 322, 50  # 计时和时间到屏的提示行，在卡片和按钮之间
 
 
@@ -318,7 +319,7 @@ def timer_card(c: Canvas, page: Page) -> None:
 
 
 def timeup_card(c: Canvas, page: Page) -> None:
-    c.round_rect(104, 165, 432, 150, 28, WHITE if page.flash else TIMEUP)
+    c.round_rect(*TIMEUP_CARD, 28, WHITE if page.flash else TIMEUP)
     c.center_text(320, 240 - middle(88), "时间到", TIMEUP if page.flash else WHITE, 88, bold=True)
 
 
@@ -353,13 +354,15 @@ def draw_timer(c: Canvas, page: Page) -> list[Button]:
 
 
 def draw_timeup(c: Canvas, page: Page) -> list[Button]:
-    """时间到：顶部和做菜屏一样，中间一张大卡。不能收起。"""
+    """时间到：顶部和做菜屏一样，中间一张大卡，点它就关掉。不能收起。"""
     top_bar(c, page)
     timeup_card(c, page)
+    x, y, w, h = TIMEUP_CARD
+    close = Button("close", x, y, w, h, (x, y, x + w, y + h))  # 热区就是卡片本身，不往按钮那边多收
     if page.blocked:
-        return [exit_pill(c)] + blocked_reason(c, page)
+        return [close, exit_pill(c)] + blocked_reason(c, page)
     note(c, page)
-    return [exit_pill(c)] + cooking_buttons(c, page)
+    return [close, exit_pill(c)] + cooking_buttons(c, page)
 
 
 def blocked_reason(c: Canvas, page: Page) -> list[Button]:
