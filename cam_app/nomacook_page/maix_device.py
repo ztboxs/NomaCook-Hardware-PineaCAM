@@ -1,16 +1,16 @@
 """板上的屏幕和触摸。用到的 MaixPy 接口：
-image.load_font / set_default_font / string_size / from_bytes、Image.draw_rect / draw_string /
-resize、Color.from_rgb / from_rgba、display.Display().show(img, fit) / add_channel()、
+image.load_font / set_default_font / string_size / from_bytes、Image.draw_rect / draw_edges / draw_string /
+draw_image / crop / resize、Color.from_rgb / from_rgba、display.Display().show(img, fit) / add_channel()、
 touchscreen.TouchScreen().read()、app.need_exit()。
 
 取景式用显示的两个硬件图层（MaixPy 官方例子 display_multi_channel.py 的做法）：
 - 底层：取景画面（feeder 写的内存文件，长宽各缩一半），show(fit=FIT_COVER) 由硬件放大到全屏；
   没有画面时是一张深色底。
-- 界面层：Display.add_channel() 开的 BGRA8888 叠加层，没画到的地方全透明、露出底层，画到的地方
-  不透明；界面只在有变化时重画，画面层单独推。
+- 界面层：Display.add_channel() 开的 BGRA8888 叠加层，没画到的地方全透明、露出底层；界面只在有变化时
+  重画，画面层单独推。磨砂玻璃分在两层：底层把那几块画面模糊掉，界面层盖一块均匀的半透明白。
 界面层上的颜色一律用 Color.from_rgba 明写 alpha（不透明就是 1.0），不依赖 RGB 转 BGRA 时怎么填 alpha。
 界面层用不了（打不开，或建图、取色、上屏任何一步出错）就关掉它、退回单层：画面并进界面那张图，
-随界面每 0.5 秒重画一次。
+随界面每 0.5 秒重画一次，玻璃底换成不透明的浅色。
 """
 
 from __future__ import annotations
@@ -18,14 +18,14 @@ from __future__ import annotations
 import contextlib
 import sys
 
-from .canvas import FONT, HEIGHT, SIZES, UNDER, WIDTH, Canvas, Color, baseline
+from .canvas import FONT, FROST, HEIGHT, SIZES, SOFTEN, UNDER, WIDTH, Canvas, Color, Pane, baseline, pane_boxes
+
+
+Font = tuple[str, float, int]  # 载入时起的名字、缩放、字母 y 在基线以下的高度
 
 
 def _report(text: str) -> None:
     print(f"NomaCook：{text}", file=sys.stderr, flush=True)
-
-
-Font = tuple[str, float, int]  # 载入时起的名字、缩放、字母 y 在基线以下的高度
 
 
 class MaixCanvas(Canvas):
@@ -81,6 +81,16 @@ class MaixCanvas(Canvas):
         if w > 0 and h > 0:
             self._paint(lambda: self.img.draw_rect(x, y, w, h, self._color(color), thickness=-1))
 
+    def frost(self, x: int, y: int, w: int, h: int) -> None:
+        if not self.overlay:
+            # 单层：RGB 图上画不出半透明，用盖在深色底上的那种浅色。
+            self.rect(x, y, w, h, tuple(round((255 * FROST + v * (255 - FROST)) / 255) for v in UNDER))  # type: ignore[arg-type]
+            return
+        # draw_edges 的 fill=True 是 cv::rectangle(左上, 右下)，直接替换像素。
+        right, bottom = x + w - 1, y + h - 1
+        corners = [[x, y], [right, y], [right, bottom], [x, bottom]]
+        self._paint(lambda: self.img.draw_edges(corners, self.mod.Color.from_rgba(255, 255, 255, FROST / 255), fill=True))
+
     def text(self, x: int, y: int, s: str, color: Color, size: int, bold: bool = False) -> None:
         if not s:
             return
@@ -126,6 +136,16 @@ def load_fonts(image) -> dict[int, Font]:  # noqa: ANN001
     return found
 
 
+def blur(image, img, width: int, height: int, panes: tuple[Pane, ...]) -> None:  # noqa: ANN001
+    """把玻璃底下的画面模糊掉：裁下来缩小再放大，按圆角一条条贴回去，不露方角。都是 C++ 接口。"""
+    way = image.ResizeMethod
+    for x, y, w, h, rows in pane_boxes(panes, width, height):
+        small = img.crop(x, y, w, h).resize(max(2, w // SOFTEN), max(2, h // SOFTEN), method=way.AREA)
+        soft = small.resize(w, h, method=way.BILINEAR)
+        for inset, top, count in rows:
+            img.draw_image(x + inset, y + top, soft.crop(inset, top, w - 2 * inset, count))
+
+
 class MaixDevice:
     def __init__(self) -> None:
         from maix import app, display, image, touchscreen
@@ -138,6 +158,7 @@ class MaixDevice:
         self.base = None  # 单层时：最近一张取景画面（preview.Frame），重画界面时才转换
         self._picture_ok = True  # 最近一次画面转成图像成功没有
         self._solid: dict[Color, object] = {}
+        self._soft = True  # 模糊能不能用；出过错就不再试，只剩均匀的半透明白
         self._reported: set[str] = set()
 
     def _report_once(self, text: str) -> None:
@@ -179,6 +200,11 @@ class MaixDevice:
     @property
     def is_open(self) -> bool:
         return self.screen is not None
+
+    @property
+    def single(self) -> bool:
+        """单层显示：画面并在界面图里，画面更新要连界面一起重画。"""
+        return self.ui is None
 
     def need_exit(self) -> bool:
         return bool(self.app.need_exit())
@@ -237,13 +263,8 @@ class MaixDevice:
             self._report_once(f"取景画面转不成图像（{type(exc).__name__}），显示深色底")
             return None
 
-    @property
-    def single(self) -> bool:
-        """单层显示：画面并在界面图里，画面更新要连界面一起重画。"""
-        return self.ui is None
-
-    def show_base(self, frame, color: Color = UNDER) -> bool:  # noqa: ANN001
-        """底层换成这张取景画面（preview.Frame）；None 时换成纯色底（没有画面是深色底，退出时是黑）。
+    def show_base(self, frame, color: Color = UNDER, panes: tuple[Pane, ...] = ()) -> bool:  # noqa: ANN001
+        """底层换成这张取景画面（preview.Frame），panes 那几块模糊；None 时换成纯色底（没有画面是深色底，退出时是黑）。
         返回这张画面能不能看到：转不成图像或推不上去时是 False。"""
         if self.screen is None:
             return False
@@ -251,6 +272,12 @@ class MaixDevice:
             self.base = frame  # 单层：下次重画界面时并进去，先看上一张成不成，画界面时以实际为准
             return self._picture_ok
         img = self._image(frame) if frame is not None else None
+        if img is not None and panes and self._soft:
+            try:
+                blur(self.image, img, frame.width, frame.height, panes)
+            except Exception as exc:
+                self._soft = False
+                self._report_once(f"画面模糊用不了（{type(exc).__name__}），文字底只有半透明白")
         try:
             shown = self.screen.show(img if img is not None else self._solid_image(color), fit=self.image.Fit.FIT_COVER)
             # MaixPy 的 show 返回 err.Err，出错时可能不抛异常。ERR_NONE 固定是 0，直接返回整数时非零就是失败。

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
 from . import preview
@@ -18,7 +19,7 @@ from .harness import BUSY_NOTICE, Busy, Harness, Notice, Paths, preflight
 from .logs import LogFollower, remove_log
 from .home import Home
 from .owner import OwnerRecord, hold_lock, recover
-from .screens import Page, draw
+from .screens import CARDS, Button, Page, draw
 
 FRAME = 0.5  # 至少每 0.5 秒看一次界面内容变没变，变了才重画（计时每秒变）
 TICK = 0.03
@@ -57,6 +58,9 @@ class App:
         self.dirty = True
         self.next_frame = 0.0
         self.drawn: Page | None = None  # 屏幕上现在是哪一页；内容没变就不画也不推
+        # 画好的那张：(除倒计时和闪烁以外的内容, 画布, 按钮)。只有它们变时，在这张上只重画那张卡。
+        self.still: tuple[Page, Any, list[Button]] | None = None
+        self.panes: tuple = ()  # 屏幕上的磨砂玻璃：推取景画面时把这几块模糊掉
         self.exit_requested = False
         self.unclean_shown = False  # 「后台还有语音程序没退出」的提示是否已经上过屏
         self.notice_until: float | None = None
@@ -116,7 +120,7 @@ class App:
     def _open_screen(self) -> bool:
         """打开屏幕和触摸。失败（例如显示被别的程序占着）时记一行，不以未处理异常退出。"""
         self.controller.picture = False  # 刚打开时底层是深色底
-        self.drawn = None
+        self.drawn = self.still = None
         try:
             self.device.open()
             return True
@@ -144,7 +148,7 @@ class App:
                 continue
             voice.apply(event, now, wall)
             if event.kind in {"dl", "flush"}:
-                continue  # 语音块每秒几十行，屏幕上没有随它变的内容
+                continue  # 语音块每秒几十行：不为它马上重画，「在说」的小签等下一次定时检查（最多半秒）
             if event.kind == "tool_done":
                 # 语音动作之后马上刷新屏幕上的步骤。
                 self.link.refresh()
@@ -183,12 +187,12 @@ class App:
     def _show_picture(self) -> None:
         """推取景画面。画面有没有真的上屏变了就重画界面：没有画面时要明说。"""
         frame = self.preview.frame
-        picture = self.device.show_base(frame) is not False and frame is not None
+        picture = self.device.show_base(frame, panes=self.panes) is not False and frame is not None
         if picture != self.controller.picture:
             self.controller.picture = picture
             self.dirty = True
         if self.device.single:
-            self.drawn = None  # 画面在界面图里：到下一次定时连界面一起重画
+            self.drawn = self.still = None  # 画面在界面图里：到下一次定时连界面一起重画
 
     def _draw(self, now: float, exiting: bool = False) -> None:
         page = self.controller.page(now)
@@ -197,17 +201,30 @@ class App:
             self.dirty = False
             self.next_frame = now + FRAME
             return
-        canvas = self.device.canvas()
-        if canvas.picture is not None:
-            self.controller.picture = canvas.picture  # 单层：以这一帧实际并进来没有为准
-            page = self.controller.page(now)
-        self.controller.show(page, draw(canvas, page))
+        still = replace(page, timer="", flash=False)
+        if self.still is not None and self.still[0] == still:
+            _, canvas, buttons = self.still
+            if page.screen in CARDS and not page.collapsed:
+                CARDS[page.screen](canvas, page)
+        else:
+            canvas = self.device.canvas()
+            if canvas.picture is not None:
+                self.controller.picture = canvas.picture  # 单层：以这一帧实际并进来没有为准
+                page = self.controller.page(now)
+                still = replace(page, timer="", flash=False)
+            buttons = draw(canvas, page)
+            self.still = still, canvas, buttons
+        self.controller.show(page, buttons)
         if not exiting and (self.controller.stop or self.exit_requested):
             return  # 画的途中收到退出信号：这一帧已失效，不上屏
         if self.device.show(canvas) is False:
-            self.drawn = None
+            self.drawn = self.still = None
             return  # 界面层出错，设备已退回单层：下一帧马上重画
         self.drawn = page
+        if canvas.panes != self.panes:
+            self.panes = canvas.panes
+            if self.preview.frame is not None and not self.device.single and not exiting:
+                self._show_picture()  # 玻璃的位置变了：马上按新位置模糊，不等下一张画面
         if not self.controller.harness_clean:
             self.unclean_shown = True
         self.dirty = False

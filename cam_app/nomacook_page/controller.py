@@ -21,7 +21,7 @@ import math
 from typing import Any
 
 from .logs import Voice
-from .screens import FOLDABLE, OFFLINE_TEXT, STEP_BUTTONS, Button, Page
+from .screens import AMBER, CORAL, FOLDABLE, GREEN, LABELS, MUTED, OFFLINE_TEXT, SAGE, Button, Line, Page
 
 BRIDGE_GRACE = 3.0
 BACKEND_GRACE = 5.0
@@ -30,13 +30,14 @@ TOAST_FAIL = 7.0
 EXIT_CONFIRM = 3.0
 # 按下后一直没有结果时，按钮恢复可点（Bridge 每个动作最长 12 秒）。
 PENDING_LIMIT = 16.0
+READ_TOOLS = {"get_cooking_context"}
 UNKNOWN_TEXT = "没有等到结果，不确定有没有生效，请看手机上的步骤。"
 # 换步骤之前就到的字幕在新步骤里不再显示，不让上一步的话盖在新步骤上。
 # 留 2 秒余量：确认步骤的那句口播可能比屏幕读到新步骤早一点点到。
 STEP_GRACE = 2.0
 # 这 2 秒里到的那句：换步前就被打断的立刻让开，没打断的说完再留 3 秒。
 STEP_LINGER = 3.0
-# 刚到点时整屏闪这么久，之后静止。
+# 刚到点时「时间到」大卡闪这么久，之后静止。
 FLASH_SECONDS = 10.0
 FLASH_HALF = 0.5
 _UNSET = object()
@@ -176,10 +177,29 @@ class Controller:
             return "网络断了", "先关小火。语音连接恢复后会回到这一步，也可以在手机上继续。"
         return None
 
-    def _toast(self, now: float) -> str:
+    def _toast(self, now: float) -> Line | None:
         if self.toast and now >= self.toast[2]:
             self.toast = None
-        return self.toast[0] if self.toast else ""
+        return Line(self.toast[0], SAGE if self.toast[1] else CORAL, "toast") if self.toast else None
+
+    def _speech(self, now: float) -> Line | None:
+        text = "" if self._stale_subtitle(now) else self.voice.caption(now)  # 上一步的话，不留在新步骤上
+        return Line(text, None, "speech") if text else None
+
+    def _status(self, now: float, session: dict[str, Any]) -> Line:
+        """在说、在听、正在调用工具、启动中、已暂停。"""
+        if self.voice.speaking(now):
+            return Line("在说", CORAL)
+        tool = self.voice.current_tool(now)
+        if tool:
+            return Line("正在读取步骤…" if tool in READ_TOOLS else "正在提交…", AMBER)
+        if not self.voice.ever_ready or self.voice.link != "ready":
+            return Line("语音启动中…", MUTED)
+        if session.get("state") == "paused":
+            return Line("已暂停 · 说“继续”或点继续", MUTED)
+        if (session.get("step") or {}).get("awaiting_confirmation"):
+            return Line("在听 · 说“好了”进入下一步", GREEN)
+        return Line("在听", GREEN)
 
     def page(self, now: float) -> Page:
         page = self._page(now)
@@ -187,7 +207,7 @@ class Controller:
             if self._screen != "timeup":
                 self._timeup_since = now
             shown = now - self._timeup_since
-            page.flash = shown < FLASH_SECONDS and int(shown / FLASH_HALF) % 2 == 0
+            page.flash = shown < FLASH_SECONDS and int(shown / FLASH_HALF) % 2 == 1
         self._screen = page.screen
         if self.collapsed and page.screen in FOLDABLE:
             # 收起后看不见的内容不放进页面：它们变了也不用重画。
@@ -220,19 +240,17 @@ class Controller:
             return Page("notice", heading=heading, detail=detail, buttons=buttons, pending=self.pending)
         session = self._session()
         base = self._base(session)
-        base.toast, base.pending = self._toast(now), self.pending
-        if not self._stale_subtitle(now):  # 上一步的话，不留在新步骤上
-            base.subtitle = self.voice.caption(now)
-        base.speaking = self.voice.speaking(now)
+        toast = self._toast(now)
+        base.line, base.pending = toast or self._speech(now), self.pending
         time_up = self._time_up(now)
         offline = self._offline(now, wait=not time_up)
         if offline is not None:
             if time_up:
                 page = self._blocked_timeup(offline[0], offline[1] + "恢复后再确认这一步。", [])
-                page.toast = base.toast
+                page.line = toast
                 return page
             base.screen, base.heading, base.detail = "offline", offline[0], offline[1]
-            base.buttons = []
+            base.buttons, base.line = [], toast
             return base
         if session is None:
             ended = (self.status or {}).get("ended")
@@ -263,6 +281,10 @@ class Controller:
             base.screen = "timeup"
         else:
             base.screen, base.timer = "timer", clock_text(math.ceil(left))
+        if base.screen != "main":
+            base.line = toast  # 计时和时间到不出字幕，也不写在说、在听
+        elif base.line is None:
+            base.status = self._status(now, session)
         return base
 
     def _time_left(self, session: dict[str, Any], fetched_at: float, now: float) -> float | None:
@@ -314,10 +336,8 @@ class Controller:
         page.index = step.get("index") if isinstance(step.get("index"), int) else None
         page.count = step.get("count") if isinstance(step.get("count"), int) else None
         page.title = str(step.get("title") or "")
-        page.todo = "".join(str(text) for text in step.get("instructions") or [])
-        page.prompt = str(step.get("completion_prompt") or "")
         page.paused = session.get("state") == "paused"
-        page.buttons = [name for name in session.get("buttons") or [] if name in STEP_BUTTONS]
+        page.buttons = [name for name in session.get("buttons") or [] if name in LABELS]
         return page
 
     # 触摸

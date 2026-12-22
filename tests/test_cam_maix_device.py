@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "cam_app"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from nomacook_page.canvas import UNDER, baseline  # noqa: E402
+from nomacook_page.canvas import FROST, UNDER, baseline  # noqa: E402
 from nomacook_page.preview import Frame  # noqa: E402
 from nomacook_page.screens import BUTTON_H, INK, WHITE  # noqa: E402
 from tests.fake_maix import CURRENT, FONTS, Pixels, above, glyph, split, text_size  # noqa: E402
@@ -44,11 +44,18 @@ class FakeImage(Pixels):
         self.ops.append(("text", x, y, s, color))
         super().draw_string(x, y, s, color, scale)
 
-    def resize(self, width: int, height: int) -> "FakeImage":
+    def crop(self, x: int, y: int, w: int, h: int) -> "FakeImage":
+        if "crop" in FAIL:
+            raise RuntimeError("crop failed")
+        image = FakeImage(w, h, self.format)
+        image.data = self.cropped(x, y, w, h)
+        return image
+
+    def resize(self, width: int, height: int, method: str = "nearest") -> "FakeImage":
         if "resize" in FAIL:
             raise RuntimeError("resize failed")
         image = FakeImage(width, height, self.format, source=self)
-        image.data = self.scaled(width, height)
+        image.data = self.averaged(width, height) if method == "area" else self.scaled(width, height)
         return image
 
 
@@ -93,6 +100,7 @@ def fake_maix(log: list, channel_error: bool = False, from_bytes_error: bool = F
         from_rgba=from_rgba,
     )
     image.Image = FakeImage
+    image.ResizeMethod = types.SimpleNamespace(NEAREST="nearest", BILINEAR="bilinear", AREA="area")
     image.load_font = lambda name, path, size: FONTS.__setitem__(name, size)
     image.set_default_font = lambda name: CURRENT.__setitem__(0, FONTS[name])
     image.string_size = lambda s, scale=1.0: Size(*text_size(s))
@@ -281,6 +289,90 @@ class MaixDeviceTest(DeviceCase):
         self.overlay_fails("ui_show")
 
 
+class CachedPageTest(DeviceCase):
+    def test_card_drawn_again_equals_a_full_drawing(self) -> None:
+        # 倒计时和「时间到」的闪烁只在画好的那张上重画一块：像素和整屏重画的一模一样，旧数字不残留。
+        from dataclasses import replace
+
+        from nomacook_page.screens import CARDS, Page, draw
+
+        timer = Page("timer", index=2, count=5, title="炒番茄", timer="1:00:00", buttons=["pause", "confirm"], picture=True)
+        for before, after in ((timer, replace(timer, timer="59:59")), (replace(timer, screen="timeup"), replace(timer, screen="timeup", flash=True))):
+            for kwargs in ({}, {"channel_error": True}):
+                with self.subTest(before.screen, **kwargs):
+                    device = self.device(**kwargs)
+                    whole, kept = device.canvas(), device.canvas()
+                    draw(whole, after)
+                    draw(kept, before)
+                    self.assertFalse(kept.img.data == whole.img.data)
+                    panes, done = kept.panes, len(kept.img.ops)
+                    CARDS[after.screen](kept, after)
+                    self.assertTrue(kept.img.data == whole.img.data)
+                    self.assertEqual(kept.panes, panes)
+                    self.assertLess(len(kept.img.ops) - done, len(whole.img.ops) / 3)
+
+
+class GlassTest(DeviceCase):
+    PANE = (24, 244, 592, 128, 16)
+
+    def frame(self) -> Frame:
+        """每个像素都和旁边不一样的棋盘格。"""
+        data = b"".join(bytes([250, 250, 250] if (x + y) % 2 else [10, 10, 10]) for y in range(192) for x in range(256))
+        return Frame(256, 192, 1, data)
+
+    def base(self, device, panes=(PANE,)):  # noqa: ANN001, ANN202
+        self.log.clear()
+        self.assertIs(device.show_base(self.frame(), panes=panes), True)
+        (shown,) = [e for e in self.log if e[0] == "show"]
+        return shown[2]
+
+    def test_glass_is_one_even_white(self) -> None:
+        canvas = self.device().canvas()
+        canvas.glass(*self.PANE)
+        self.assertEqual(canvas.panes, (self.PANE,))
+        self.assertEqual({split(value) for value in canvas.img.data}, {(0, 0, 0, 0), (255, 255, 255, FROST)})
+        canvas.glass(*self.PANE)  # 再画一次不会更白
+        self.assertEqual({split(value) for value in canvas.img.data}, {(0, 0, 0, 0), (255, 255, 255, FROST)})
+        self.assertEqual(len(canvas.panes), 1)
+
+    def test_picture_is_soft_only_under_the_glass(self) -> None:
+        device = self.device()
+        glass = device.canvas()
+        glass.glass(*self.PANE)
+        soft, sharp = self.base(device), self.base(device, ())
+        changed = {i for i, (a, b) in enumerate(zip(soft.data, sharp.data)) if a != b}
+        self.assertGreater(len(changed), 200 * 45)
+        self.assertTrue(all(110 < split(soft.data[i])[0] < 150 for i in changed))  # 棋盘格糊成了灰
+        for i in changed:  # 圆角外不露方角：模糊到的每一点，放大后都在玻璃下面
+            x, y = i % 256 * 5 // 2, i // 256 * 5 // 2
+            self.assertTrue(all(split(glass.img.at(x + dx, y + dy))[3] == FROST for dx in (0, 2) for dy in (0, 2)), (x, y))
+        self.assertEqual(device._picture_ok, True)
+
+    def test_frame_itself_is_not_changed(self) -> None:
+        device, frame = self.device(), self.frame()
+        before = bytes(frame.data)
+        device.show_base(frame, panes=(self.PANE,))
+        self.assertEqual(frame.data, before)
+
+    def test_blur_failure_leaves_plain_white_glass(self) -> None:
+        from contextlib import redirect_stderr
+
+        device = self.device()
+        sharp = self.base(device, ()).data
+        FAIL.add("crop")
+        with redirect_stderr(self.err):
+            self.assertTrue(self.base(device).data == sharp)  # 画面照推，只是不模糊
+            FAIL.clear()
+            self.assertTrue(self.base(device).data == sharp)  # 不反复试
+        self.assertEqual(self.err.getvalue().count("画面模糊用不了"), 1)
+
+    def test_single_layer_glass_is_a_light_solid(self) -> None:
+        canvas = self.device(channel_error=True).canvas()
+        canvas.glass(*self.PANE)
+        self.assertEqual(len(set(canvas.img.data)), 2)
+        self.assertGreater(min(split(canvas.img.at(300, 300))[:3]), 170)  # 深色字看得清
+
+
 class PixelTest(DeviceCase):
     """真正画出来的像素：同一块底板一种颜色，只有全透明和不透明，圆角不鼓。"""
 
@@ -344,7 +436,7 @@ class PixelTest(DeviceCase):
         # Codex 第 4 轮建议 2：string_size 的高度含基线以下的部分，draw_string 定基线时不含。有没有下沿、
         # 有没有标点，基线都要落在同一行，和电脑渲染的一样。
         canvas = self.device().canvas()
-        for size in (22, 30, 60):
+        for size in (22, 30, 88):
             for text in ("炒番茄", "02:30", "说…", "gy", "做菜，2分y", "NomaCook"):
                 with self.subTest(text, size=size):
                     canvas.img.ops.clear()
@@ -386,7 +478,9 @@ class PixelTest(DeviceCase):
     def test_board_self_check_passes(self) -> None:
         check = self.check()
         self.assertEqual(check.run(), [])
-        self.assertIn("画一屏", "".join(check.notes))
+        notes = "\n".join(check.notes)
+        for words in ("2-main-speaking ", "3-timer ", "只重画计时卡", "模糊", "转发一帧", "读一张", "上下留白"):
+            self.assertIn(words, notes)
 
     def test_board_self_check_finds_translucent_colours(self) -> None:
         # 颜色带了 alpha：draw_rect 会混合、draw_circle 是替换，自检要报出坐标和值。

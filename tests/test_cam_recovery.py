@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import re
 import math
 import os
 import signal
@@ -659,9 +660,11 @@ class PreviewPageTest(Case):
         self.assertEqual(device.bases, [])  # 没有画面：底层保持打开屏幕时的深色底
         preview.write(self.paths.preview, preview.Frame(2, 1, 3, b"abcdef"))
         app.frame()
-        self.assertEqual(device.bases, [3])
+        first = len(device.bases)
+        self.assertEqual(set(device.bases), {3})  # 界面第一次画出玻璃底时，同一张按它的位置再推一次
         app.frame()
-        self.assertEqual(device.bases, [3])  # 同一帧不重推
+        self.assertEqual(len(device.bases), first)  # 之后同一帧不重推
+        device.bases = [3]
         preview.write(self.paths.preview, preview.Frame(2, 1, 6, b"ghijkl"))
         now[0] += 0.1
         app.frame()
@@ -687,12 +690,12 @@ class PreviewPageTest(Case):
 
         self.assertIn("没有摄像头画面", text())
         preview.write(self.paths.preview, preview.Frame(2, 1, 3, b"abcdef"))
-        self.assertIn("都在画面里", text())
+        self.assertIn("都要在画面里", text())
         now[0] += preview.STALE + 0.1
         app.next_frame = now[0] + 100  # 不靠定时刷新
         self.assertIn("没有摄像头画面", text())
         # 画面文件是好的，但底层推不上去：屏幕上仍是深色底，照样说没有画面。
-        device.show_base = lambda *_args: False  # type: ignore[method-assign]
+        device.show_base = lambda *_args, **_kwargs: False  # type: ignore[method-assign]
         preview.write(self.paths.preview, preview.Frame(2, 1, 6, b"abcdef"))
         app.frame()
         app.next_frame = 0
@@ -723,7 +726,7 @@ class PreviewPageTest(Case):
         preview.write(self.paths.preview, preview.Frame(2, 1, 6, b"abcdef"))
         now[0] += 0.6
         app.frame()
-        self.assertIn("都在画面里", device.canvases[-1].all_text())
+        self.assertIn("都要在画面里", device.canvases[-1].all_text())
 
     def test_no_base_frames_once_exiting(self) -> None:
         now = [100.0]
@@ -794,7 +797,7 @@ class PreviewPageTest(Case):
 
 
 class RedrawTest(Case):
-    """界面内容没变就不画、不推；倒计时每秒一次。取景底层照常更新。"""
+    """界面内容没变就不画、不推；倒计时每秒一次，只画计时那一小块。取景底层照常更新。"""
 
     TIMER = {"status": "scheduled", "remaining_seconds": 600, "elapsed": False, "for_current_step": True, "due_at": "2026-01-01T00:10:00Z"}
 
@@ -854,16 +857,39 @@ class RedrawTest(Case):
                     self.assertEqual((made, shown), (0, 0))
                     self.assertGreater(bases, 100)  # 取景画面一张不少
 
-    def test_countdown_redraws_once_a_second(self) -> None:
+    def test_countdown_redraws_once_a_second_on_a_cached_page(self) -> None:
         self.session = {"timer": self.TIMER}
         self.play(1)
         before = self.text()
-        self.assertIn(self.play(10)[1], (9, 10, 11))
+        made, shown, _ = self.play(10)
+        self.assertEqual(made, 0)  # 卡片和按钮用画好的那张
+        self.assertIn(shown, (9, 10, 11))
         self.assertNotEqual(self.text(), before)
+        self.assertEqual(len(re.findall(r"\d\d:\d\d", self.text())), 1)  # 旧的秒数不残留
         self.assertIn("下一步", self.text())
         self.app.controller.collapsed = True
         self.play(1)
         self.assertEqual(self.play(10)[:2], (0, 0))  # 收起时看不到倒计时，不画
+
+    def test_speaking_redraws_only_where_it_shows(self) -> None:
+        # 开口、说完各换一次「在说 / 在听」小签；收起和计时时屏幕上没有它，一次也不画。
+        for name, timer, collapsed, times in (("做菜", None, False, 2), ("收起", None, True, 0)):
+            with self.subTest(name):
+                self.session, self.app.controller.collapsed = {"timer": timer}, collapsed
+                self.play(1)
+                self.app.controller.voice.speaking_until = self.now[0] + 1
+                self.assertEqual(self.play(3)[1], times)
+        self.session, self.app.controller.collapsed = {"timer": self.TIMER}, False
+        self.play(1)
+        self.app.controller.voice.speaking_until = self.now[0] + 1
+        self.assertEqual(self.play(3)[0], 0)
+
+    def test_time_up_flash_redraws_only_the_card(self) -> None:
+        self.session = {"timer": {**self.TIMER, "elapsed": True}}
+        self.play(1)
+        made, shown, _ = self.play(5)
+        self.assertEqual(made, 0)
+        self.assertIn(shown, (9, 10, 11))  # 每半秒换一次颜色
 
     def test_visible_changes_are_drawn_once(self) -> None:
         controller = self.app.controller

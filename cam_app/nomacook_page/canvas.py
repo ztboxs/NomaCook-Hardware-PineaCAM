@@ -2,8 +2,9 @@
 
 基本操作：fill、rect、text、measure。圆角、圆、描边和换行都由它们组合，两种实现画出来的形状逐像素一致。
 
-颜色都不透明。取景式页面的画布一开始是全透明的，没画到的地方露出摄像头画面；画上去的颜色直接替换
-该处像素。没有界面层可用时，画布一开始就是取景画面（没有画面是深色底 UNDER）。
+取景式页面的画布一开始是全透明的，没画到的地方露出摄像头画面；画上去的颜色直接替换该处像素。
+颜色都不透明，只有磨砂玻璃 glass 例外：画布上是一块浓度一致的半透明白，位置记在 panes 里，显示底层时把
+那几块画面模糊掉（blur）。没有界面层可用时，画布一开始就是取景画面（没有画面是深色底 UNDER）。
 """
 
 from __future__ import annotations
@@ -16,11 +17,15 @@ WIDTH, HEIGHT = 640, 480
 FONT = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
 NO_LINE_START = "，。、；：！？）」』”’…,.;:!?)"
 # 页面用到的全部字号。MaixPy 每个字号单独载入一次。
-SIZES = (22, 24, 26, 28, 30, 32, 44, 52, 60)
+SIZES = (22, 24, 26, 28, 30, 32, 36, 44, 52, 60, 88)
 
 Color = tuple[int, int, int]
 
 UNDER: Color = (52, 54, 77)  # 没有画面时的深色底
+FROST = 158  # 磨砂玻璃上白色的不透明度（0–255），约 62%
+SOFTEN = 6  # 模糊：把画面缩小到几分之一再放大回来
+
+Pane = tuple[int, int, int, int, int]  # 一块玻璃：x、y、w、h、圆角半径
 
 
 def baseline(size: int) -> int:
@@ -33,11 +38,35 @@ def middle(size: int) -> int:
     return round(size * 0.8)
 
 
+def round_rows(w: int, h: int, r: float) -> list[tuple[int, int, int]]:
+    """圆角矩形按行拆成互不重叠的横条：[(两边各缩进多少, 从第几行起, 几行)]。"""
+    r = min(r, w / 2, h / 2)
+    insets = [round(r - math.sqrt(r * r - (r - i - 0.5) ** 2)) for i in range(int(r))]
+    rows, start = [], 0
+    for i, inset in enumerate(insets):
+        if i + 1 == len(insets) or insets[i + 1] != inset:
+            rows += [(inset, start, i + 1 - start), (inset, h - i - 1, i + 1 - start)]
+            start = i + 1
+    return rows + ([(0, start, h - 2 * start)] if h > 2 * start else [])
+
+
+def pane_boxes(panes: tuple[Pane, ...], width: int, height: int) -> list[tuple[int, int, int, int, list[tuple[int, int, int]]]]:
+    """玻璃在取景小图上的位置：[(x, y, w, h, 圆角的横条)]。往里取整，模糊的部分不会露到玻璃外面。"""
+    found = []
+    for x, y, w, h, r in panes:
+        left, top = math.ceil(x * width / WIDTH), math.ceil(y * height / HEIGHT)
+        right, bottom = (x + w) * width // WIDTH, (y + h) * height // HEIGHT
+        if right - left > 1 and bottom - top > 1:
+            found.append((left, top, right - left, bottom - top, round_rows(right - left, bottom - top, r * width / WIDTH)))
+    return found
+
+
 class Canvas:
     width = WIDTH
     height = HEIGHT
     # 取景画面有没有并进这张图。None：画面不在这张图上（两层显示，或电脑上渲染）。
     picture: bool | None = None
+    panes: tuple[Pane, ...] = ()  # 画过的磨砂玻璃
 
     # 由实现提供
 
@@ -45,6 +74,10 @@ class Canvas:
         raise NotImplementedError
 
     def rect(self, x: int, y: int, w: int, h: int, color: Color) -> None:
+        raise NotImplementedError
+
+    def frost(self, x: int, y: int, w: int, h: int) -> None:
+        """一块半透明白，直接替换像素：不和已有像素混合，整块浓度才一致。"""
         raise NotImplementedError
 
     def text(self, x: int, y: int, s: str, color: Color, size: int, bold: bool = False) -> None:
@@ -60,15 +93,21 @@ class Canvas:
 
         不用 MaixPy 的 draw_circle：直径是 2r+1，比条身高；而且只有正中一行画满半径，会凸出一个尖。
         """
-        r = min(r, w / 2, h / 2)
-        insets = [round(r - math.sqrt(r * r - (r - i - 0.5) ** 2)) for i in range(int(r))]
-        start = 0
-        for i, inset in enumerate(insets):
-            if i + 1 == len(insets) or insets[i + 1] != inset:
-                for top in (y + start, y + h - i - 1):
-                    self.rect(x + inset, top, w - 2 * inset, i + 1 - start, color)
-                start = i + 1
-        self.rect(x, y + start, w, h - 2 * start, color)
+        for inset, top, rows in round_rows(w, h, r):
+            self.rect(x + inset, y + top, w - 2 * inset, rows, color)
+
+    def glass(self, x: int, y: int, w: int, h: int, r: int) -> None:
+        """磨砂玻璃底，上面用深色字。在同一处再画一次就是把上面的字擦掉。"""
+        if (x, y, w, h, r) not in self.panes:
+            self.panes += ((x, y, w, h, r),)
+        for inset, top, rows in round_rows(w, h, r):
+            self.frost(x + inset, y + top, w - 2 * inset, rows)
+
+    def edged_text(self, x: int, y: int, s: str, color: Color, edge: Color, size: int, bold: bool = False) -> None:
+        """描边字：先往八个方向各错开画一遍描边色，约 2px 宽，再画字。"""
+        for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, -1), (-1, 1), (1, 1)):
+            self.text(x + dx, y + dy, s, edge, size, bold and dx > 0)  # 加粗只往右多一列
+        self.text(x, y, s, color, size, bold)
 
     def circle(self, cx: int, cy: int, r: int, color: Color) -> None:
         self.round_rect(cx - r, cy - r, 2 * r + 1, 2 * r + 1, r + 0.5, color)
@@ -152,11 +191,26 @@ class PillowCanvas(Canvas):
     def measure(self, s: str, size: int) -> int:
         return round(self.fonts[size].getlength(s)) if s else 0
 
+    def frost(self, x: int, y: int, w: int, h: int) -> None:
+        self.draw.rectangle((x, y, x + w - 1, y + h - 1), fill=(255, 255, 255, FROST))
+
     def composite(self, background=None):  # noqa: ANN001, ANN201
-        """叠到底图（RGB 的 PIL 图，即取景画面）上；没有底图时叠到深色底上。"""
+        """叠到底图（RGB 的 PIL 图，即取景画面）上；没有底图时叠到深色底上。玻璃底下的画面和板上一样，
+        在 256×192 的小图上模糊再放大。"""
         from PIL import Image
 
         base = Image.new("RGBA", (WIDTH, HEIGHT), UNDER) if background is None else background.convert("RGBA")
+        if background is not None and self.panes:
+            small = background.convert("RGB").resize((256, 192), Image.Resampling.BOX)
+            mask = Image.new("L", small.size, 0)
+            for x, y, w, h, rows in pane_boxes(self.panes, *small.size):
+                part = small.crop((x, y, x + w, y + h))
+                soft = part.resize((max(2, w // SOFTEN), max(2, h // SOFTEN)), Image.Resampling.BOX)
+                small.paste(soft.resize((w, h), Image.Resampling.BILINEAR), (x, y))
+                for inset, top, count in rows:
+                    mask.paste(255, (x + inset, y + top, x + w - inset, y + top + count))
+            size = (WIDTH, HEIGHT)
+            base.paste(small.resize(size, Image.Resampling.BILINEAR), (0, 0), mask.resize(size, Image.Resampling.BILINEAR))
         return Image.alpha_composite(base, self.image).convert("RGB")
 
     def save(self, path: str, background=None) -> None:  # noqa: ANN001
@@ -170,6 +224,19 @@ class RecordingCanvas(Canvas):
         self.texts: list[dict[str, Any]] = []
         self.fills: list[Color] = []
         self.rects: list[tuple[int, int, int, int, Color]] = []
+        self.frosts: list[tuple[int, int, int, int]] = []
+
+    def glass(self, x: int, y: int, w: int, h: int, r: int) -> None:
+        self._cover(x, y, w, h)
+        super().glass(x, y, w, h, r)
+
+    def round_rect(self, x: int, y: int, w: int, h: int, r: float, color: Color) -> None:
+        self._cover(x, y, w, h)
+        super().round_rect(x, y, w, h, r, color)
+
+    def _cover(self, x: int, y: int, w: int, h: int) -> None:
+        """被后画的底板整个盖住的字，屏幕上就没有了。"""
+        self.texts = [t for t in self.texts if t["x"] < x or t["x"] + t["w"] > x + w or not y <= t["y"] < y + h]
 
     @staticmethod
     def _width(s: str, size: int) -> int:
@@ -180,6 +247,13 @@ class RecordingCanvas(Canvas):
 
     def rect(self, x: int, y: int, w: int, h: int, color: Color) -> None:
         self.rects.append((x, y, w, h, color))
+
+    def frost(self, x: int, y: int, w: int, h: int) -> None:
+        self.frosts.append((x, y, w, h))
+
+    def edged_text(self, x: int, y: int, s: str, color: Color, edge: Color, size: int, bold: bool = False) -> None:
+        self.text(x, y, s, color, size, bold)
+        self.texts[-1]["edge"] = edge
 
     def text(self, x: int, y: int, s: str, color: Color, size: int, bold: bool = False) -> None:
         assert size in SIZES, size

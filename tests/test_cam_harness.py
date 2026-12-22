@@ -467,7 +467,8 @@ class FakeDevice:
         self.canvases.append(canvas)
         return canvas
 
-    def show_base(self, frame, color=(52, 54, 77)) -> None:  # noqa: ANN001
+    def show_base(self, frame, color=(52, 54, 77), panes=()) -> None:  # noqa: ANN001
+        self.panes = panes
         self.bases.append(frame.seq if frame is not None else color)
 
     def show(self, canvas: RecordingCanvas) -> None:
@@ -525,7 +526,7 @@ class RunnerTest(Fixture):
         return app, link
 
     def test_trace_lines_do_not_redraw(self) -> None:
-        # 语音块每秒几十行，屏幕上没有随它变的内容：不触发重画，在说还是在听照样记着（字幕保留多久要用）。
+        # 语音块每秒几十行：不为它马上重画，在说还是在听照样记着（字幕保留多久要用）。
         app, _ = self.app(FakeDevice())
         app.clock = lambda: 100.0
         app.dirty = False

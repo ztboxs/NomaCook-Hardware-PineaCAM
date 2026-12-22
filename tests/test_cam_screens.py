@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import math
 import copy
+import math
 import os
 import sys
 import tempfile
@@ -17,7 +17,19 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from nomacook_page.canvas import HEIGHT, WIDTH, RecordingCanvas  # noqa: E402
 from nomacook_page.controller import BRIDGE_GRACE, Controller, clock_text  # noqa: E402
 from nomacook_page.logs import SUBTITLE_HOLD, Event  # noqa: E402
-from nomacook_page.screens import BUTTON_H, BUTTON_Y, Button, CORAL, CORAL_DARK, INK, TIMEUP, TODO, WHITE, draw  # noqa: E402
+from nomacook_page.screens import (  # noqa: E402
+    BUTTON_H,
+    BUTTON_Y,
+    CORAL,
+    CORAL_DARK,
+    CORAL_LIGHT,
+    INK,
+    TIMEUP,
+    WHITE,
+    Button,
+    apart,
+    draw,
+)
 
 NOW = 1000.0
 STEP = {
@@ -75,6 +87,18 @@ def render(c: Controller, now: float = NOW) -> tuple[str, RecordingCanvas, list]
     buttons = draw(canvas, page)
     c.show(page, buttons)
     return page.screen, canvas, buttons
+
+
+def extent(rects: list) -> tuple[int, int, int, int]:
+    """这些矩形合起来的左、上、宽、高。"""
+    left, top = min(r[0] for r in rects), min(r[1] for r in rects)
+    return left, top, max(r[0] + r[2] for r in rects) - left, max(r[1] + r[3] for r in rects) - top
+
+
+def card(canvas: RecordingCanvas) -> tuple:
+    """「时间到」大卡的颜色；没有是空的。"""
+    found = {r[4] for r in canvas.rects if r[2] == 432}
+    return found.pop() if len(found) == 1 else ()
 
 
 class ScreenChoiceTest(unittest.TestCase):
@@ -161,17 +185,16 @@ class ScreenChoiceTest(unittest.TestCase):
                 self.assertEqual(render(c, NOW + 600)[0], expected)
 
     def test_time_up_flashes_at_first_then_stays_still(self) -> None:
-        def whole_screen(c: Controller, now: float) -> bool:
-            return bool(render(c, now)[1].fills)
-
         c = make(status(timer=TIMER), collapsed=True)
         self.assertEqual([b.name for b in render(c, NOW + 149)[2]], ["fold"])
-        # 收起着也整屏弹出，头 10 秒整屏珊瑚色和平时的样子交替。
-        phases = [whole_screen(c, NOW + 150 + i / 2) for i in range(20)]
-        self.assertEqual(phases, [True, False] * 10)
-        self.assertFalse(any(whole_screen(c, NOW + 160 + i / 2) for i in range(20)))
+        # 收起着也自动弹出，头 10 秒大卡在珊瑚底白字和白底珊瑚字之间交替；整屏不闪。
+        phases = [card(render(c, NOW + 150 + i / 2)[1]) for i in range(20)]
+        self.assertEqual(phases, [TIMEUP, WHITE] * 10)
+        self.assertEqual({card(render(c, NOW + 160 + i / 2)[1]) for i in range(20)}, {TIMEUP})
+        _, canvas, buttons = render(c, NOW + 150.5)
+        self.assertEqual(canvas.fills, [])
         # 闪的时候按钮照常在原位。
-        self.assertEqual([b.name for b in render(c, NOW + 150)[2]], ["exit", "pause", "confirm"])
+        self.assertEqual([b.name for b in buttons], ["exit", "pause", "confirm"])
 
     def counting(self, left: int, **extra: object) -> Controller:
         """当前步骤的计时还剩 left 秒，屏幕收起着。"""
@@ -205,7 +228,7 @@ class ScreenChoiceTest(unittest.TestCase):
                 text = canvas.all_text().replace("\n", "")
                 for words in ("时间到", heading, "还没同步", "第 2 / 5 步", "手机上继续"):
                     self.assertIn(words, text)
-                self.assertEqual(canvas.fills, [TIMEUP])  # 同样整屏闪
+                self.assertEqual([card(canvas), card(render(c, NOW + 10.5)[1])], [TIMEUP, WHITE])  # 同样会闪
                 self.assertEqual([b.name for b in buttons], ["exit"])
                 for x in range(0, WIDTH, 40):
                     self.assertIsNone(c.tap(x, BUTTON_Y + 40, NOW + 10))  # 没有能提交的按钮
@@ -314,7 +337,7 @@ class ScreenChoiceTest(unittest.TestCase):
                 self.assertNotIn("还没同步", canvas.all_text())
                 if expected == "timeup":
                     self.assertEqual([b.name for b in buttons], ["exit", "pause", "confirm"])
-                    self.assertFalse(any(r[:4] == (0, 0, WIDTH, HEIGHT) for r in canvas.rects))  # 已经提醒过，不再闪
+                    self.assertEqual({card(render(c, NOW + 40 + i / 2)[1]) for i in range(4)}, {TIMEUP})  # 已经提醒过，不再闪
                 # 之后再断网：旧提醒不会回来。
                 gone = {**value, "backend_reachable": False, "refresh_age_seconds": 30}
                 c.update_status(gone, NOW + 41, None)
@@ -365,7 +388,7 @@ class ScreenChoiceTest(unittest.TestCase):
         c.voice.apply(Event("link", "ready"), NOW + 70)
         screen, canvas, buttons = render(c, NOW + 70)
         self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit", "pause", "confirm"]))
-        self.assertEqual(canvas.fills, [TIMEUP])
+        self.assertEqual([card(canvas), card(render(c, NOW + 70.5)[1])], [TIMEUP, WHITE])
 
     def test_time_up_keeps_unclean_and_used_up_notices(self) -> None:
         for clean, used, words in ((False, False, "后台还有语音程序没退出"), (True, True, "已经重启过")):
@@ -377,16 +400,13 @@ class ScreenChoiceTest(unittest.TestCase):
                 self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit"]))
                 self.assertIn(words, canvas.all_text())
 
-    def test_time_up_while_paused_says_resume_first(self) -> None:
+    def test_time_up_while_paused_only_resumes(self) -> None:
         c = make(status(state="paused", buttons=["resume"], timer={**TIMER, "remaining_seconds": 0}))
-        c.voice.apply(Event("speech", "时间到了，好了就告诉我。"), NOW - 10)
         screen, canvas, buttons = render(c)
         self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit", "resume"]))
-        self.assertIn("已暂停", canvas.all_text())
-        self.assertIn("先点继续，再确认这一步", canvas.all_text())
-        self.assertNotIn("好了就", canvas.all_text())
-        c.voice.apply(Event("speech", "我在说话"), NOW)  # 正在说的话照常显示
-        self.assertIn("我在说话", render(c)[1].all_text())
+        self.assertIn("继续", canvas.all_text())
+        self.assertIsNone(c.tap(524, BUTTON_Y + 42, NOW))  # 「下一步」浅色，点了没反应
+        self.assertEqual(c.tap(320, BUTTON_Y + 42, NOW)[:2], ("touch", "resume"))
 
     def test_completed_and_stopped_in_session(self) -> None:
         for state, words in (("completed", "做好了"), ("stopped", "已结束")):
@@ -494,26 +514,47 @@ class ScreenChoiceTest(unittest.TestCase):
 
 
 class LineTest(unittest.TestCase):
-    def test_step_text_gives_way_to_subtitle(self) -> None:
-        # 平时写这一步要做什么；CAM 说了话换成那句，最多两行，长句截断；说完过一阵换回来。
+    def test_status_gives_way_to_subtitle(self) -> None:
+        # 平时是「在听」；CAM 说了话换成那句，最多三行，长句截断；说完过一阵换回来。
         c = make()
-        self.assertIn("把鸡蛋炒成块后盛入备用盘。", render(c)[1].all_text())
-        c.voice.apply(Event("speech", LONG), NOW)
+        self.assertIn("在听 · 说“好了”进入下一步", render(c)[1].all_text())
+        c.voice.apply(Event("speech", LONG * 2), NOW)
         c.voice.apply(Event("interrupt"), NOW + 1)  # 打断不清字幕
         _, canvas, _ = render(c, NOW + 1)
         rows = [t for t in canvas.texts if t["size"] == 28]
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 3)
         self.assertTrue(rows[0]["s"].startswith("好的，番茄"))
-        self.assertTrue(rows[1]["s"].endswith("…"))
+        self.assertTrue(rows[2]["s"].endswith("…"))
         self.assertNotIn(rows[1]["s"][0], "，。、；：！？")
-        self.assertNotIn("把鸡蛋炒成块", canvas.all_text())
+        self.assertNotIn("在听", canvas.all_text())
+        self.assertEqual(extent(canvas.frosts), (24, 244, 592, 128))
         text = render(c, NOW + SUBTITLE_HOLD + 1)[1].all_text()
         self.assertNotIn("好的，番茄", text)
-        self.assertIn("把鸡蛋炒成块后盛入备用盘。", text)
+        self.assertIn("在听", text)
+        # 行数少时下沿不动，上沿往下收。
+        c.voice.apply(Event("speech", "火关小一点。"), NOW + 30)
+        self.assertEqual(extent(render(c, NOW + 30)[1].frosts), (24, 324, 592, 48))
 
-    def test_no_step_text_draws_no_card(self) -> None:
-        _, canvas, _ = render(make(status(step={**STEP, "instructions": []})))
-        self.assertFalse([r for r in canvas.rects if r[4] == INK and r[1] > 200])
+    def test_voice_status_words(self) -> None:
+        def words(c: Controller, now: float = NOW) -> str:
+            line = c.page(now).status
+            return line.text if line else ""
+
+        c = make()
+        c.voice.apply(Event("tool_start", "get_cooking_context"), NOW)
+        self.assertEqual(words(c), "正在读取步骤…")
+        c.voice.apply(Event("tool_start", "submit_step_intent"), NOW)
+        self.assertEqual(words(c), "正在提交…")
+        self.assertIn("在听", words(c, NOW + 21))  # 没等到结束也不一直挂着
+        c.voice.apply(Event("tool_start", "submit_step_intent"), NOW + 30)
+        c.voice.apply(Event("tool_done"), NOW + 31)
+        self.assertIn("在听", words(c, NOW + 31))
+        c.voice.apply(Event("speech_start"), NOW + 40)
+        starting = Controller(NOW - 60)
+        starting.update_status(copy.deepcopy(STATUS), NOW, None)
+        self.assertEqual(words(starting), "语音启动中…")
+        self.assertEqual(words(make(status(state="paused", buttons=["resume"]))), "已暂停 · 说“继续”或点继续")
+        self.assertEqual(words(make(status(step={**STEP, "awaiting_confirmation": False}))), "在听")
 
     def test_old_step_subtitle_yields_to_new_step(self) -> None:
         c = make()
@@ -576,7 +617,7 @@ class LineTest(unittest.TestCase):
         c.update_status(status(view_ref="view-2"), NOW + 5, None)  # 同一步刷新
         self.assertIn("把鸡蛋盛出备用。", render(c, NOW + 8)[1].all_text())
 
-    def test_subtitle_shown_on_every_screen(self) -> None:
+    def test_subtitle_shown_except_while_timing(self) -> None:
         idle = {**STATUS, "active": False, "session": None}
         values = (
             status(),
@@ -588,9 +629,16 @@ class LineTest(unittest.TestCase):
         )
         for value in values:
             c = make(value)
+            screen, canvas, _ = render(c)
             c.voice.apply(Event("speech", "我在说话"), NOW)
-            with self.subTest(screen=c.page(NOW).screen):
-                self.assertIn("我在说话", render(c)[1].all_text())
+            with self.subTest(screen=screen):
+                text = render(c)[1].all_text()
+                if screen in {"timer", "timeup"}:  # 计时和时间到：字幕、在听、在说都不出
+                    self.assertEqual(text, canvas.all_text())
+                    self.assertNotIn("在听", text)
+                    self.assertNotIn("在说", text)
+                else:
+                    self.assertIn("我在说话", text)
 
 
 class TapTest(unittest.TestCase):
@@ -605,8 +653,8 @@ class TapTest(unittest.TestCase):
         self.assertEqual(c.pending, "confirm")
         _, canvas, _ = render(c)
         self.assertIn("提交中…", canvas.all_text())
-        self.assertIn(CORAL_DARK, {r[4] for r in canvas.rects})  # 等结果：实心深一档
-        self.assertNotIn(CORAL, {r[4] for r in canvas.rects if r[1] >= BUTTON_Y})
+        colors = [{r[4] for r in canvas.rects if x <= r[0] < x + 60 and r[1] >= BUTTON_Y and r[4] != WHITE} for x in (24, 228, 432)]
+        self.assertEqual(colors, [{CORAL_LIGHT}, {CORAL_LIGHT}, {CORAL_DARK}])  # 等结果：深一档，另外两个不能点
 
     def test_previous_is_only_sent_by_a_tap(self) -> None:
         c = make(status(buttons=["previous", "pause", "confirm"], timer={**TIMER, "elapsed": True}))
@@ -617,7 +665,12 @@ class TapTest(unittest.TestCase):
                 self.assertEqual(c.pending, "")  # 到点、换步都不自己提交
         self.assertIn("上一步", render(c)[1].all_text())
         self.assertEqual(self.tap(c, "previous")[:3], ("touch", "previous", "view-1"))
-        self.assertNotIn("上一步", render(make())[1].all_text())  # 第一步：Bridge 不给这个按钮
+        c = make()  # 第一步：Bridge 不给这个按钮，照画、浅一档，点了没有反应
+        _, canvas, buttons = render(c)
+        self.assertIn("上一步", canvas.all_text())
+        self.assertNotIn("previous", [b.name for b in buttons])
+        self.assertIsNone(c.tap(116, BUTTON_Y + 42, NOW))
+        self.assertEqual(c.pending, "")
 
     def test_tap_uses_state_that_was_drawn(self) -> None:
         """刷新到了新状态但屏幕还没重画：提交的仍是用户看到的那一屏。"""
@@ -630,8 +683,9 @@ class TapTest(unittest.TestCase):
     def test_second_tap_while_pending_is_ignored(self) -> None:
         c = make()
         self.tap(c, "confirm")
-        self.assertIsNone(self.tap(c, "pause"))
-        self.assertIsNone(self.tap(c, "confirm"))
+        self.assertEqual([c.tap(x, BUTTON_Y + 42, NOW) for x in (320, 524)], [None, None])  # 还没重画
+        self.assertEqual([b.name for b in render(c)[2]], ["fold", "exit"])
+        self.assertEqual([c.tap(x, BUTTON_Y + 42, NOW) for x in (320, 524)], [None, None])
 
     def test_result_toast(self) -> None:
         c = make()
@@ -660,7 +714,7 @@ class TapTest(unittest.TestCase):
         c = make(status(buttons=["pause"]))
         _, _, buttons = render(c)
         self.assertEqual([b.name for b in buttons], ["fold", "exit", "pause"])
-        self.assertIsNone(c.tap(400, 400, NOW))
+        self.assertIsNone(c.tap(524, 400, NOW))
 
     def test_exit_needs_second_tap_while_cooking(self) -> None:
         c = make()
@@ -739,7 +793,7 @@ class TapTest(unittest.TestCase):
 
 
 class ViewfinderTest(unittest.TestCase):
-    """只有两种状态：收起是一台摄像机，展开是浮在画面上的卡片和按钮。只听用户的，不自动切换。"""
+    """只有两种状态：收起是一台摄像机，展开照负责人的定稿。只听用户的，不自动切换。"""
 
     @staticmethod
     def tap_button(c: Controller, name: str, now: float = NOW):  # noqa: ANN205
@@ -749,39 +803,116 @@ class ViewfinderTest(unittest.TestCase):
     def names(self, c: Controller, now: float = NOW) -> list[str]:
         return [b.name for b in render(c, now)[2]]
 
-    def test_expanded_keeps_the_middle_clear(self) -> None:
-        c = make(status(timer=TIMER, buttons=["previous", "pause", "confirm"]))
-        c.voice.apply(Event("speech", LONG), NOW)
-        _, canvas, buttons = render(c)
-        self.assertEqual([b.name for b in buttons], ["fold", "exit", "previous", "pause", "confirm"])
-        text = canvas.all_text()
-        for word in ("第 2 / 5 步", "炒鸡蛋并盛出", "计时 02:30", "好的，番茄", "上一步", "暂停", "下一步", "收起", "退出"):
-            self.assertIn(word, text)
-        self.assertEqual(canvas.fills, [])  # 不铺底
-        boxes = [(y, y + h) for _, y, _, h, _ in canvas.rects]
-        self.assertFalse([b for b in boxes if b[1] > 136 and b[0] < 270])  # 中间全是画面
-        self.assertTrue(all(w < WIDTH - 40 for _, _, w, _, _ in canvas.rects))  # 没有整条的顶栏、底栏
+    def expanded(self, **session: object) -> Controller:
+        return make(status(**{"buttons": ["previous", "pause", "confirm"], "dish_name": "番茄炒蛋", **session}))
 
-    def test_only_solid_colours(self) -> None:
-        # 主色只给「下一步」，其余按钮白底深字；卡片是深色。
-        _, canvas, buttons = render(make(status(timer=TIMER, buttons=["previous", "pause", "confirm"])))
-        self.assertTrue(all(len(color) == 3 for *_, color in canvas.rects))
-        for button in buttons:
-            colors = {r[4] for r in canvas.rects if button.x <= r[0] < button.x + button.w and button.y <= r[1] < button.y + button.h}
-            self.assertEqual(colors, {CORAL if button.name == "confirm" else WHITE}, button.name)
-            (label,) = [t for t in canvas.texts if button.x <= t["x"] < button.x + button.w and button.y <= t["y"] < button.y + button.h]
-            self.assertEqual(label["color"], WHITE if button.name == "confirm" else INK)
+    def test_cooking_page_follows_the_final_look(self) -> None:
+        # 坐标照负责人的定稿（v3-1-expanded.png）。
+        _, canvas, buttons = render(self.expanded())
+        self.assertEqual([(b.name, b.x, b.y, b.w, b.h) for b in buttons], [
+            ("fold", 436, 18, 100, 44), ("exit", 548, 18, 68, 44),
+            ("previous", 24, 384, 184, 84), ("pause", 228, 384, 184, 84), ("confirm", 432, 384, 184, 84),
+        ])
+        self.assertEqual(canvas.fills, [])
+        self.assertFalse([r for r in canvas.rects if r[4] == INK])  # 顶栏没有背景
+        edged = [t["s"] for t in canvas.texts if t.get("edge") == INK and t["color"] == WHITE]
+        self.assertEqual(edged, ["第 2 / 5 步 · 番茄炒蛋", "炒鸡蛋并盛出"])
+        self.assertEqual(extent(canvas.frosts)[:2] + extent(canvas.frosts)[3:], (24, 330, 40))  # 「在听」小签
 
-    def test_progress_is_flat_segments_inside_the_card(self) -> None:
-        _, canvas, _ = render(make(status(step={**STEP, "index": 3})))
-        bars = [r for r in canvas.rects if r[4] == TODO or (r[4] == CORAL and r[1] < 200)]
-        self.assertEqual([r[4] for r in bars], [CORAL, CORAL, TODO, TODO, TODO])  # 前两步做完了
-        self.assertEqual(len({(y, w, h) for _, y, w, h, _ in bars}), 1)
-        card = [r for r in canvas.rects if r[4] == INK and r[1] < 200]
-        left, right = min(r[0] for r in card), max(r[0] + r[2] for r in card)
-        top, bottom = min(r[1] for r in card), max(r[1] + r[3] for r in card)
-        for x, y, w, h, _ in bars:
-            self.assertTrue(left < x and x + w < right and top < y and y + h < bottom)
+    def test_buttons_are_all_the_same_solid_coral(self) -> None:
+        for name, session, light in (
+            ("都能点", {}, set()),
+            ("第一步", {"buttons": ["pause", "confirm"]}, {"上一步"}),
+            ("暂停", {"state": "paused", "buttons": ["resume"]}, {"上一步", "下一步"}),
+        ):
+            for timer in (None, TIMER, {**TIMER, "elapsed": True}):
+                with self.subTest(name, timer=timer):
+                    c = self.expanded(timer=timer, **session)
+                    screen, canvas, buttons = render(c)
+                    middle = "继续" if name == "暂停" else "暂停"
+                    for x, label in ((24, "上一步"), (228, middle), (432, "下一步")):
+                        rects = [r for r in canvas.rects if x <= r[0] < x + 184 and r[1] >= BUTTON_Y and r[4] != WHITE]
+                        self.assertEqual(extent(rects), (x, 384, 184, 84))
+                        self.assertEqual({r[4] for r in rects}, {CORAL_LIGHT if label in light else CORAL})
+                        (text,) = [t for t in canvas.texts if t["s"] == label]
+                        self.assertEqual((text["color"], text["size"]), (WHITE, 30))
+                        self.assertEqual(c.tap(x + 92, 426, NOW) is None, label in light)
+                        c.pending = ""
+                    top = {"timeup": {548}}.get(screen, {436, 548})
+                    self.assertEqual({b.x for b in buttons if b.y == 18}, top)
+
+    def test_timing_pages_follow_the_final_look(self) -> None:
+        # 计时卡和「时间到」大卡都在屏幕正中；顶部和做菜屏一样。
+        top = [t for t in render(self.expanded())[1].texts if t["y"] < 90]
+        c = self.expanded(timer=TIMER)
+        _, canvas, _ = render(c)
+        self.assertEqual(canvas.panes, ((160, 165, 320, 150, 28),))
+        self.assertEqual([t for t in canvas.texts if t["y"] < 90], top)
+        self.assertEqual([(t["s"], t["size"]) for t in canvas.texts if 165 <= t["y"] < 330], [("计时中", 24), ("02:30", 88)])
+        _, canvas, buttons = render(self.expanded(timer={**TIMER, "elapsed": True}))
+        self.assertEqual(extent([r for r in canvas.rects if r[4] == TIMEUP]), (104, 165, 432, 150))
+        self.assertEqual([t for t in canvas.texts if t["y"] < 90 and t["s"] != "退出"], [t for t in top if t["s"] not in {"收起", "退出"}])
+        self.assertEqual(canvas.panes, ())  # 没有提示文字
+        self.assertNotIn("fold", [b.name for b in buttons])
+
+    def test_long_countdown_stays_on_its_card(self) -> None:
+        for seconds in (5999, 6000, 36000, 359999):
+            _, canvas, _ = render(self.expanded(timer={**TIMER, "remaining_seconds": seconds}))
+            (text,) = [t for t in canvas.texts if t["s"] == clock_text(seconds)]
+            with self.subTest(text["s"]):
+                self.assertTrue(172 <= text["x"] and text["x"] + text["w"] <= 468, text)
+
+    def test_timing_pages_still_say_what_must_be_known(self) -> None:
+        # 点按失败、「再点一次退出」：卡和按钮之间的提示行；长的换小字排两行，不截断。
+        failed = "这次确认步骤没有提交，做菜状态已经变了。我已重新读取，现在是第3步。"
+        for timer in (TIMER, {**TIMER, "elapsed": True}):
+            for words in ("再点一次“退出”就关闭 NomaCook", failed):
+                with self.subTest(words, timer=timer):
+                    c = self.expanded(timer=timer)
+                    c.toast = (words, False, NOW + 5)
+                    _, canvas, _ = render(c)
+                    self.assertEqual(canvas.panes[-1], (24, 322, 592, 50, 16))
+                    rows = [t for t in canvas.texts if 315 <= t["y"] < 372]
+                    self.assertEqual("".join(t["s"] for t in rows), words)
+
+    def test_reason_stays_when_a_tap_result_comes_in(self) -> None:
+        # Codex 第 4 轮建议 1：断网、没同步的原因一直在，触摸结果另起一行。
+        due = {**TIMER, "elapsed": True}
+        gone = {"backend_reachable": False, "refresh_age_seconds": 30}
+        restart = make({**status(timer=due), **gone})
+        restart.harness_exited(1)
+        cases = {
+            "断网": (make({**status(), **gone}), ["网络断了"]),
+            "时间到又断网": (make({**status(timer=due), **gone}), ["网络断了", "还没同步", "时间到"]),
+        }
+        for name, (c, reasons) in cases.items():
+            c.toast = ("再点一次“退出”就关闭 NomaCook", False, NOW + 5)
+            with self.subTest(name):
+                text = render(c)[1].all_text()
+                for words in [*reasons, "再点一次“退出”"]:
+                    self.assertIn(words, text)
+        _, canvas, buttons = render(restart)  # 有「重新启动语音」按钮：原因只占提示行，不压按钮
+        self.assertIn("语音助手停了 · 步骤状态还没同步", canvas.all_text())
+        self.assertEqual(canvas.panes, ((24, 322, 592, 50, 16),))
+        self.assertEqual([(b.name, b.y) for b in buttons], [("exit", 18), ("restart", 384)])
+
+    def test_progress_segments(self) -> None:
+        def bars(index: int, count: int) -> list[tuple]:
+            _, canvas, _ = render(make(status(step={**STEP, "index": index, "count": count})))
+            rects = [r for r in canvas.rects if 90 <= r[1] < 110]
+            full = sorted(r for r in rects if r[1] == 98)  # 每段正中几行画满全宽
+            self.assertEqual(extent(rects)[1::2], (96, 8))
+            return [(x, w, color == CORAL) for x, _, w, _, color in full]
+
+        self.assertEqual([on for *_, on in bars(2, 5)], [True, True, False, False, False])
+        found = bars(2, 5)
+        self.assertEqual((found[0][0], found[-1][0] + found[-1][1]), (24, 616))
+        self.assertEqual({b[0] - a[0] - a[1] for a, b in zip(found, found[1:])}, {6})
+        # Codex 第 4 轮建议 3：超过 12 步按比例向下取整，没做完就不全亮。
+        for index, count, lit in ((12, 12, 12), (13, 15, 10), (14, 15, 11), (15, 15, 12), (1, 15, 0), (59, 60, 11)):
+            with self.subTest(index=index, count=count):
+                states = [on for *_, on in bars(index, count)]
+                self.assertEqual((len(states), sum(states)), (12, lit))
 
     def test_collapsed_is_just_the_camera(self) -> None:
         c = make(status(timer=TIMER))
@@ -792,7 +923,8 @@ class ViewfinderTest(unittest.TestCase):
         self.assertEqual([t["s"] for t in canvas.texts], ["展开"])
         self.assertEqual(self.corner_marks(canvas), [])
         (fold,) = buttons
-        self.assertTrue(fold.x > 60 and fold.x + fold.w < WIDTH - 60)  # 不压四个角
+        self.assertEqual((fold.x, fold.y, fold.w, fold.h), (516, 18, 100, 44))
+        self.assertEqual(canvas.frosts, [])
         for x, y, w, h, _ in canvas.rects:
             self.assertTrue(fold.x <= x and x + w <= fold.x + fold.w and fold.y <= y and y + h <= fold.y + fold.h)
         self.assertIsNone(c.tap(400, 420, NOW))  # 原来按钮的位置点了没反应
@@ -883,6 +1015,7 @@ class ViewfinderTest(unittest.TestCase):
                 (line,) = [t for t in canvas.texts if t["s"] not in {"收起", "退出"}]
                 self.assertEqual(line["size"], 22)
                 boxes = [r[:4] for r in canvas.rects[last + 1 :]]
+                boxes += canvas.frosts
                 boxes += [(t["x"], t["y"], t["w"], t["size"] * 3 // 2) for t in canvas.texts]
                 for x, y, w, h in boxes:
                     for mx, my, mw, mh in marks:
@@ -905,17 +1038,6 @@ class ViewfinderTest(unittest.TestCase):
         self.tap_button(c, "fold")
         render(c)
         self.assertEqual(self.tap_button(c, "exit"), ("exit",))
-
-    def test_fold_and_exit_touch_areas_do_not_overlap(self) -> None:
-        _, _, buttons = render(make())
-        fold, exit_ = [b for b in buttons if b.name in {"fold", "exit"}]
-        for x in range(380, 640):
-            for y in range(0, 100):
-                self.assertFalse(fold.hit(x, y) and exit_.hit(x, y), (x, y))
-
-
-class ReviewFourTest(unittest.TestCase):
-    """PR #6 第 4 轮审查。"""
 
     def test_no_point_belongs_to_two_buttons(self) -> None:
         # Codex 第 4 轮阻塞：每一屏逐点看，一个点最多算一个按钮；画出来的按钮自己每一点都算。
@@ -940,31 +1062,14 @@ class ReviewFourTest(unittest.TestCase):
         def owner(buttons: list[Button], x: int, y: int = 425) -> str:
             return "".join(b.name for b in buttons if b.hit(x, y))
 
-        c = make(status(buttons=["previous", "pause", "confirm"]))
-        c.collapsed = False
-        _, _, buttons = render(c)
-        self.assertEqual(owner(buttons, 183), "previous")
-        self.assertEqual({owner(buttons, x) for x in range(184, 188)}, {""})  # 「上一步」右边不多收
-        self.assertNotEqual(owner(buttons, 191), "previous")
-        self.assertEqual([owner(buttons, x) for x in (361, 362, 363)], ["pause", "confirm", "confirm"])
-
-    def test_reason_stays_when_a_tap_result_comes_in(self) -> None:
-        # 断网、没同步的原因一直在，触摸结果另起一行。
-        gone = {"backend_reachable": False, "refresh_age_seconds": 30}
-        for timer, reasons in ((None, ["网络断了"]), ({**TIMER, "elapsed": True}, ["网络断了", "还没同步", "时间到"])):
-            c = make({**status(timer=timer), **gone})
-            c.toast = ("再点一次“退出”就关闭 NomaCook", False, NOW + 5)
-            text = render(c)[1].all_text()
-            for words in [*reasons, "再点一次“退出”"]:
-                self.assertIn(words, text)
-
-    def test_long_recipes_do_not_light_up_early(self) -> None:
-        # 超过 12 步按比例向下取整，没做完就不全亮。
-        for index, count, lit in ((12, 12, 11), (13, 15, 9), (15, 15, 11), (1, 15, 0), (60, 60, 11)):
-            with self.subTest(index=index, count=count):
-                _, canvas, _ = render(make(status(step={**STEP, "index": index, "count": count})))
-                bars = [color for _, y, _, h, color in canvas.rects if y < 120 and h == 6 and color in (CORAL, TODO)]
-                self.assertEqual((len(bars), bars.count(CORAL)), (12, lit))
+        _, _, buttons = render(self.expanded())
+        self.assertEqual(owner(buttons, 207), "previous")
+        self.assertEqual({owner(buttons, x) for x in range(208, 220)}, {""})  # 「上一步」右边不多收
+        self.assertEqual([owner(buttons, x) for x in (220, 411, 419, 420, 423, 424)], ["pause", "pause", "pause", "", "", "confirm"])
+        # 审查给的两个点，在当时的布局（间隙 12px）上。
+        old = apart([Button("previous", 24, 384, 160, 84), Button("pause", 196, 384, 160, 84), Button("confirm", 368, 384, 248, 84)])
+        self.assertNotEqual(owner(old, 191), "previous")
+        self.assertEqual([owner(old, x) for x in (361, 362, 363)], ["pause", "confirm", "confirm"])
 
 
 class MeasureTest(unittest.TestCase):
@@ -1103,12 +1208,11 @@ class GlyphGapTest(unittest.TestCase):
         font = real_font(self)
         from nomacook_page.canvas import PillowCanvas
 
-        c = make(status(timer=TIMER, buttons=["previous", "pause", "confirm"]))
-        c.voice.apply(Event("speech", LONG), NOW)
+        c = make(status(buttons=["previous", "pause", "confirm"]))
+        c.voice.apply(Event("speech", LONG * 2), NOW)
         canvas = PillowCanvas(font)
         buttons = draw(canvas, c.page(NOW))
         image = canvas.image
-        self.assertEqual({pixel[3] for _, pixel in image.getcolors(99999)}, {0, 255})  # 只有全透明和不透明
         for button in buttons:
             box = (button.x + button.h // 2, button.y, button.x + button.w - button.h // 2, button.y + button.h)
             part = image.crop(box)
@@ -1116,7 +1220,7 @@ class GlyphGapTest(unittest.TestCase):
             ink = [(x, y) for x in range(part.width) for y in range(part.height) if part.getpixel((x, y)) != ground]
             for axis, size in ((0, part.width), (1, part.height)):
                 low, high = min(p[axis] for p in ink), max(p[axis] for p in ink)
-                self.assertLessEqual(abs(low - (size - 1 - high)), 4, (button.name, axis, low, high))
+                self.assertLessEqual(abs(low - (size - 1 - high)), 2 if axis else 4, (button.name, axis, low, high))
         for y in range(HIT_TOP - 4, BUTTON_Y):
             for x in range(WIDTH):
                 self.assertEqual(image.getpixel((x, y))[3], 0, (x, y))
