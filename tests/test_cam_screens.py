@@ -549,6 +549,13 @@ class LineTest(unittest.TestCase):
         c.voice.apply(Event("tool_start", "submit_step_intent"), NOW + 30)
         c.voice.apply(Event("tool_done"), NOW + 31)
         self.assertIn("在听", words(c, NOW + 31))
+        # 等计时到点的工具会一直挂着，不是在提交；它结束也不影响别的工具。
+        c.voice.apply(Event("tool_start", "wait_for_timer"), NOW + 32)
+        self.assertIn("在听", words(c, NOW + 32))
+        c.voice.apply(Event("tool_start", "submit_step_intent"), NOW + 33)
+        c.voice.apply(Event("tool_done", "wait_for_timer"), NOW + 34)
+        self.assertEqual(words(c, NOW + 34), "正在提交…")
+        c.voice.apply(Event("tool_done"), NOW + 35)
         c.voice.apply(Event("speech_start"), NOW + 40)
         starting = Controller(NOW - 60)
         starting.update_status(copy.deepcopy(STATUS), NOW, None)

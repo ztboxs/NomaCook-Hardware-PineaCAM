@@ -17,6 +17,7 @@ Bridge 提供以下工具。
 - `submit_step_correction`
 - `report_observation`
 - `set_wait_timer`
+- `wait_for_timer`
 - `pause_cooking`
 - `resume_cooking`
 - `finish_cooking`
@@ -34,6 +35,22 @@ Bridge 提供以下工具。
 - 会话代数变了（Backend 在手机上开始或继续做菜时加 1）时不重新提交：不论返回 `GENERATION_STALE` 还是 `REVISION_CONFLICT`，都同样返回新的 `context_ref`、`context`，口播说明“做菜刚刚继续过”（或“刚刚开始”）和现在是第几步。
 - 会话还没在手机上开始（`ready`）时，读取和动作的口播都会提示先在手机上点开始。
 
+### 计时到点由 CAM 开口提醒
+
+预装 Harness 没有「主动说话」的接口，所以用一个会长时间挂着的工具：模型设完计时后调用 `wait_for_timer`，Bridge 到点才返回，模型拿到结果后开口。它只读后台拉取到的状态，不向 Backend 提交任何动作，也不推进步骤。
+
+| `status` | 什么时候 | 模型该做什么 |
+|---|---|---|
+| `elapsed` | 到点，误差不到 1 秒，不等 Backend 每 5 秒一次的扫描 | 马上说 `speech`：「时间到了。」加这一步的 `completion_prompt`，没有时用默认的一句。Backend 连不上时按最近一次读到的到点时间提醒，只说「时间到了，请去看一下。」 |
+| `cancelled` | 没有计时、计时被取消、换步、会话结束或换了会话 | 不说话 |
+| `already_handled` | 同一个计时已经有请求在等，或已经提醒过 | 不说话，不再调用 |
+| `waiting` | 等了 59 分钟还没到点（工具的 `timeoutSeconds` 是 3600） | 再调用一次 |
+
+- 延长或重设后按最新的计时继续等；到点后又延长的，到新的时间再提醒一次。暂停时 Backend 的计时照走，到点照样提醒。到点判断和 `/status` 的 `timer` 是同一个函数。
+- 模型可能忘了调用：`set_wait_timer` 成功的返回，以及 `get_cooking_context` 发现有计时没人等、也没提醒过时，都带 `next_step`，要求现在就调用 `wait_for_timer`。语音重启后靠它接上，重启期间刚好到点的也会补提醒。
+- Harness 断开后，等待的线程在 1 秒内退出。日志只记开始等、到点返回和取消。
+- 等待期间能否照常对话、`timeoutSeconds` 有没有更低的上限、到点后多久开口，都要在板上确认。
+
 ### taskPrompt
 
 以下提示词可以直接放入 CPM Harness 的任务提示词配置。
@@ -48,6 +65,8 @@ Bridge 提供以下工具。
 确认、纠正、计时、暂停、继续和结束：调用前最多说“好的，稍等”，不要先说“已暂停”“已确认”这类结果。只有返回 accepted=true 且 replayed=false 后才能说成功。replayed=true 表示这个操作之前已经提交过，要重新读取后再说当前步骤。
 
 失败时照返回的 speech 说，不要自己改成成功。失败结果带 context_ref 时，下一个动作直接用它。结果未知时，告诉用户不确定是否成功，然后重新读取一次。返回里有 previous_action 时，把它的情况告诉用户。不得把用户的同一句确认再次提交，必须等用户知道当前步骤后重新明确表示完成。
+
+计时：set_wait_timer 成功后，或返回里有 next_step 时，马上调用 wait_for_timer。它到点才返回，等待时照常和用户对话。返回 status=elapsed 时马上把 speech 说给用户，这不代表步骤已经完成，不要提交确认。返回 waiting 就再调用一次。返回 cancelled 或 already_handled 时什么都不要说。
 
 只有看清楚画面时才调用 report_observation，看不清就直接告诉用户，不要调用。纠正步骤时，target_goal_id 只能取 correctable_goals 里的值。
 ```
@@ -184,7 +203,7 @@ Bridge 启动后立即上报一次，之后每 15 秒一次。日志只在状态
 - `POST /api/hardware/v1/devices/{device_id}/claim-sessions`
 - `PUT /api/hardware/v1/devices/{device_id}/health`
 
-每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。这个时限不覆盖 DNS 解析和响应头逐字节缓慢到达。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不使用系统代理，也不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
+除 `wait_for_timer` 外，每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。这个时限不覆盖 DNS 解析和响应头逐字节缓慢到达。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不使用系统代理，也不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
 
 Bridge 不调用 `/api/ai/v1`、MAP 图像 API 或 NomaCook LiveKit，不启动 AI Worker，也不复制 Backend 状态机。`report_observation` 固定使用 `source_type=vision` 和 `availability=available`，每个会话和生成号使用独立的 `stream_id`，序号从 1 开始，在 Backend 接受后递增。结果未知时换新的 `stream_id`，不重试旧观察。
 
@@ -333,7 +352,7 @@ python3 scripts/make_harness_config.py           # 生成 /root/nomacook_o5_conf
 python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook/ 并刷新首页
 ```
 
-- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 8 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`，`device.cameraFeederPath` 设为装好的转发 feeder `/maixapp/apps/nomacook/nomacook_page/feeder.py`（只影响 NomaCook 专用配置，首页 O5 照旧用官方 feeder）。旧配置没有这一项时页面照常，只是没有取景画面（深色底）。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
+- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 9 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`，`device.cameraFeederPath` 设为装好的转发 feeder `/maixapp/apps/nomacook/nomacook_page/feeder.py`（只影响 NomaCook 专用配置，首页 O5 照旧用官方 feeder）。旧配置没有这一项时页面照常，只是没有取景画面（深色底）。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
 - 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。

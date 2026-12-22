@@ -64,7 +64,7 @@ class ConfigTest(unittest.TestCase):
         http = config["tools"]["custom"]["http"]
         self.assertEqual(http[0]["name"], "set_servo")
         self.assertEqual(http[1:], tools)
-        self.assertEqual(len(http[1:]), 8)
+        self.assertEqual(len(http[1:]), 9)
         self.assertEqual(config["log"], {"level": "info"})
 
     def test_camera_feeder_points_at_installed_nomacook_feeder(self) -> None:
@@ -127,7 +127,7 @@ class ConfigTest(unittest.TestCase):
              "--example", str(self.example), "--out", str(self.out)],
             capture_output=True, text=True, check=True,
         )
-        self.assertIn("工具 9 个", done.stdout)
+        self.assertIn("工具 10 个", done.stdout)
         self.assertNotIn("NomaCook 厨房陪伴助手", done.stdout)
 
 

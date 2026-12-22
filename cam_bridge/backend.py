@@ -11,7 +11,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from . import __version__
 from .config import Config
@@ -37,6 +37,8 @@ SAME_STEP_FIELDS = (
     "stage_revision",
     "status",
 )
+# 模型可能忘了去等计时，在返回里明确写出下一步。
+WAIT_NEXT = "现在就调用 wait_for_timer，到点后由它提醒用户。"
 # 动作接口会用 5xx 返回的明确拒绝。其余 5xx 都无法确定动作是否已经生效。
 REJECTED_5XX = {"DEVICE_OFFLINE"}
 
@@ -459,7 +461,10 @@ class BackendClient:
     def state_of(self, snapshot: dict[str, Any], session_id: str) -> ContextState:
         return self._state(snapshot, session_id)
 
-    def context(self) -> dict[str, Any]:
+    def context(
+        self, unattended: Callable[[ContextState, dict[str, Any]], bool] = lambda _state, _snapshot: False
+    ) -> dict[str, Any]:
+        """unattended 判断这份快照里有没有没人等的计时，有就提示模型去等。"""
         deadline = time.monotonic() + self.config.timeout_seconds
         seq = self.next_read()
         found = self.read_session(deadline)
@@ -484,6 +489,8 @@ class BackendClient:
                 "context": context,
                 "speech": self._step_speech(context),
             }
+            if unattended(state, snapshot):
+                result["next_step"] = WAIT_NEXT
             short = {"speech": self._step_speech(context, full=False)}
             self._add_previous_action(short, unknown, state)
             self._add_previous_action(result, unknown, state)
@@ -777,6 +784,8 @@ class BackendClient:
         if replayed:
             text = "这个操作之前已经提交过，需要先重新读取当前步骤。"
             return {**common, "reread_required": True, "message": text, "speech": text}
+        if action == "set_wait_timer":
+            common["next_step"] = WAIT_NEXT
         message = str(result.get("message") or "操作已完成")[:200].rstrip("。") + "。"
         try:
             snapshot = result["session_snapshot"]

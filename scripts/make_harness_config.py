@@ -2,7 +2,7 @@
 """生成 NomaCook 专用的 Harness 配置 /root/nomacook_o5_config.json。在板上用 root 运行。
 
 以预装程序目录里的 config.example.json 为底，写入 README 的 taskPrompt 和
-schemas/cpm-tools.json 的 8 个工具，打开 autoStartSession，摄像头 feeder 换成 NomaCook 的转发 feeder
+schemas/cpm-tools.json 的 9 个工具，打开 autoStartSession，摄像头 feeder 换成 NomaCook 的转发 feeder
 （device.cameraFeederPath，取景画面用；它再启动官方 feeder_camera.py）。只读官方示例，
 不读也不改首页 O5 Harness 用的 /root/o5_config.json。文件权限 600，不打印配置内容。
 只用 Python 标准库。

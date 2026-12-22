@@ -568,7 +568,7 @@ class SchemaTest(unittest.TestCase):
             )
             self.assertTrue(item["foreground"])
             self.assertFalse(item["background"])
-            self.assertEqual(item["timeoutSeconds"], 15)
+            self.assertEqual(item["timeoutSeconds"], 3600 if item["name"] == "wait_for_timer" else 15)
             self.assertEqual(item["maxResultChars"], MAX_CHARS)
             self.assertEqual(item["parameters"], TOOL_SCHEMAS[item["name"]])
 

@@ -109,7 +109,7 @@
         },
         {
           "name": "set_wait_timer",
-          "description": "在用户明确要求等待后设置等待计时。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已设置计时，否则照返回的 speech 说。",
+          "description": "在用户明确要求等待后设置等待计时。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已设置计时，否则照返回的 speech 说。成功后马上调用 wait_for_timer。",
           "url": "http://127.0.0.1:8765/tools/set_wait_timer",
           "parameters": {
             "type": "object",
@@ -134,6 +134,21 @@
           "foreground": true,
           "background": false,
           "timeoutSeconds": 15,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "wait_for_timer",
+          "description": "等当前计时到点。set_wait_timer 成功后，或返回里有 next_step 时马上调用。到点才返回，等待时照常和用户对话。返回 elapsed 就马上说出 speech，不代表步骤完成；返回 waiting 就再调用一次；其他结果不要说话。",
+          "url": "http://127.0.0.1:8765/tools/wait_for_timer",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {},
+            "required": []
+          },
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 3600,
           "maxResultChars": 3800
         },
         {

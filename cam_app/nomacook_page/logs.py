@@ -200,6 +200,7 @@ MAX_LAG = 2.0  # trace 时间戳和本机读到的时间最多差这么多才拿
 # 字幕：保留到下一句出现，或说完后 SUBTITLE_HOLD 秒没有新内容。
 SUBTITLE_HOLD = 20.0
 TOOL_TIMEOUT = 20.0
+WAIT_TOOL = "wait_for_timer"  # 一直挂到计时到点，不是在提交，不显示
 
 
 def speaking_seconds(text: str) -> float:
@@ -235,6 +236,8 @@ class Voice:
     def apply(self, event: Event, now: float, wall: float | None = None) -> None:
         """now 是本机单调时钟；wall 是读到这一行时的 unix 时间，用来按 trace 时间戳校正读取延迟。"""
         kind = event.kind
+        if event.text == WAIT_TOOL and kind in {"tool_start", "tool_done"}:
+            return
         if kind == "speech":
             # 新一句：字幕换成这一句，保留时间重新算。
             self.subtitle, self.subtitle_at, self.cut = event.text, now, False

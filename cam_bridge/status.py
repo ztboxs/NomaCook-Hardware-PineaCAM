@@ -49,6 +49,30 @@ def _epoch(value: Any) -> float | None:
     return None if moment is None else moment.timestamp()
 
 
+def reported_timer(state: ContextState, snapshot: dict[str, Any], now: float) -> dict[str, Any] | None:
+    """还要提醒的计时，没有就返回 None。屏幕和 wait_for_timer 都按它判断到点。"""
+    timer = snapshot.get("wait_timer")
+    # 到点后才取消（或已换步）的计时，Backend 仍记 elapsed，只把 reminder_active 置 false：不再提醒。
+    if (
+        not isinstance(timer, dict)
+        or timer.get("status") not in {"scheduled", "elapsed"}
+        or timer.get("reminder_active") is False
+    ):
+        return None
+    due = _epoch(timer.get("due_at"))
+    elapsed = timer.get("status") == "elapsed"
+    remaining = None
+    if due is not None:
+        remaining = 0 if elapsed else max(0, int(due - now + 0.999))
+    return {
+        "status": timer.get("status"),
+        "due_at": timer.get("due_at"),
+        "remaining_seconds": remaining,
+        "elapsed": elapsed,
+        "for_current_step": timer.get("step_ref") == state.focus_goal_id,
+    }
+
+
 @dataclass
 class View:
     """屏幕正在显示的一份状态。触摸按它提交，屏幕和提交针对的是同一步。"""
@@ -93,6 +117,8 @@ class StatusMonitor:
         self._ended: dict[str, Any] | None = None
         self._reachable: bool | None = None
         self._last_ok: float | None = None
+        # 最近一次拉取（不论成败）开始时的读取序号。
+        self._read = 0
 
     # 线程
 
@@ -126,8 +152,8 @@ class StatusMonitor:
 
     def refresh(self) -> None:
         deadline = time.monotonic() + self.client.config.timeout_seconds
+        seq = self.client.next_read()
         try:
-            seq = self.client.next_read()
             found = self.client.read_session(deadline)
             ended = state = None
             with self._lock:
@@ -138,16 +164,16 @@ class StatusMonitor:
                 # 先校验快照，坏快照按拉取失败处理，不更新成功时间。
                 state = self.client.state_of(found[1], found[0])
         except BridgeError as exc:
-            self._failed(exc.code)
+            self._failed(exc.code, seq)
             return
         except Exception as exc:
-            self._failed(type(exc).__name__)
+            self._failed(type(exc).__name__, seq)
             return
         now = self.clock()
         with self._lock:
             if self._reachable is not True:
                 LOG.info("status backend reachable")
-            self._reachable, self._last_ok = True, now
+            self._reachable, self._last_ok, self._read = True, now, seq
             if found is None:
                 self._view = None
                 if ended is not None:
@@ -171,8 +197,9 @@ class StatusMonitor:
             LOG.warning("status final snapshot unavailable: %s", type(exc).__name__)
             return {**self._summary(last), "state": "ended"}
 
-    def _failed(self, reason: str) -> None:
+    def _failed(self, reason: str, seq: int = 0) -> None:
         with self._lock:
+            self._read = max(self._read, seq)
             if self._reachable is not False:
                 LOG.warning("status backend unreachable: %s", reason)
             self._reachable = False
@@ -200,6 +227,11 @@ class StatusMonitor:
             view = self._views.get(ref) if isinstance(ref, str) else None
             return view.state if view is not None and self._view is not None else None
 
+    def latest(self) -> tuple[View | None, bool, int]:
+        """最近一次有效的状态、最近一次拉取成功没有、那次拉取的读取序号。"""
+        with self._lock:
+            return self._view, self._reachable is True, self._read
+
     # 输出
 
     @staticmethod
@@ -217,7 +249,7 @@ class StatusMonitor:
         guidance = snapshot.get("guidance") if isinstance(snapshot.get("guidance"), dict) else {}
         state = page_state(view.state.status)
         instructions = guidance.get("instructions")
-        result: dict[str, Any] = {
+        return {
             "state": state,
             "backend_status": view.state.status,
             # Backend 快照只有菜谱编号，没有菜名。
@@ -233,30 +265,10 @@ class StatusMonitor:
                 "completion_prompt": str(guidance.get("completion_prompt") or ""),
                 "awaiting_confirmation": guidance.get("awaiting_confirmation") is True,
             },
-            "timer": None,
+            "timer": reported_timer(view.state, snapshot, now),
             "buttons": ["previous"] * (state == "in_progress" and bool(view.state.previous_goal_id)) + BUTTONS.get(state, []),
             "view_ref": view.ref,
         }
-        timer = snapshot.get("wait_timer")
-        # 到点后才取消（或已换步）的计时，Backend 仍记 elapsed，只把 reminder_active 置 false：不再提醒。
-        if (
-            isinstance(timer, dict)
-            and timer.get("status") in {"scheduled", "elapsed"}
-            and timer.get("reminder_active") is not False
-        ):
-            due = _epoch(timer.get("due_at"))
-            elapsed = timer.get("status") == "elapsed"
-            remaining = None
-            if due is not None:
-                remaining = 0 if elapsed else max(0, int(due - now + 0.999))
-            result["timer"] = {
-                "status": timer.get("status"),
-                "due_at": timer.get("due_at"),
-                "remaining_seconds": remaining,
-                "elapsed": elapsed,
-                "for_current_step": timer.get("step_ref") == view.state.focus_goal_id,
-            }
-        return result
 
     def status(self) -> dict[str, Any]:
         now = self.clock()
