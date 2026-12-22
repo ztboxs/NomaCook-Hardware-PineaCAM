@@ -17,10 +17,11 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .logs import Voice
-from .screens import OFFLINE_TEXT, STEP_BUTTONS, Button, Page
+from .screens import FOLDABLE, OFFLINE_TEXT, STEP_BUTTONS, Button, Page
 
 BRIDGE_GRACE = 3.0
 BACKEND_GRACE = 5.0
@@ -58,6 +59,8 @@ class Controller:
         # 最近一次有效的会话和取到它的时刻。断网时 Bridge 重启过，/status 里会没有会话，靠它继续倒计时。
         self._known: dict[str, Any] | None = None
         self._known_at = 0.0
+        # 当前计时几点到（本机时钟）：(Backend 的 due_at, 时刻)。
+        self._due: tuple[str, float] | None = None
         self.notice: tuple[str, str] | None = None
         self.harness_exit: int | None = None
         # Harness 退出后它留下的进程是否都收干净了。没收干净时不能重启。
@@ -90,12 +93,25 @@ class Controller:
         # 没有会话时看 Bridge 成功读过没有：读过就是会话已经结束；还没读过（刚重启）就先留着旧的。
         if session is not None or (status or {}).get("refresh_age_seconds") is not None:
             self._known, self._known_at = session, fetched_at
+        self._keep_due(session, fetched_at)
         step = (session.get("step") or {}) if session else {}
         key = None if session is None else (session.get("dish_id"), step.get("index"), step.get("title"))
         if key != self._step_key:
             if self._step_key is not _UNSET:
                 self.step_since = fetched_at
             self._step_key = key
+
+    def _keep_due(self, session: dict[str, Any] | None, fetched_at: float) -> None:
+        """Bridge 给的剩余秒数是向上取整的，每次读到推出来的到点时刻最多晚 1 秒，忽早忽晚。同一个计时
+        沿用已有的较早那个，倒计时就不会往回跳；差到 1 秒以上（对时、延长）以新的为准。"""
+        timer = (session or {}).get("timer")
+        due_at = timer.get("due_at") if isinstance(timer, dict) else None
+        if not isinstance(due_at, str) or not isinstance(timer.get("remaining_seconds"), int):
+            return
+        due = fetched_at + timer["remaining_seconds"]
+        if self._due and self._due[0] == due_at and due - 1 < self._due[1] <= due:
+            due = self._due[1]
+        self._due = due_at, due
 
     def harness_exited(self, code: int, clean: bool = True) -> None:
         self.harness_exit = code
@@ -173,7 +189,9 @@ class Controller:
             shown = now - self._timeup_since
             page.flash = shown < FLASH_SECONDS and int(shown / FLASH_HALF) % 2 == 0
         self._screen = page.screen
-        page.collapsed = self.collapsed
+        if self.collapsed and page.screen in FOLDABLE:
+            # 收起后看不见的内容不放进页面：它们变了也不用重画。
+            return Page(page.screen, picture=page.picture, collapsed=True)
         return page
 
     def _page(self, now: float) -> Page:
@@ -244,11 +262,10 @@ class Controller:
         elif left <= 0:
             base.screen = "timeup"
         else:
-            base.screen, base.timer = "timer", clock_text(left)
+            base.screen, base.timer = "timer", clock_text(math.ceil(left))
         return base
 
-    @staticmethod
-    def _time_left(session: dict[str, Any], fetched_at: float, now: float) -> float | None:
+    def _time_left(self, session: dict[str, Any], fetched_at: float, now: float) -> float | None:
         """当前步骤的计时还剩几秒，到点了不大于 0，没有计时是 None。
 
         本机倒数到零就算到点：Backend 每 5 秒才扫一次到点，再加上拉取间隔，等它标记会停在 00:00。
@@ -259,6 +276,8 @@ class Controller:
         if timer.get("elapsed"):
             return 0.0
         remaining = timer.get("remaining_seconds")
+        if self._due and timer.get("due_at") == self._due[0]:
+            return self._due[1] - now
         return remaining - (now - fetched_at) if isinstance(remaining, int) else None
 
     def _time_up(self, now: float) -> bool:

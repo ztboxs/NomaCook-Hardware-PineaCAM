@@ -18,9 +18,9 @@ from .harness import BUSY_NOTICE, Busy, Harness, Notice, Paths, preflight
 from .logs import LogFollower, remove_log
 from .home import Home
 from .owner import OwnerRecord, hold_lock, recover
-from .screens import draw
+from .screens import Page, draw
 
-FRAME = 0.5  # 没有变化时每 0.5 秒重画一次（计时每秒变）
+FRAME = 0.5  # 至少每 0.5 秒看一次界面内容变没变，变了才重画（计时每秒变）
 TICK = 0.03
 CAMERA_WAIT = 12.0
 NOTICE_SECONDS = 60.0
@@ -56,6 +56,7 @@ class App:
         self.pressed = False
         self.dirty = True
         self.next_frame = 0.0
+        self.drawn: Page | None = None  # 屏幕上现在是哪一页；内容没变就不画也不推
         self.exit_requested = False
         self.unclean_shown = False  # 「后台还有语音程序没退出」的提示是否已经上过屏
         self.notice_until: float | None = None
@@ -115,6 +116,7 @@ class App:
     def _open_screen(self) -> bool:
         """打开屏幕和触摸。失败（例如显示被别的程序占着）时记一行，不以未处理异常退出。"""
         self.controller.picture = False  # 刚打开时底层是深色底
+        self.drawn = None
         try:
             self.device.open()
             return True
@@ -185,17 +187,27 @@ class App:
         if picture != self.controller.picture:
             self.controller.picture = picture
             self.dirty = True
+        if self.device.single:
+            self.drawn = None  # 画面在界面图里：到下一次定时连界面一起重画
 
     def _draw(self, now: float, exiting: bool = False) -> None:
+        page = self.controller.page(now)
+        if page == self.drawn and not exiting:
+            self.controller.show(page, self.controller.buttons)  # 屏幕没变，点按仍按最新状态提交
+            self.dirty = False
+            self.next_frame = now + FRAME
+            return
         canvas = self.device.canvas()
         if canvas.picture is not None:
             self.controller.picture = canvas.picture  # 单层：以这一帧实际并进来没有为准
-        page = self.controller.page(now)
+            page = self.controller.page(now)
         self.controller.show(page, draw(canvas, page))
         if not exiting and (self.controller.stop or self.exit_requested):
             return  # 画的途中收到退出信号：这一帧已失效，不上屏
         if self.device.show(canvas) is False:
+            self.drawn = None
             return  # 界面层出错，设备已退回单层：下一帧马上重画
+        self.drawn = page
         if not self.controller.harness_clean:
             self.unclean_shown = True
         self.dirty = False

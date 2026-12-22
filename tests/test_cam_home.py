@@ -238,8 +238,8 @@ class AppHomeTest(Fixture):
         home.leave_launcher = leave  # type: ignore[method-assign]
         app = App(device, self.paths, harness=harness, link=FakeLink(SESSION), home=home,
                   sleep=lambda _s: time.sleep(0.005))
-        device.until = lambda: (app.harness_started and app.controller.voice.link == "ready" and device.shown > 3) or (
-            app.controller.notice is not None and device.shown > 2
+        device.until = lambda: (app.harness_started and app.controller.voice.link == "ready" and device.turns > 3) or (
+            app.controller.notice is not None and device.turns > 2
         )
         app.run()
         return app, device, order

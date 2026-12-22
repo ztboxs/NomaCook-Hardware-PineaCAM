@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import copy
 import os
 import sys
@@ -106,6 +107,27 @@ class ScreenChoiceTest(unittest.TestCase):
         self.assertIn("02:20", render(c, NOW + 10)[1].all_text())
         self.assertIn("00:01", render(c, NOW + 149)[1].all_text())
         self.assertEqual(clock_text(3725), "1:02:05")
+
+    def test_countdown_never_jumps_back(self) -> None:
+        # Bridge 每 0.7 秒给一次向上取整的剩余秒数：显示的数只减不增，每秒换一次，不提前到点。
+        due, seen = NOW + 60.35, []
+        c = make()
+        for i in range(650):
+            now = NOW + i * 0.1
+            if i % 7 == 0:
+                left = max(0, math.ceil(due - now))
+                c.update_status(status(timer={**TIMER, "remaining_seconds": left, "due_at": "2026-01-01T00:01:00Z"}), now, None)
+            page = c.page(now)
+            self.assertFalse(page.screen == "timeup" and now < due, now)
+            self.assertNotEqual(page.timer, "00:00")
+            seen.append(int(page.timer[:2]) * 60 + int(page.timer[3:]) if page.timer else 0)
+        self.assertEqual(seen, sorted(seen, reverse=True))
+        self.assertEqual(sorted(set(seen)), list(range(62)))
+        for number in range(1, 50):  # 读过几次、对准以后，每个数正好停 1 秒，不忽快忽慢
+            self.assertIn(seen.count(number), (9, 10, 11), number)
+        # 对时或延长后差得多：以新的为准。
+        c.update_status(status(timer={**TIMER, "remaining_seconds": 40, "due_at": "2026-01-01T00:01:00Z"}), NOW + 70, None)
+        self.assertEqual(c.page(NOW + 70).timer, "00:40")
 
     def test_local_zero_shows_time_up_without_waiting_for_backend(self) -> None:
         # Backend 每 5 秒才扫一次到点，Bridge 2 秒拉一次：这几秒里不停在 00:00 的计时屏上。
@@ -890,6 +912,34 @@ class ViewfinderTest(unittest.TestCase):
         for x in range(380, 640):
             for y in range(0, 100):
                 self.assertFalse(fold.hit(x, y) and exit_.hit(x, y), (x, y))
+
+
+class MeasureTest(unittest.TestCase):
+    def test_cutting_long_text_measures_little(self) -> None:
+        # 板上量一个字约几十微秒：98 字的真实说明，以前每画一次要量 3600 多字。结果和逐字往回试一样。
+        class Counting(RecordingCanvas):
+            measured = 0
+
+            def measure(self, s: str, size: int) -> int:
+                self.measured += len(s)
+                return super().measure(s, size)
+
+        def slow(c: RecordingCanvas, s: str, size: int, width: int) -> str:
+            if c.measure(s, size) <= width:
+                return s
+            while s and c.measure(s + "…", size) > width:
+                s = s[:-1]
+            return s + "…"
+
+        for text in (LONG, "锅中加入剩余油，abc 12" * 8, "短", ""):
+            for width in (0, 20, 60, 333, 560):
+                self.assertEqual(Counting().fit(text, 28, width), slow(RecordingCanvas(), text, 28, width))
+        c = Counting()
+        c.wrap("锅中加入剩余油，放入番茄翻炒至变软出汁。" * 5, 28, 560, 2)
+        self.assertLess(c.measured, 900)
+        c = Counting()
+        c.wrap("长" * 3000, 28, 560, 2)
+        self.assertLess(c.measured, 10_000)
 
 
 class LayoutTest(unittest.TestCase):

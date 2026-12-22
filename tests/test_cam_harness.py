@@ -422,8 +422,11 @@ class FakeDevice:
         self.taps = list(taps or [])
         self.frames = frames
         self.shown = 0
+        self.turns = 0  # 上屏以后主循环转了几圈（内容不变时不再上屏，不能用 shown 数）
         self.down = False
         self.canvases: list[RecordingCanvas] = []
+        self.made = 0  # 新建过几张画布
+        self.single = False  # 单层显示：画面并在界面图里
         self.events: list[str] = []
         # 显示相关的完整顺序：open、frame（普通一帧）、black（纯黑一帧）、close。
         self.trace: list[str] = []
@@ -444,6 +447,7 @@ class FakeDevice:
 
     def need_exit(self) -> bool:
         self.frames -= 1
+        self.turns += bool(self.shown)
         return self.frames < 0 or bool(self.until and self.until())
 
     def read_touch(self) -> tuple[int, int, bool]:
@@ -459,6 +463,7 @@ class FakeDevice:
 
     def canvas(self) -> RecordingCanvas:
         canvas = RecordingCanvas()
+        self.made += 1
         self.canvases.append(canvas)
         return canvas
 
@@ -467,6 +472,8 @@ class FakeDevice:
 
     def show(self, canvas: RecordingCanvas) -> None:
         self.shown += 1
+        if not any(canvas is seen for seen in self.canvases):
+            self.canvases.append(canvas)
         black = canvas.fills == [(0, 0, 0)] and not canvas.texts
         self.trace.append("black" if black else "frame")
 
@@ -600,7 +607,7 @@ class RunnerTest(Fixture):
         def until() -> bool:
             if self.starts() == 1 and app.controller.harness_exit is not None:
                 self.mode("normal")
-            return device.opened >= 2 and app.controller.voice.link == "ready" and device.shown > 5
+            return device.opened >= 2 and app.controller.voice.link == "ready" and device.turns > 5
 
         device.until = until
         app.run()
@@ -653,7 +660,7 @@ class RunnerTest(Fixture):
                 gone: list[int] = []
 
                 def exited(app=app, device=device, gone=gone, real_exited=real_exited, how=how):  # noqa: ANN001, ANN202
-                    if not gone and app.controller.voice.link == "ready" and device.shown > 3:
+                    if not gone and app.controller.voice.link == "ready" and device.turns > 3:
                         app.harness.process.kill()
                         while real_exited() is None:
                             time.sleep(0.01)

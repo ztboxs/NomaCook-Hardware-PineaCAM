@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import subprocess
@@ -119,8 +120,8 @@ class Case(Fixture):
                   home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
         app.harness.GONE_WAIT = 0.5
         if device.until is None:
-            device.until = lambda: (app.harness_started and app.controller.voice.link == "ready" and device.shown > 3) or (
-                app.controller.notice is not None and device.shown > 2
+            device.until = lambda: (app.harness_started and app.controller.voice.link == "ready" and device.turns > 3) or (
+                app.controller.notice is not None and device.turns > 2
             )
         app.run()
         return app, device
@@ -701,6 +702,7 @@ class PreviewPageTest(Case):
         # 单层：画面在取画布时才并进来。推的时候说行、这一帧却没并进来，就按没有画面画。
         now = [100.0]
         device = FakeDevice()
+        device.single = True
         app = self.app(device, now)
         app.link.status = {**SESSION, "session": {**SESSION["session"], "state": "not_started", "buttons": []}}
         app.controller.voice.link, app.controller.voice.ever_ready = "ready", True
@@ -718,6 +720,7 @@ class PreviewPageTest(Case):
         app.frame()
         self.assertIn("没有摄像头画面", device.canvases[-1].all_text())
         on_canvas[0] = True
+        preview.write(self.paths.preview, preview.Frame(2, 1, 6, b"abcdef"))
         now[0] += 0.6
         app.frame()
         self.assertIn("都在画面里", device.canvases[-1].all_text())
@@ -778,9 +781,9 @@ class PreviewPageTest(Case):
         app.harness.start = start  # type: ignore[method-assign]
 
         def until() -> bool:
-            if device.shown == 2:
+            if device.turns == 2:
                 preview.write(self.paths.preview, preview.Frame(2, 1, 9, b"abcdef"))  # 运行中 feeder 写的
-            return device.shown > 5
+            return device.turns > 5
 
         device.until = until
         app.run()
@@ -788,6 +791,126 @@ class PreviewPageTest(Case):
         self.assertIn(9, device.bases)
         self.assertEqual(device.bases[-1], (0, 0, 0))  # 退出：底层也推黑，关掉界面层不会露出画面
         self.assertFalse(os.path.exists(self.paths.preview))
+
+
+class RedrawTest(Case):
+    """界面内容没变就不画、不推；倒计时每秒一次。取景底层照常更新。"""
+
+    TIMER = {"status": "scheduled", "remaining_seconds": 600, "elapsed": False, "for_current_step": True, "due_at": "2026-01-01T00:10:00Z"}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = [100.0]
+        self.device = FakeDevice()
+        self.app = App(self.device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
+                       home=Home(enabled=False), clock=lambda: self.now[0], sleep=lambda _s: None)
+        self.app.controller.voice.link, self.app.controller.voice.ever_ready = "ready", True
+        self.session: dict = {}
+        self.status: dict = {}
+        self.camera, self.seq, self.fetched = True, 0, (None, 0.0)
+        self.app.link.snapshot = self.snapshot  # type: ignore[method-assign]
+        self.app._open_screen()
+
+    def snapshot(self):  # noqa: ANN202
+        """和 Bridge 一样每 0.7 秒给一份新的字典，内容可以完全相同。"""
+        status, at = self.fetched
+        if status is None or self.now[0] - at >= 0.7:
+            at = self.now[0]
+            session = {**SESSION["session"], **self.session}
+            if session["timer"]:
+                session["timer"] = {**session["timer"], "remaining_seconds": math.ceil(700 - at)}
+            self.fetched = {**SESSION, "session": session, **self.status}, at
+        return (*self.fetched, None)
+
+    def play(self, seconds: float) -> tuple[int, int, int]:
+        """跑一段时间，返回 (新建画布, 界面推送, 底层推送) 的次数。"""
+        before = self.device.made, self.device.shown, len(self.device.bases)
+        for i in range(round(seconds / 0.03)):
+            if self.camera and i % 3 == 0:
+                self.seq += 1
+                preview.write(self.paths.preview, preview.Frame(2, 1, self.seq, b"abcdef"))
+            self.app.frame()
+            self.now[0] += 0.03
+        return self.device.made - before[0], self.device.shown - before[1], len(self.device.bases) - before[2]
+
+    def text(self) -> str:
+        return self.device.canvases[-1].all_text()
+
+    def test_nothing_changed_means_no_drawing_at_all(self) -> None:
+        idle = {"active": False, "session": None}
+        for name, session, status in (
+            ("做菜", {}, {}),
+            ("暂停", {"state": "paused", "buttons": ["resume"]}, {}),
+            ("摆放", {"state": "not_started", "buttons": []}, {}),
+            ("断网", {}, {"backend_reachable": False, "refresh_age_seconds": 30}),
+            ("待机", {}, idle),
+            ("时间到，闪完以后", {"timer": {**self.TIMER, "elapsed": True}}, {}),
+        ):
+            for collapsed in (False, True):
+                with self.subTest(name, collapsed=collapsed):
+                    self.session, self.status, self.app.controller.collapsed = session, status, collapsed
+                    self.play(12)
+                    made, shown, bases = self.play(10)
+                    self.assertEqual((made, shown), (0, 0))
+                    self.assertGreater(bases, 100)  # 取景画面一张不少
+
+    def test_countdown_redraws_once_a_second(self) -> None:
+        self.session = {"timer": self.TIMER}
+        self.play(1)
+        before = self.text()
+        self.assertIn(self.play(10)[1], (9, 10, 11))
+        self.assertNotEqual(self.text(), before)
+        self.assertIn("下一步", self.text())
+        self.app.controller.collapsed = True
+        self.play(1)
+        self.assertEqual(self.play(10)[:2], (0, 0))  # 收起时看不到倒计时，不画
+
+    def test_visible_changes_are_drawn_once(self) -> None:
+        controller = self.app.controller
+
+        def change(name: str, word: str, step) -> None:  # noqa: ANN001
+            with self.subTest(name):
+                step()
+                self.assertEqual(self.play(3)[1], 1)
+                self.assertIn(word, self.text())
+
+        self.play(1)
+        change("暂停", "已暂停", lambda: self.session.update(state="paused", buttons=["resume"]))
+        change("继续", "下一步", self.session.clear)
+        change("收起", "展开", lambda: setattr(controller, "collapsed", True))
+        change("展开", "收起", lambda: setattr(controller, "collapsed", False))
+        change("断网", "网络断了", lambda: self.status.update(backend_reachable=False, refresh_age_seconds=30))
+        change("恢复", "下一步", self.status.clear)
+        change("画面没了", "没有摄像头画面", lambda: setattr(self, "camera", False))
+        change("画面回来", "下一步", lambda: setattr(self, "camera", True))
+        self.assertNotIn("没有摄像头画面", self.text())
+        change("重新开屏", "下一步", lambda: self.app._open_screen())
+
+    def test_tap_uses_newest_state_even_if_nothing_was_redrawn(self) -> None:
+        # 屏幕上看不出的变化（版本号变了）不重画，但点按要带最新那份的 view_ref。
+        self.play(1)
+        self.session = {"view_ref": "view-10"}
+        self.assertEqual(self.play(1)[:2], (0, 0))
+        (button,) = [b for b in self.app.controller.buttons if b.name == "pause"]
+        self.app._tap(button.x + button.w // 2, button.y + button.h // 2, self.now[0])
+        self.assertEqual(self.app.link.touched, [("pause", "view-10")])
+
+    def test_single_layer_keeps_refreshing_the_picture(self) -> None:
+        self.device.single = True
+        self.play(1)
+        made, shown, _ = self.play(10)
+        self.assertEqual(made, shown)
+        self.assertIn(shown, range(18, 30))  # 画面并在界面图里：照旧随界面定时重画
+        self.camera = False
+        self.play(3)
+        self.assertEqual(self.play(10)[:2], (0, 0))
+
+    def test_failed_push_is_drawn_again(self) -> None:
+        self.play(1)
+        real, answers = self.device.show, [False]
+        self.device.show = lambda canvas: (real(canvas), answers.pop() if answers else None)[1]  # type: ignore[method-assign]
+        self.app.controller.collapsed = True
+        self.assertEqual(self.play(1)[:2], (2, 2))
 
 
 class ExitScreenTest(Case):
@@ -818,7 +941,7 @@ class ExitScreenTest(Case):
 
         def read_touch() -> tuple[int, int, bool]:
             # 做菜中误触「退出」要 3 秒内再点一次：语音就绪、画过几帧后按下、松开、再按下。
-            if len(tapped) < 3 and app.controller.voice.link == "ready" and device.shown > 3:
+            if len(tapped) < 3 and app.controller.voice.link == "ready" and device.turns > 3:
                 buttons = {b.name: b for b in app.controller.buttons}
                 if "exit" in buttons:
                     b = buttons["exit"]
@@ -838,7 +961,7 @@ class ExitScreenTest(Case):
     def test_need_exit_blanks_and_closes_before_stopping_harness(self) -> None:
         device = FakeDevice(frames=20_000)
         app = self.traced_app(device)
-        device.until = lambda: app.controller.voice.link == "ready" and device.shown > 3
+        device.until = lambda: app.controller.voice.link == "ready" and device.turns > 3
         app.run()
         self.assertEqual(self.after_last_frame(device), ["black", "close", "harness.stop"])
 
@@ -846,7 +969,7 @@ class ExitScreenTest(Case):
         device = FakeDevice(frames=20_000)
         app = self.traced_app(device)
         def sigterm() -> bool:
-            if app.controller.voice.link == "ready" and device.shown > 3:
+            if app.controller.voice.link == "ready" and device.turns > 3:
                 app.request_exit()  # 信号处理器只做这一件事
             return False
 
@@ -863,13 +986,13 @@ class ExitScreenTest(Case):
         exit_at: list[int] = []
 
         def until() -> bool:
-            if app.controller.voice.link == "ready" and device.shown > 3 and not shown_notice:
+            if app.controller.voice.link == "ready" and device.turns > 3 and not shown_notice:
                 # 模拟清理没收干净：记下一个仍在的进程（模拟进程表里没有它，收尾时会被认作已退出）。
                 app.harness.survivors = {999_601: "1"}
                 app.controller.harness_exited(1, False)
                 app.dirty = True
-                shown_notice.append(device.shown)
-            if shown_notice and device.shown > shown_notice[0]:
+                shown_notice.append(device.turns)
+            if shown_notice and device.turns > shown_notice[0]:
                 exit_at.append(len(device.trace))
                 return True
             return False
@@ -888,7 +1011,7 @@ class ExitScreenTest(Case):
         exit_at: list[int] = []
 
         def exited():  # noqa: ANN202
-            if exit_at or not (app.controller.voice.link == "ready" and device.shown > 3):
+            if exit_at or not (app.controller.voice.link == "ready" and device.turns > 3):
                 return real_exited()
             app.harness.survivors = {999_601: "1"}
             app.request_exit()  # 同一帧收到 SIGTERM
@@ -931,8 +1054,17 @@ class ExitScreenTest(Case):
         app = self.traced_app(device)
         at: list[int] = []
 
+        def change() -> bool:
+            """内容不变就不画了：语音就绪以后收起再展开，让它有得画。"""
+            if device.shown and app.controller.voice.link == "ready" and not at:
+                app.controller.collapsed = not app.controller.collapsed
+                app.dirty = True
+            return False
+
+        device.until = change
+
         def arrive() -> None:
-            if not at and app.controller.voice.link == "ready" and device.shown > 3:
+            if not at and app.controller.voice.link == "ready" and device.shown:
                 app.request_exit()
                 at.append(len(device.trace))
 
@@ -1128,7 +1260,7 @@ class ShutdownOrderTest(Case):
         device = FakeDevice(frames=20_000)
         app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
                   home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
-        device.until = lambda: app.controller.voice.link == "ready" and device.shown > 3
+        device.until = lambda: app.controller.voice.link == "ready" and device.turns > 3
         real_release, real_close = app.busy.release, device.close
         app.busy.release = lambda: (order.append(f"busy:{Path(self.paths.log).exists()}"), real_release())[1]  # type: ignore[method-assign]
         device.close = lambda: (order.append("close"), real_close())[1]  # type: ignore[method-assign]

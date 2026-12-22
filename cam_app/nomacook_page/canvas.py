@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from typing import Any
 
 WIDTH, HEIGHT = 640, 480
@@ -88,9 +89,9 @@ class Canvas:
         """一行放不下时截短并加省略号。"""
         if self.measure(s, size) <= width:
             return s
-        while s and self.measure(s + "…", size) > width:
-            s = s[:-1]
-        return s + "…"
+        # 二分找最多放得下几个字。板上量字很慢（每个字都要载入字形），逐字往回试会量几千字。
+        kept = bisect_right(range(len(s)), width, lo=1, key=lambda n: self.measure(s[:n] + "…", size)) - 1
+        return s[:kept] + "…"
 
     def wrap(self, s: str, size: int, width: int, max_lines: int) -> list[str]:
         """按宽度逐字换行，最多 max_lines 行，超出的截短加省略号。"""

@@ -228,6 +228,11 @@ class MaixDevice:
             self._report_once(f"取景画面转不成图像（{type(exc).__name__}），显示深色底")
             return None
 
+    @property
+    def single(self) -> bool:
+        """单层显示：画面并在界面图里，画面更新要连界面一起重画。"""
+        return self.ui is None
+
     def show_base(self, frame, color: Color = UNDER) -> bool:  # noqa: ANN001
         """底层换成这张取景画面（preview.Frame）；None 时换成纯色底（没有画面是深色底，退出时是黑）。
         返回这张画面能不能看到：转不成图像或推不上去时是 False。"""
