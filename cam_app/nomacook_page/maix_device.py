@@ -25,10 +25,13 @@ def _report(text: str) -> None:
     print(f"NomaCook：{text}", file=sys.stderr, flush=True)
 
 
+Font = tuple[str, float, int]  # 载入时起的名字、缩放、字母 y 在基线以下的高度
+
+
 class MaixCanvas(Canvas):
     """overlay：画在透明的界面层上；否则画在单层图上（base 是已放大的取景画面，没有就是深色底）。"""
 
-    def __init__(self, image, fonts: dict[int, tuple[str, float]], overlay: bool = False, base=None) -> None:  # noqa: ANN001
+    def __init__(self, image, fonts: dict[int, Font], overlay: bool = False, base=None) -> None:  # noqa: ANN001
         self.mod = image
         self.fonts = fonts
         self.overlay = overlay
@@ -64,7 +67,7 @@ class MaixCanvas(Canvas):
             self.failed = exc
 
     def _use(self, size: int) -> float:
-        name, scale = self.fonts[size]
+        name, scale, _ = self.fonts[size]
         if name != self._font:
             self.mod.set_default_font(name)
             self._font = name
@@ -84,8 +87,9 @@ class MaixCanvas(Canvas):
 
         def draw() -> None:
             scale = self._use(size)
-            # draw_string 的基线是 y 加这段文字最高字形的高度，每段不一样；换算成行顶算起的固定基线。
-            top = y + baseline(size) - int(self.mod.string_size(s, scale=scale).height())
+            # draw_string 的基线在 y 下面「这段文字最高字形的高度」处，每段不一样；换算成行顶算起的固定基线。
+            # string_size 的高度还包括基线以下的部分：补一个 y（下沿最深）使这部分固定，再减掉。
+            top = y + baseline(size) - (int(self.mod.string_size(s + "y", scale=scale).height()) - self.fonts[size][2])
             for dx in (0, 1) if bold else (0,):
                 self.img.draw_string(x + dx, top, s, self._color(color), scale=scale)
 
@@ -98,7 +102,7 @@ class MaixCanvas(Canvas):
         return int(self.mod.string_size(s, scale=scale).width())
 
 
-def load_fonts(image) -> dict[int, tuple[str, float]]:  # noqa: ANN001
+def load_fonts(image) -> dict[int, Font]:  # noqa: ANN001
     """每个字号单独载入。某个字号载入失败时，用已载入的字号按比例缩放。"""
     fonts: dict[int, tuple[str, float]] = {}
     for size in SIZES:
@@ -114,7 +118,12 @@ def load_fonts(image) -> dict[int, tuple[str, float]]:  # noqa: ANN001
         if size not in fonts:
             base = min(fonts, key=lambda loaded: abs(loaded - size))
             fonts[size] = (fonts[base][0], size / base)
-    return fonts
+    found = {}
+    for size, (name, scale) in fonts.items():
+        image.set_default_font(name)
+        tall, deep = (int(image.string_size(s, scale=scale).height()) for s in ("H", "Hy"))
+        found[size] = (name, scale, deep - tall)
+    return found
 
 
 class MaixDevice:

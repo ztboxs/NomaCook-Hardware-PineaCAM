@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from nomacook_page.canvas import HEIGHT, WIDTH, RecordingCanvas  # noqa: E402
 from nomacook_page.controller import BRIDGE_GRACE, Controller, clock_text  # noqa: E402
 from nomacook_page.logs import SUBTITLE_HOLD, Event  # noqa: E402
-from nomacook_page.screens import BUTTON_H, BUTTON_Y, CORAL, CORAL_DARK, INK, TIMEUP, TODO, WHITE, draw  # noqa: E402
+from nomacook_page.screens import BUTTON_H, BUTTON_Y, Button, CORAL, CORAL_DARK, INK, TIMEUP, TODO, WHITE, draw  # noqa: E402
 
 NOW = 1000.0
 STEP = {
@@ -912,6 +912,59 @@ class ViewfinderTest(unittest.TestCase):
         for x in range(380, 640):
             for y in range(0, 100):
                 self.assertFalse(fold.hit(x, y) and exit_.hit(x, y), (x, y))
+
+
+class ReviewFourTest(unittest.TestCase):
+    """PR #6 第 4 轮审查。"""
+
+    def test_no_point_belongs_to_two_buttons(self) -> None:
+        # Codex 第 4 轮阻塞：每一屏逐点看，一个点最多算一个按钮；画出来的按钮自己每一点都算。
+        import render_cam_pages
+
+        pages = [c.page(render_cam_pages.NOW) for c in render_cam_pages.samples().values()]
+        layouts = {tuple((b.name, b.x, b.y, b.w, b.h, b.area) for b in draw(RecordingCanvas(), page)) for page in pages}
+        self.assertGreater(len(layouts), 6)
+        for layout in layouts:
+            buttons = [Button(*item) for item in layout]
+            with self.subTest([b.name for b in buttons]):
+                for y in range(HEIGHT):
+                    for x in range(WIDTH):
+                        hits = [b for b in buttons if b.hit(x, y)]
+                        if len(hits) > 1:
+                            self.fail((x, y, [b.name for b in hits]))
+                        for b in buttons:
+                            if b.x <= x < b.x + b.w and b.y <= y < b.y + b.h and hits != [b]:
+                                self.fail((x, y, b.name))
+
+    def test_gap_beside_previous_never_goes_back(self) -> None:
+        def owner(buttons: list[Button], x: int, y: int = 425) -> str:
+            return "".join(b.name for b in buttons if b.hit(x, y))
+
+        c = make(status(buttons=["previous", "pause", "confirm"]))
+        c.collapsed = False
+        _, _, buttons = render(c)
+        self.assertEqual(owner(buttons, 183), "previous")
+        self.assertEqual({owner(buttons, x) for x in range(184, 188)}, {""})  # 「上一步」右边不多收
+        self.assertNotEqual(owner(buttons, 191), "previous")
+        self.assertEqual([owner(buttons, x) for x in (361, 362, 363)], ["pause", "confirm", "confirm"])
+
+    def test_reason_stays_when_a_tap_result_comes_in(self) -> None:
+        # 断网、没同步的原因一直在，触摸结果另起一行。
+        gone = {"backend_reachable": False, "refresh_age_seconds": 30}
+        for timer, reasons in ((None, ["网络断了"]), ({**TIMER, "elapsed": True}, ["网络断了", "还没同步", "时间到"])):
+            c = make({**status(timer=timer), **gone})
+            c.toast = ("再点一次“退出”就关闭 NomaCook", False, NOW + 5)
+            text = render(c)[1].all_text()
+            for words in [*reasons, "再点一次“退出”"]:
+                self.assertIn(words, text)
+
+    def test_long_recipes_do_not_light_up_early(self) -> None:
+        # 超过 12 步按比例向下取整，没做完就不全亮。
+        for index, count, lit in ((12, 12, 11), (13, 15, 9), (15, 15, 11), (1, 15, 0), (60, 60, 11)):
+            with self.subTest(index=index, count=count):
+                _, canvas, _ = render(make(status(step={**STEP, "index": index, "count": count})))
+                bars = [color for _, y, _, h, color in canvas.rects if y < 120 and h == 6 and color in (CORAL, TODO)]
+                self.assertEqual((len(bars), bars.count(CORAL)), (12, lit))
 
 
 class MeasureTest(unittest.TestCase):

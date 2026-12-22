@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import combinations
 
 from .canvas import Canvas, Color, middle
 
@@ -49,10 +50,30 @@ class Button:
     y: int
     w: int
     h: int
+    area: tuple[int, int, int, int] = ()  # type: ignore[assignment]  # 热区：左、上、右、下（不含右下）
+
+    def __post_init__(self) -> None:
+        # 按钮四周多留 8px 触摸余量；相邻按钮之间由 apart 分开。
+        self.area = self.area or (self.x - 8, self.y - 8, self.x + self.w + 8, self.y + self.h + 8)
 
     def hit(self, x: int, y: int) -> bool:
-        # 按钮四周多留 8px 触摸余量。
-        return self.x - 8 <= x < self.x + self.w + 8 and self.y - 8 <= y < self.y + self.h + 8
+        left, top, right, bottom = self.area
+        return left <= x < right and top <= y < bottom
+
+
+def apart(buttons: list[Button]) -> list[Button]:
+    """相邻按钮的热区从间隙中线分开，一个点最多算一个按钮。
+
+    「上一步」会退回做菜进度，右边不多收：点在它和「暂停」之间，宁可不响应也不误退。
+    """
+    for a, b in combinations(sorted(buttons, key=lambda each: each.x), 2):
+        if a.name == "previous":
+            a.area = (*a.area[:2], a.x + a.w, a.area[3])
+        if a.area[1] < b.area[3] and b.area[1] < a.area[3] and a.area[2] > b.area[0]:
+            half = (a.x + a.w + b.x) // 2
+            a.area = (*a.area[:2], min(a.area[2], half), a.area[3])
+            b.area = (max(b.area[0], half), *b.area[1:])
+    return buttons
 
 
 @dataclass
@@ -150,7 +171,8 @@ def step_card(c: Canvas, page: Page) -> None:
         rows.insert(0, (f"第 {page.index} / {page.count} 步" + (" · 已暂停" if page.paused else ""), 22))
     x, bottom, w = card(c, rows, EDGE_L, SMALL_Y, foot=12 if bar else 0)
     if bar:
-        progress(c, x + PAD, bottom - 16, w - 2 * PAD, page.index - 1, min(page.count, 12))
+        shown = min(page.count, 12)  # 超过 12 步时画 12 段，按完成比例向下取整，不提前全亮
+        progress(c, x + PAD, bottom - 16, w - 2 * PAD, (page.index - 1) * shown // page.count, shown)
 
 
 def progress(c: Canvas, x: int, y: int, w: int, done: int, count: int) -> None:
@@ -247,13 +269,13 @@ def draw_live(c: Canvas, page: Page) -> list[Button]:
 
 
 def message(c: Canvas, page: Page) -> list[tuple[str, int]]:
-    """下边卡片里的字：提示优先；断网和语音停了写原因；其次是 CAM 刚说的话；最后是这一步要做什么。"""
+    """下边卡片里的字：断网和语音停了的原因一直在，提示写在它下面；其次是提示、CAM 刚说的话；最后是这一步要做什么。"""
+    if page.screen == "offline":
+        return [(page.heading, 44), *wrapped(c, page.toast or page.detail, 26, 3), ("正在重新连接…", 26)]
+    if page.blocked:
+        return [(page.blocked, 26), *wrapped(c, page.toast or page.detail, 26, 3)]
     if page.toast:
         return wrapped(c, page.toast)
-    if page.screen == "offline":
-        return [(page.heading, 44), *wrapped(c, page.detail, 26, 3), ("正在重新连接…", 26)]
-    if page.blocked:
-        return [(page.blocked, 26), *wrapped(c, page.detail, 26, 3)]
     if page.screen == "timeup" and page.paused and not page.speaking:
         # 暂停时只有「继续」：点它只是恢复会话，不是确认这一步。
         return [("现在已暂停", 28), ("先点继续，再确认这一步", 28)]
@@ -339,4 +361,4 @@ SCREENS = {"idle": draw_idle, "done": draw_done, "notice": draw_notice}
 
 def draw(c: Canvas, page: Page) -> list[Button]:
     """画一屏，返回这一屏可以点的按钮。"""
-    return SCREENS.get(page.screen, draw_live)(c, page)
+    return apart(SCREENS.get(page.screen, draw_live)(c, page))

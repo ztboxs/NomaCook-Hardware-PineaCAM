@@ -4,7 +4,11 @@
 - draw_rect：BGRA 图上 alpha 不是 1 时走 cv::addWeighted，和已有像素混合，alpha 通道也一起混，
   而且取 ROI，越界抛异常；其余情况是 cv::rectangle，直接替换像素，越界裁掉。
 - draw_circle：cv::circle，直接替换。
+- draw_edges(fill=True)：cv::rectangle(左上, 右下)，直接替换像素，带 alpha 的颜色也不混合。
+- string_size 的高度 = 基线以上最高的字形 + 1 + 基线以下最深的字形；draw_string 却把基线放在
+  y + 基线以上最高的字形 + 1，不算基线以下的部分。字形上下沿按思源黑体的比例估。
 - draw_string：FreeType 灰度字形，每个通道（含 alpha）按覆盖率向文字颜色靠两次。
+- crop、resize、draw_image：RGB888 之间是逐像素复制。
 - Image()：不给 bg 时内容是随机的。
 像素存成 32 位整数，低字节在前，和内存里的排列一致：BGRA8888 是 B G R A，RGB888 是 R G B。
 """
@@ -14,7 +18,35 @@ from __future__ import annotations
 from array import array
 
 GARBAGE = 0x7B2D114F
-GLYPH_W, GLYPH_H = 10, 12
+GLYPH_W = 10
+FONTS: dict[str, int] = {}  # load_font 载入的字号
+CURRENT = [30]
+
+
+def glyph(char: str) -> tuple[int, int]:
+    """这个字在基线以上、以下各占多高。"""
+    size = CURRENT[0]
+    if char in "，。、；":
+        up, down = 0.13, 0.2
+    elif char in "…·":
+        up, down = 0.43, -0.3
+    elif char in "“”":
+        up, down = 0.8, -0.5
+    elif char > "\u2e80":
+        up, down = 0.84, 0.1
+    elif char in "gjpqy":
+        up, down = 0.53, 0.23
+    else:
+        up, down = 0.73, 0.0
+    return round(size * up), round(size * down)
+
+
+def above(s: str) -> int:
+    return max(glyph(char)[0] for char in s)
+
+
+def text_size(s: str) -> tuple[int, int]:
+    return len(s) * GLYPH_W, above(s) + 1 + max(0, *(glyph(char)[1] for char in s))
 
 
 def packed(fmt: str, color: tuple) -> int:
@@ -103,12 +135,40 @@ class Pixels:
     def draw_string(self, x: int, y: int, s: str, color: tuple, scale: float = 1.0) -> None:
         """每个字画成一个方块，四周一圈是半覆盖的抗锯齿边。"""
         value = packed(self.format, color)
-        for left in range(x, x + len(s) * GLYPH_W, GLYPH_W):
-            for row in range(max(y, 0), min(y + GLYPH_H, self.height)):
+        base = y + above(s) + 1
+        for char, left in zip(s, range(x, x + len(s) * GLYPH_W, GLYPH_W)):
+            top, bottom = base - glyph(char)[0], base + glyph(char)[1]
+            for row in range(max(top, 0), min(bottom, self.height)):
                 for col in range(max(left + 1, 0), min(left + GLYPH_W - 1, self.width)):
-                    edge = row in (y, y + GLYPH_H - 1) or col in (left + 1, left + GLYPH_W - 2)
+                    edge = row in (top, bottom - 1) or col in (left + 1, left + GLYPH_W - 2)
                     i = row * self.width + col
                     self.data[i] = glyph_pixel(self.data[i], value, 100 if edge else 255)
+
+    def draw_edges(self, corners: list[list[int]], color: tuple, size: int = 0, thickness: int = 1, fill: bool = False) -> None:
+        assert fill
+        self.rectangle(*corners[0], *corners[2], color)
+
+    def draw_image(self, x: int, y: int, img: "Pixels") -> None:
+        assert self.format == img.format == "RGB888"
+        for row in range(img.height):
+            start = (y + row) * self.width + x
+            self.data[start : start + img.width] = img.data[row * img.width : (row + 1) * img.width]
+
+    def cropped(self, x: int, y: int, w: int, h: int) -> list[int]:
+        if x < 0 or y < 0 or x + w > self.width or y + h > self.height:
+            raise RuntimeError("OpenCV: Assertion failed (0 <= roi.x && ...)")
+        return [value for row in range(y, y + h) for value in self.data[row * self.width + x : row * self.width + x + w]]
+
+    def averaged(self, width: int, height: int) -> list[int]:
+        """resize 的 AREA：每格取平均。"""
+        out = []
+        for j in range(height):
+            rows = range(j * self.height // height, max((j + 1) * self.height // height, j * self.height // height + 1))
+            for i in range(width):
+                cols = range(i * self.width // width, max((i + 1) * self.width // width, i * self.width // width + 1))
+                cell = [split(self.at(x, y)) for y in rows for x in cols]
+                out.append(join([sum(part) // len(cell) for part in zip(*cell)]))
+        return out
 
     def scaled(self, width: int, height: int) -> list[int]:
         """resize 默认：FIT_FILL、最近邻。"""

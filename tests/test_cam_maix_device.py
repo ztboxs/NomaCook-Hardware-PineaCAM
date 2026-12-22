@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from nomacook_page.canvas import UNDER, baseline  # noqa: E402
 from nomacook_page.preview import Frame  # noqa: E402
 from nomacook_page.screens import BUTTON_H, INK, WHITE  # noqa: E402
-from tests.fake_maix import GLYPH_H, GLYPH_W, Pixels, split  # noqa: E402
+from tests.fake_maix import CURRENT, FONTS, Pixels, above, glyph, split, text_size  # noqa: E402
 
 
 RESULT: list = []  # screen.show 的返回值；空的就没有返回值
@@ -53,14 +53,8 @@ class FakeImage(Pixels):
 
 
 class Size:
-    def __init__(self, width: int) -> None:
-        self._width = width
-
-    def width(self) -> int:
-        return self._width
-
-    def height(self) -> int:
-        return GLYPH_H  # draw_string 把基线放在 y 加这个高度处
+    def __init__(self, width: int, height: int) -> None:
+        self.width, self.height = lambda: width, lambda: height
 
 
 class FakeDisplay:
@@ -99,9 +93,9 @@ def fake_maix(log: list, channel_error: bool = False, from_bytes_error: bool = F
         from_rgba=from_rgba,
     )
     image.Image = FakeImage
-    image.load_font = lambda name, path, size: None
-    image.set_default_font = lambda name: None
-    image.string_size = lambda s, scale=1.0: Size(len(s) * GLYPH_W)
+    image.load_font = lambda name, path, size: FONTS.__setitem__(name, size)
+    image.set_default_font = lambda name: CURRENT.__setitem__(0, FONTS[name])
+    image.string_size = lambda s, scale=1.0: Size(*text_size(s))
 
     def from_bytes(width, height, fmt, data):  # noqa: ANN001, ANN202
         if from_bytes_error:
@@ -162,7 +156,7 @@ class MaixDeviceTest(DeviceCase):
         canvas.text(10, 10, "炒番茄", WHITE, 30)
         self.assertEqual(canvas.img.ops, [
             ("rect", 0, 0, 640, 110, ("rgba", *INK, 1.0)),  # 明写 alpha=1
-            ("text", 10, 10 + baseline(30) - GLYPH_H, "炒番茄", ("rgba", *WHITE, 1.0)),
+            ("text", 10, 10 + baseline(30) - above("炒番茄") - 1, "炒番茄", ("rgba", *WHITE, 1.0)),
         ])
         canvas.fill((0, 0, 0))
         self.assertEqual(canvas.img.ops[-1], ("rect", 0, 0, 640, 480, ("rgba", 0, 0, 0, 1.0)))
@@ -347,11 +341,16 @@ class PixelTest(DeviceCase):
             self.assertIn(words, "\n".join(check.problems))
 
     def test_text_sits_on_the_same_baseline_as_the_previews(self) -> None:
-        # MaixPy 的基线是 y + 这段文字最高字形的高度，每段文字不一样高；补上差值，和电脑渲染的一样。
+        # Codex 第 4 轮建议 2：string_size 的高度含基线以下的部分，draw_string 定基线时不含。有没有下沿、
+        # 有没有标点，基线都要落在同一行，和电脑渲染的一样。
         canvas = self.device().canvas()
-        canvas.text(130, 120, "炒番茄", (255, 255, 255), 30)
-        (op,) = [op for op in canvas.img.ops if op[0] == "text"]
-        self.assertEqual(op[2] + GLYPH_H, 120 + baseline(30))
+        for size in (22, 30, 60):
+            for text in ("炒番茄", "02:30", "说…", "gy", "做菜，2分y", "NomaCook"):
+                with self.subTest(text, size=size):
+                    canvas.img.ops.clear()
+                    canvas.text(130, 120, text, (255, 255, 255), size)
+                    self.assertEqual(canvas.img.ops[-1][2] + above(text) + 1, 120 + baseline(size))
+                    self.assertGreaterEqual(glyph("y")[1], glyph("炒")[1])
 
     def test_rect_edges_and_clipping(self) -> None:
         for kwargs in ({}, {"channel_error": True}):  # 界面层、单层
@@ -416,14 +415,14 @@ class PixelTest(DeviceCase):
         self.assertEqual(check.problems, [])
         with mock.patch.object(FakeImage, "draw_string", lambda img, x, y, *a, **k: img.data.__setitem__(y * 640 + x, 0)):
             check.texts("打洞", paint, bare)
-        self.assertIn("打洞 的文字：(20,43)", check.problems[0])
+        self.assertIn("打洞 的文字：(20,29)", check.problems[0])
         check.problems.clear()
 
         def outside(canvas) -> None:  # noqa: ANN001
             canvas.text(300, 300, "好了", (255, 255, 255), 30)
 
         check.texts("没有底板", outside, check.shapes("没有底板", outside))
-        self.assertIn("没有底板 的文字：(301,323)", check.problems[0])
+        self.assertIn("没有底板 的文字：(301,310)", check.problems[0])
 
     def test_board_self_check_opens_no_device(self) -> None:
         import ast
