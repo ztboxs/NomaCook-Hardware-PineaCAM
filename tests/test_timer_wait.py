@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from cam_bridge.backend import BackendClient
 from cam_bridge.config import Config
+from cam_bridge.errors import BridgeError
 from cam_bridge.server import BridgeService, build_server
 from cam_bridge.status import StatusMonitor
 from cam_bridge.timer_wait import TimerWaiter, remaining_speech
@@ -18,8 +19,10 @@ from tests.fake_backend import STEPS, Session, go_time
 from tests.test_bridge import MAX_CHARS, BridgeCase, size
 from tests.test_status import DUE, StatusCase
 
-ONLINE = "时间到了，看看这一步好了没有。好了就跟我说。"
+ONLINE = "时间到了，请看一下锅里。"
 OFFLINE = "时间到了，请去看一下。"
+EARLY = "计时还没到，这一步确定已经做完了吗？"
+AFTER = "请问这一步做完了吗？"
 HARNESS_TIMEOUT = 120  # 预装 Harness 1.1.13 实测：timeoutSeconds 大于它，整个工具被跳过
 # Backend 4cef12e 自带菜谱的原文（docs/catalog/bundled-recipes-73f6e8c.json）。
 CLAIMS_DONE = "菜已装盘，热源关闭已由你明确确认。 请检查后明确告诉我“这一步完成了”；未完成或不确定请直接说明。"
@@ -601,6 +604,243 @@ class HintTest(WaitCase):
         result = self.call("get_cooking_context")
         self.assertIn("next_step", result)
         self.assertLessEqual(size(result), MAX_CHARS)
+
+
+class RemainingTest(WaitCase):
+    def left(self) -> object:
+        return self.call("get_cooking_context").get("timer_remaining_seconds")
+
+    def test_context_gives_seconds_left_while_the_timer_runs(self) -> None:
+        self.assertIsNone(self.left())
+        self.set_timer()
+        self.assertEqual(self.left(), 90)
+        self.now += 49.5
+        self.assertEqual(self.left(), 41)  # 不满一秒算一秒
+        self.backend.session._pause({})
+        self.assertEqual(self.left(), 41)  # 暂停时计时照走
+        self.now = DUE
+        self.assertIsNone(self.left())
+        self.backend.session.elapse_timer()
+        self.assertIsNone(self.left())
+
+    def test_no_seconds_for_cancelled_timer(self) -> None:
+        self.set_timer()
+        self.backend.session.cancel_timer()
+        self.assertIsNone(self.left())
+
+    def test_seconds_survive_a_step_that_is_too_long(self) -> None:
+        self.backend.session.instructions = ["切" * 6000]
+        self.set_timer()
+        result = self.call("get_cooking_context")
+        self.assertEqual(result["timer_remaining_seconds"], 90)
+        self.assertLessEqual(size(result), MAX_CHARS)
+
+
+class ConfirmGuardTest(WaitCase):
+    """模型可能把自己的话当成用户确认：计时没到、刚提醒完，第一次语音确认只反问，不提交。"""
+
+    def confirm(self, ref: str) -> dict:
+        try:
+            return self.call("submit_step_confirmation", context_ref=ref)
+        except BridgeError as exc:
+            return exc.as_result()
+
+    def assert_asked(self, result: dict, speech: str, ref: str) -> None:
+        self.assertEqual((result["ok"], result["error_code"], result["speech"]), (False, "CONFIRMATION_REQUIRED", speech))
+        self.assertEqual((result["context_ref"], result["reread_required"], result["retryable"]), (ref, False, False))
+        self.assertIn("等用户重新说一遍", result["message"])
+        self.assertIn("不要自己再调用", result["message"])
+        self.assertNotIn("next_step", result)  # 提示词里 next_step 是叫它去等计时
+
+    def confirms(self) -> int:
+        return len(self.actions("confirm_stage"))
+
+    def running(self) -> str:
+        """当前步骤的计时还剩 90 秒，返回一个新引用。"""
+        self.fresh()
+        self.set_timer()
+        return self.ref()
+
+    def reminded(self) -> str:
+        self.running()
+        self.assertEqual(self.wait()["status"], "elapsed")
+        return self.ref()
+
+    def test_first_confirmation_is_asked_back(self) -> None:
+        for prepare, speech in ((self.running, EARLY), (self.reminded, AFTER)):
+            with self.subTest(speech):
+                ref, before = prepare(), self.confirms()
+                self.assert_asked(self.confirm(ref), speech, ref)
+                self.now += 3.9
+                self.assert_asked(self.confirm(ref), speech, ref)  # 4 秒内再来的多半是喇叭里的反问
+                self.assertEqual((self.confirms(), self.backend.session.step), (before, 0))
+                self.now += 0.1  # 从第一次反问算满 4 秒，中间那次不重新计时
+                self.assertTrue(self.confirm(ref)["accepted"])  # 同一个引用仍然能用
+                self.assertEqual((self.confirms(), self.backend.session.step), (before + 1, 1))
+
+    def test_answer_counts_for_a_minute(self) -> None:
+        for wait, accepted in ((60, True), (60.5, False)):
+            with self.subTest(wait=wait):
+                ref = self.running()
+                self.confirm(ref)
+                self.now += wait
+                if accepted:
+                    self.assertTrue(self.confirm(ref)["accepted"])
+                    continue
+                self.assert_asked(self.confirm(ref), EARLY, ref)
+                self.now += 3
+                self.assert_asked(self.confirm(ref), EARLY, ref)  # 重新反问，重新计时
+                self.now += 1
+                self.assertTrue(self.confirm(ref)["accepted"])
+
+    def test_only_fifteen_seconds_after_the_reminder(self) -> None:
+        for wait, asked in ((14.5, True), (15, False)):
+            with self.subTest(wait=wait):
+                ref = self.reminded()
+                self.now += wait
+                result = self.confirm(ref)
+                if not asked:
+                    self.assertTrue(result["accepted"])
+                    continue
+                self.assert_asked(result, AFTER, ref)
+                self.now += 2  # 提醒已经过了 15 秒，但反问还不到 4 秒：仍然拦
+                self.assert_asked(self.confirm(ref), AFTER, ref)
+
+    def test_nothing_is_asked_without_a_running_or_reminded_timer(self) -> None:
+        def none() -> None:
+            self.fresh()
+
+        def cancelled() -> None:
+            self.running()
+            self.backend.session.cancel_timer()
+
+        def not_reminded() -> None:
+            self.running()
+            self.now = DUE + 1
+
+        for prepare in (none, cancelled, not_reminded):
+            with self.subTest(prepare.__name__):
+                prepare()
+                self.assertTrue(self.confirm(self.ref())["accepted"])
+
+    def test_reminder_of_an_earlier_timer_does_not_count(self) -> None:
+        self.reminded()
+        self.backend.session.timer.update(timer_id="again", due_at=iso(self.now + 5))
+        self.backend.session.control += 1
+        self.now += 6  # 新计时到点了，但还没提醒过
+        self.assertTrue(self.confirm(self.ref())["accepted"])
+
+    def test_ref_of_an_old_step_is_a_conflict_not_a_question(self) -> None:
+        self.fresh()
+        ref = self.ref()
+        self.backend.session.phone_confirm()
+        self.set_timer()
+        self.assertEqual(self.confirm(ref)["error_code"], "REVISION_CONFLICT")
+        self.assertEqual(self.backend.session.step, 1)
+
+    def test_new_step_session_or_timer_starts_over(self) -> None:
+        def step() -> None:
+            session = self.backend.session
+            old = session.timer
+            session.cancel_timer()
+            session.phone_confirm()
+            session.timer = {**old, "timer_id": "second", "step_ref": STEPS[1]}
+
+        def session() -> None:
+            timer = self.backend.session.timer
+            self.backend.session = Session()
+            self.backend.session.timer = timer
+
+        def retimed() -> None:
+            self.backend.session.timer.update(timer_revision=2)
+            self.backend.session.control += 1
+
+        def reset() -> None:
+            self.backend.session.timer.update(timer_id="again")
+            self.backend.session.control += 1
+
+        for change in (step, session, retimed, reset):
+            with self.subTest(change.__name__):
+                ref = self.running()
+                self.confirm(ref)
+                self.now += 10
+                change()
+                ref, before = self.ref(), self.confirms()
+                self.assert_asked(self.confirm(ref), EARLY, ref)
+                self.assertEqual(self.confirms(), before)
+
+    def test_screen_and_other_actions_are_not_asked(self) -> None:
+        for prepare in (self.running, self.reminded):
+            with self.subTest(prepare.__name__):
+                prepare()
+                self.assertTrue(self.touch("confirm")["accepted"])
+                self.assertEqual(self.backend.session.step, 1)
+            for tool in ("pause_cooking", "finish_cooking"):
+                with self.subTest(prepare.__name__, tool=tool):
+                    self.assertTrue(self.call(tool, context_ref=prepare())["accepted"])
+            with self.subTest(prepare.__name__, tool="correction"):
+                ref = prepare()
+                self.assertTrue(self.call("submit_step_correction", context_ref=ref, target_goal_id=STEPS[0])["accepted"])
+
+    def test_touch_does_not_answer_for_the_voice(self) -> None:
+        ref = self.running()
+        self.confirm(ref)
+        self.now += 1
+        self.assertTrue(self.touch("confirm")["accepted"])
+        self.assertEqual((self.confirms(), self.backend.session.step), (1, 1))
+
+    def test_retry_of_a_submitted_confirmation_is_replayed_not_asked(self) -> None:
+        # 已经发出、结果没收到：Bridge 还以为计时在走。同一请求重试照旧走重放，隔多久都不反问。
+        ref = self.running()
+        self.confirm(ref)
+        self.now += 5
+        self.backend.fault = "closed"
+        self.assertEqual(self.confirm(ref)["error_code"], "ACTION_RESULT_UNKNOWN")
+        self.backend.fault = ""
+        self.now += 61
+        self.assertEqual(self.confirm(ref)["replayed"], True)
+        self.assertEqual((self.backend.session.step, len({b["request_id"] for b in self.actions("confirm_stage")})), (1, 1))
+
+    def test_question_leaves_an_unknown_action_and_unused_refs_alone(self) -> None:
+        ref = self.running()
+        self.backend.fault = "closed"
+        with self.assertRaises(BridgeError):
+            self.call("pause_cooking", context_ref=ref)
+        self.backend.fault = ""
+        self.backend.session._resume({})
+        other = self.service.client._unknown_action
+        self.assertEqual(self.confirm("ctx-none")["error_code"], "CONTEXT_REQUIRED")
+        self.assertEqual(self.confirm(ref)["error_code"], "CONTEXT_REQUIRED")  # 已被暂停那次用掉
+        self.assertIs(self.service.client._unknown_action, other)
+        result = self.call("get_cooking_context")
+        self.assertEqual(result["previous_action"]["action"], "pause")
+        self.assert_asked(self.confirm(result["context_ref"]), EARLY, result["context_ref"])
+
+    def test_ref_returned_by_a_conflict_is_asked_too(self) -> None:
+        # 手机上换了步又设了计时，后台还没读到：第一次按冲突处理，用返回的新引用再来，照样反问。
+        self.fresh()
+        ref = self.ref()
+        session = self.backend.session
+        session.phone_confirm()
+        session._set_wait_timer({"mode": "conversational", "focus_goal_id": STEPS[1]})
+        failed = self.confirm(ref)
+        self.assertEqual(failed["error_code"], "REVISION_CONFLICT")
+        self.assert_asked(self.confirm(failed["context_ref"]), EARLY, failed["context_ref"])
+        self.assertEqual(session.step, 1)
+
+    def test_timer_elapsing_between_question_and_answer_still_submits_once(self) -> None:
+        ref = self.running()
+        self.now = DUE - 3
+        self.confirm(ref)
+        self.now = DUE + 3
+        self.backend.session.elapse_timer()  # 控制版本变了：按原有规则换新版本重新提交一次
+        self.assertTrue(self.confirm(ref)["accepted"])
+        self.assertEqual(self.backend.session.step, 1)
+
+    def test_unprompted_speech_never_sounds_like_a_confirmation(self) -> None:
+        for speech in (ONLINE, OFFLINE, remaining_speech(50), remaining_speech(500)):
+            for word in ("好了", "完成", "确认"):
+                self.assertNotIn(word, speech)
 
 
 class ServerWaitTest(BridgeCase):

@@ -461,6 +461,12 @@ class BackendClient:
                 state.used_by = request_id
             return state, newly_claimed
 
+    def unused(self, context_ref: str) -> ContextState | None:
+        """还没被任何请求用过的引用。只看不登记。"""
+        with self._lock:
+            state = self._contexts.get(context_ref)
+            return state if state is not None and not state.used_by else None
+
     # 工具
 
     def read_session(self, deadline: float) -> tuple[str, dict[str, Any]] | None:
@@ -486,9 +492,9 @@ class BackendClient:
         return self._state(snapshot, session_id)
 
     def context(
-        self, unattended: Callable[[ContextState, dict[str, Any]], bool] = lambda _state, _snapshot: False
+        self, hints: Callable[[ContextState, dict[str, Any]], dict[str, Any]] = lambda _state, _snapshot: {}
     ) -> dict[str, Any]:
-        """unattended 判断这份快照里有没有没人等的计时，有就提示模型去等。"""
+        """hints 按这份快照给出计时的剩余秒数，和要不要现在去等。"""
         deadline = time.monotonic() + self.config.timeout_seconds
         seq = self.next_read()
         found = self.read_session(deadline)
@@ -515,8 +521,7 @@ class BackendClient:
                 "context": context,
                 "speech": self._step_speech(context),
             }
-            if unattended(state, snapshot):
-                result["next_step"] = WAIT_NEXT
+            result.update(hints(state, snapshot))
             short = {"speech": self._step_speech(context, full=False)}
             self._add_previous_action(short, unknown, state)
             self._add_previous_action(result, unknown, state)
@@ -672,7 +677,7 @@ class BackendClient:
                 raise
             if exc.code == STALE:
                 # 会话代数变了（手机上开始或继续过），不重新提交，只返回最新状态。
-                raise self._failed(exc, label, state, self._latest(state, exc, deadline), seq) from exc
+                raise self._failed(exc, label, state, self._latest(state, exc, deadline, seq), seq) from exc
             if exc.code != CONFLICT:
                 raise self._rejected(state, label, exc, deadline, seq) from exc
             # 重新提交的话轮沿用来源前缀：语音是 turn-，屏幕是 touch-。
@@ -702,7 +707,7 @@ class BackendClient:
         seq: int | None = None,
     ) -> dict[str, Any]:
         """版本冲突后读取最新状态。只有控制版本变了时，用新版本重新提交一次。"""
-        latest = self._latest(state, conflict, deadline)
+        latest = self._latest(state, conflict, deadline, seq)
         if latest is None or not self._only_control_changed(state, latest[0]):
             raise self._failed(conflict, label, state, latest, seq)
         fresh = latest[0]
@@ -718,7 +723,7 @@ class BackendClient:
                     self._unknown_action = UnknownAction(fresh, retry_id, action, label)
                 raise
             # 重新提交被明确拒绝：不再提交。旧引用已经作废，返回最新状态和新引用。
-            latest = self._latest(fresh, exc, deadline)
+            latest = self._latest(fresh, exc, deadline, seq)
             raise self._failed(exc, label, fresh, latest, seq) from exc
         self._forget_unknown(request_id, retry_id)
         return self._action_result(fresh, action, result, result["replayed"], seq)
@@ -730,7 +735,7 @@ class BackendClient:
         )
 
     def _latest(
-        self, state: ContextState, error: BridgeError, deadline: float
+        self, state: ContextState, error: BridgeError, deadline: float, seq: int | None = None
     ) -> tuple[ContextState, dict[str, Any]] | None:
         """优先用拒绝响应里的快照，没有时读一次 control-snapshot。读不到返回 None。"""
         path = f"/api/hardware/v1/cooking-sessions/{state.session_id}/control-snapshot"
@@ -738,7 +743,9 @@ class BackendClient:
             snapshot = error.snapshot
             if not isinstance(snapshot, dict):
                 snapshot = self._data(self._request("GET", path, deadline)[1])
-            return self._state(snapshot, state.session_id), self._project(snapshot)
+            fresh = self._state(snapshot, state.session_id)
+            self.record(seq or 0, fresh, snapshot)
+            return fresh, self._project(snapshot)
         except (BridgeError, AttributeError, KeyError, TypeError) as exc:
             LOG.warning("latest snapshot unavailable: %s", type(exc).__name__)
             return None
@@ -751,7 +758,7 @@ class BackendClient:
             error.extra.setdefault("speech", f"这次{label}没有提交，{error.speech}")
             return error
         # 会话不在可操作状态：读取一次状态，按状态说明原因。
-        latest = self._latest(state, error, deadline)
+        latest = self._latest(state, error, deadline, seq)
         return self._failed(error, label, state, latest, seq)
 
     def _failed(

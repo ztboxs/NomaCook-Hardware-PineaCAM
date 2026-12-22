@@ -11,7 +11,8 @@ import threading
 import time
 from typing import Any, Callable
 
-from .backend import ContextState
+from .backend import WAIT_NEXT, ContextState
+from .errors import BridgeError
 from .status import StatusMonitor, _epoch, page_state, reported_timer
 
 LOG = logging.getLogger("nomacook.cam_bridge")
@@ -26,8 +27,17 @@ CHECK_SECONDS = 1.0
 
 # 只用固定的话。菜谱的 completion_prompt 里有「热源关闭已由你明确确认」这样的检查条件，
 # 用户还没确认，不能念。断网时步骤可能已经在手机上变了，不提步骤。
-ONLINE = "时间到了，看看这一步好了没有。好了就跟我说。"
+# 主动说的话里不能有「好了」「完成」「确认」：从喇叭回到麦克风，会被当成用户确认。
+ONLINE = "时间到了，请看一下锅里。"
 OFFLINE = "时间到了，请去看一下。"
+# 板上见过模型在计时没到、刚提醒完时自己提交确认。这两种情况第一次语音确认不提交，反问用户；
+# 反问后 ANSWER_AFTER 到 ANSWER_WITHIN 秒之间再来的才算用户的回答，更早的多半是喇叭里的反问。
+EARLY = "计时还没到，这一步确定已经做完了吗？"
+AFTER = "请问这一步做完了吗？"
+REMINDED_SECONDS = 15.0
+ANSWER_AFTER = 4.0
+ANSWER_WITHIN = 60.0
+
 # 没到点时让模型报剩余时间再接着等：板上试过，它每次都会插一句，做不到不说话，就给它一句有用的。
 WAIT_AGAIN = "现在就调用 wait_for_timer。"
 
@@ -70,7 +80,7 @@ def _waiting(left: float) -> dict[str, Any]:
 def _elapsed(online: bool) -> dict[str, Any]:
     message = (
         "现在就把 speech 原样说给用户，不要补充。用户还没有确认，"
-        "不能说步骤已经完成、已经关火之类的话，也不要提交确认。"
+        "不能说步骤已经完成、已经关火之类的话。必须等用户开口，不要自己提交确认。"
     )
     return {"ok": True, "status": "elapsed", "message": message, "speech": ONLINE if online else OFFLINE}
 
@@ -92,6 +102,9 @@ class TimerWaiter:
         # 最新的那个等待请求和它等的计时（还没读到计时时是 None）；最近一次已经提醒过的计时。
         self._owner: tuple[object, tuple[Any, ...] | None] | None = None
         self._reminded: tuple[Any, ...] | None = None
+        self._reminded_at = 0.0
+        # 最近一次反问：(计时, 时刻, 问的话)。换步、换会话、改时或新计时，标识就对不上了。
+        self._asked: tuple[tuple[Any, ...], float, str] | None = None
 
     def _timer(self, state: ContextState | None, snapshot: dict[str, Any]) -> tuple[tuple[Any, ...], float] | None:
         """当前步骤要提醒的计时：(标识, 还剩几秒)。延长时 Backend 把 timer_revision 加 1，算新的一次。"""
@@ -109,12 +122,57 @@ class TimerWaiter:
             left = math.inf if due is None else due - now
         return (state.session_id, raw.get("timer_id"), raw.get("timer_revision")), left
 
-    def unattended(self, state: ContextState, snapshot: dict[str, Any]) -> bool:
-        """有计时，但没人在等，也还没提醒过。"""
+    def hints(self, state: ContextState, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """读取上下文时附带的：剩余秒数；有计时但没人在等、也没提醒过时，叫模型去等。"""
         timer = self._timer(state, snapshot)
+        if timer is None:
+            return {}
+        key, left = timer
+        result: dict[str, Any] = {}
+        if 0 < left < math.inf:
+            result["timer_remaining_seconds"] = math.ceil(left)
         with self._lock:
-            waiting = self._owner is not None and self._owner[1] in (None, timer and timer[0])
-            return timer is not None and timer[0] != self._reminded and not waiting
+            waiting = self._owner is not None and self._owner[1] in (None, key)
+            if key != self._reminded and not waiting:
+                result["next_step"] = WAIT_NEXT
+        return result
+
+    def guard(self, context_ref: str) -> None:
+        """语音确认提交之前：该反问就抛出反问，不占用引用，也不产生请求编号。
+
+        用过的引用不拦：那是已经发出的请求在重试，照旧走重放和结果未知的处理。
+        """
+        state, known = self.client.unused(context_ref), self.client.known()
+        timer = self._timer(known.state, known.snapshot)
+        if state is None or timer is None or known.state is None:
+            return
+        if (state.session_id, state.focus_goal_id) != (known.state.session_id, known.state.focus_goal_id):
+            return  # 旧步骤的引用：Backend 会按版本冲突拒绝
+        key, left = timer
+        now = self.monotonic()
+        with self._lock:
+            asked = self._asked if self._asked and self._asked[0] == key else None
+            since = now - asked[1] if asked else math.inf
+            if ANSWER_AFTER <= since <= ANSWER_WITHIN:
+                return
+            if asked and since < ANSWER_AFTER:
+                speech = asked[2]
+            elif left > 0:
+                speech = EARLY
+            elif key == self._reminded and now - self._reminded_at < REMINDED_SECONDS:
+                speech = AFTER
+            else:
+                return
+            if since > ANSWER_WITHIN:
+                self._asked = (key, now, speech)
+        LOG.info("step confirmation asked back")
+        message = f"没有提交。先问用户：{speech}必须等用户重新说一遍做完了，才能再次调用；不要自己再调用。"
+        raise BridgeError(
+            "CONFIRMATION_REQUIRED",
+            message,
+            409,
+            extra={"speech": speech, "message": message, "context_ref": context_ref, "reread_required": False},
+        )
 
     def _mine(self, me: object) -> bool:
         """我还是不是最新的那个请求。模型会重叠调用，只留最新的，旧的静默返回。调用方持锁。"""
@@ -170,7 +228,7 @@ class TimerWaiter:
                 with self._lock:
                     if self._mine(me) and newest == key and (key or not online):
                         if left <= 0:
-                            self._reminded = key
+                            self._reminded, self._reminded_at = key, self.monotonic()
                             return _elapsed(online)
                         if late:
                             return _waiting(left)

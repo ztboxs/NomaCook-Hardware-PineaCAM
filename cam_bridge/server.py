@@ -46,9 +46,11 @@ class BridgeService:
         if errors:
             raise BridgeError("CONTRACT_INVALID", "参数无效：" + "、".join(errors[:3]), 400)
         if tool == "get_cooking_context":
-            return self.client.context(self.waiter.unattended)
+            return self.client.context(self.waiter.hints)
         if tool == "wait_for_timer":
             return self.waiter.wait(gone)
+        if tool == "submit_step_confirmation":
+            self.waiter.guard(values["context_ref"])
         try:
             return self.client.action(tool, values)
         finally:
