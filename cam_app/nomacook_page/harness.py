@@ -31,6 +31,8 @@ class Paths:
     # 运行锁：NomaCook 运行期间一直持有，两个实例的启动和恢复不会交错。
     lock: str = "/root/nomacook_cam.lock"
     proc: str = "/proc"
+    # 取景画面（feeder 写、页面读的内存文件），见 preview.py。
+    preview: str = "/dev/shm/nomacook_preview.rgb"
 
     @property
     def binary(self) -> str:
@@ -38,6 +40,7 @@ class Paths:
 
 
 TRACE_ENV = "PAXUEJI_TRACE"
+FEEDER_STDERR_ENV = "NOMACOOK_FEEDER_STDERR"  # 和 feeder.STDERR_ENV 一致
 
 
 class Notice(Exception):
@@ -293,18 +296,25 @@ class Harness:
         argv = self.command()
         if self.guard:
             argv = [sys.executable, "-I", LAUNCHER, str(os.getpid()), *argv]
-        # 必须在程序目录启动：Harness 每次连接调用同目录的 map_sign.py 签名。
-        self.process = self.popen(
-            argv,
-            cwd=self.paths.app_dir,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            start_new_session=True,
-            # 支持的 Harness 会写语音块 trace，屏幕据此判断在说；预装版不认这个变量，不影响运行。
-            env={**os.environ, TRACE_ENV: "1"},
-        )
+        # Harness 自己的输出丢弃；转发 feeder 的几行提示经这个描述符写到页面的 stderr（last_run.log）。
+        # Harness 启动 feeder 时不关描述符，它一路传下去。
+        notices = os.dup(2)
+        try:
+            # 必须在程序目录启动：Harness 每次连接调用同目录的 map_sign.py 签名。
+            self.process = self.popen(
+                argv,
+                cwd=self.paths.app_dir,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                pass_fds=(notices,),
+                start_new_session=True,
+                # 支持的 Harness 会写语音块 trace，屏幕据此判断在说；预装版不认这个变量，不影响运行。
+                env={**os.environ, TRACE_ENV: "1", FEEDER_STDERR_ENV: str(notices)},
+            )
+        finally:
+            os.close(notices)
         self.identity = _start_time(self.paths.proc, self.process.pid)
         self._next_track = 0.0
         self.track()
@@ -343,6 +353,13 @@ class Harness:
                 self.owned[pid] = identity
                 self.cmdlines[pid] = _read(f"{proc}/{pid}/cmdline")
                 self.changed = True
+            elif self.owned.get(pid) == identity:
+                # 同一个进程 exec 成了别的程序（nice → python3、launch.py → 官方 feeder）：命令行跟着更新，
+                # 恢复时按命令行核实才对得上。
+                line = _read(f"{proc}/{pid}/cmdline")
+                if line and line != self.cmdlines.get(pid):
+                    self.cmdlines[pid] = line
+                    self.changed = True
 
     def _targets(self) -> dict[int, str]:
         process = self.process

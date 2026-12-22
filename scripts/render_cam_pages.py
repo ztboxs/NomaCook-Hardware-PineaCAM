@@ -1,6 +1,8 @@
 """在电脑上把 CAM 页面渲染成 PNG，供审查布局。不需要 MaixPy。
 
 数据走和板上相同的路径：/status 样例 + Harness 日志样例 → Controller → 绘制。
+取景式的界面层叠在示意厨房图上（render_viewfinder_mockups.kitchen，Pillow 画的，不是照片）；
+名字带 -no-picture 的是没有取景画面时的样子（深色底）。
 需要 Pillow 和思源黑体 SourceHanSansCN-Regular.otf（板上自带，电脑上用 --font 指定）。
 
     python scripts/render_cam_pages.py --font /path/SourceHanSansCN-Regular.otf --out docs/cam-page
@@ -95,6 +97,13 @@ def controller(value: dict | None, log: list[str] = READY, **extra: object) -> C
     return c
 
 
+def collapse(c: Controller) -> Controller:
+    """先显示一次（开始计时的自动展开已经发生），再点「收起」。"""
+    c.page(NOW)
+    c.collapsed = True
+    return c
+
+
 def samples() -> dict[str, Controller]:
     timer = {"status": "scheduled", "remaining_seconds": 150, "elapsed": False, "for_current_step": True}
     elapsed = {**timer, "remaining_seconds": 0, "elapsed": True}
@@ -112,6 +121,8 @@ def samples() -> dict[str, Controller]:
         "2-main": controller(status()),
         "2-main-speaking": controller(status(), speaking),
         "2-main-speaking-long": controller(status(), long_turn),
+        "2-main-no-picture": controller(status(), speaking),
+        "2-main-collapsed": collapse(controller(status(), speaking)),
         "2-main-paused": controller(status(state="paused", buttons=["resume"], backend_status="paused")),
         "2-main-touch-failed": controller(
             status(),
@@ -119,6 +130,7 @@ def samples() -> dict[str, Controller]:
         ),
         "3-timer": controller(status(timer=timer, step=third)),
         "3-timer-subtitle": controller(status(timer=timer, step=third), timer_turn),
+        "3-timer-collapsed": collapse(controller(status(timer=timer, step=third))),
         "4-timeup": controller(status(timer=elapsed, step=third)),
         "3-timer-subtitle-long": controller(status(timer=timer, step=third), READY + [LONG_TURN]),
         "4-timeup-subtitle-long": controller(status(timer=elapsed, step=third), READY + [LONG_TURN]),
@@ -164,11 +176,15 @@ def main() -> None:
     args = parser.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from render_viewfinder_mockups import kitchen
+
+    picture = kitchen()
     for name, c in samples().items():
         canvas = PillowCanvas(args.font)
         page = c.page(NOW)
         draw(canvas, page)
-        canvas.save(str(out / f"{name}.png"))
+        canvas.save(str(out / f"{name}.png"), None if name.endswith("-no-picture") else picture)
         print(f"{name}.png  {page.screen}")
     if args.icon:
         icon(args.font, Path(args.icon))

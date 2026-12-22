@@ -67,6 +67,15 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(len(http[1:]), 8)
         self.assertEqual(config["log"], {"level": "info"})
 
+    def test_camera_feeder_points_at_installed_nomacook_feeder(self) -> None:
+        self.example.write_text(json.dumps({**EXAMPLE, "device": {"cameraIndex": 0}}), encoding="utf-8")
+        config = self.generate()
+        self.assertEqual(config["device"], {"cameraIndex": 0, "cameraFeederPath": make_harness_config.FEEDER})
+        # 指向安装脚本装好的位置，且仓库里确有这个文件（安装时随 nomacook_page/*.py 一起复制）。
+        installed = Path(install_cam_app.APPS) / install_cam_app.APP_ID / "nomacook_page" / "feeder.py"
+        self.assertEqual(make_harness_config.FEEDER, str(installed))
+        self.assertTrue((ROOT / "cam_app" / "nomacook_page" / "feeder.py").is_file())
+
     def test_private_and_home_config_untouched(self) -> None:
         before = self.home.stat()
         self.generate()

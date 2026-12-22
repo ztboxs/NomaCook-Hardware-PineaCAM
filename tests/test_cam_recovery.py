@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "cam_app"))
 sys.path.insert(0, str(ROOT / "tests"))
 
-from nomacook_page import launch  # noqa: E402
+from nomacook_page import launch, preview  # noqa: E402
 from nomacook_page.harness import Harness, Notice  # noqa: E402
 from nomacook_page.home import Home  # noqa: E402
 from nomacook_page.owner import hold_lock, recover  # noqa: E402
@@ -478,6 +478,28 @@ class OwnershipTest(Case):
         self.addCleanup(lambda: (last.kill(), last.wait()))
         self.assertEqual([entry[0] for entry in harness.record()["procs"]], [last.pid])
 
+    def test_track_follows_exec_of_tracked_helper(self) -> None:
+        # nice 换成 python3、launch.py 换成官方 feeder：进程号和启动时间不变，命令行变了。
+        # 记录要跟着更新，否则恢复时核对命令行对不上，只能提示重启。
+        harness = Harness(self.paths, guard=False)
+        harness.TRACK_EVERY = 0.0
+        harness.start()
+        self.addCleanup(harness.stop)
+        root = harness.process.pid
+        write_proc(self.proc, root, "o5-harness-rs", os.getpid(), 9100, group=root, session=root)
+        harness.identity = "9100"
+        helper = subprocess.Popen(SLEEP)
+        self.addCleanup(lambda: (helper.kill(), helper.wait()))
+        write_proc(self.proc, helper.pid, "nice", root, 9300, group=root, session=root,
+                   cmdline=["nice", "-n", "5", "python3", "/maixapp/apps/nomacook/nomacook_page/feeder.py"])
+        harness.track()
+        harness.changed = False
+        feeder_cmd = ["python3", "/maixapp/apps/nomacook/nomacook_page/feeder.py", "512", "384"]
+        write_proc(self.proc, helper.pid, "python3", root, 9300, group=root, session=root, cmdline=feeder_cmd)
+        harness.track()
+        self.assertTrue(harness.changed)
+        self.assertEqual(harness.record()["procs"], [[helper.pid, "9300", "\0".join(feeder_cmd) + "\0"]])
+
     def test_refused_page_leaves_old_record(self) -> None:
         # 新页面复用了旧页面的进程号（启动时间不同），被拒绝启动：不删旧记录。
         live = self.sleeper().pid
@@ -566,11 +588,108 @@ class OccupiedTest(Case):
         device = object.__new__(MaixDevice)
         device.display_mod = type("M", (), {"Display": Display})
         device.touch_mod = Broken()
-        device.screen = device.touch = None
+        device.screen = device.touch = device.ui = None
         with self.assertRaises(RuntimeError):
             device.open()
         self.assertEqual(closed, ["display"])
         self.assertFalse(device.is_open)
+
+
+class PreviewPageTest(Case):
+    """取景画面：新画面推到底层，过期退回深色底；启动和退出都删掉内存文件，退出时底层也推黑。"""
+
+    def app(self, device: FakeDevice, now: list[float]) -> App:
+        app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
+                  home=Home(enabled=False), clock=lambda: now[0], sleep=lambda _s: None)
+        return app
+
+    def test_new_frames_go_to_base_and_stale_falls_back_to_dark(self) -> None:
+        now = [100.0]
+        device = FakeDevice()
+        app = self.app(device, now)
+        device.open()
+        app.frame()
+        self.assertEqual(device.bases, [])  # 没有画面：底层保持打开屏幕时的深色底
+        preview.write(self.paths.preview, preview.Frame(2, 1, 3, b"abcdef"))
+        app.frame()
+        self.assertEqual(device.bases, [3])
+        app.frame()
+        self.assertEqual(device.bases, [3])  # 同一帧不重推
+        preview.write(self.paths.preview, preview.Frame(2, 1, 6, b"ghijkl"))
+        now[0] += 0.1
+        app.frame()
+        self.assertEqual(device.bases, [3, 6])
+        now[0] += preview.STALE + 0.1
+        app.frame()
+        self.assertEqual(device.bases, [3, 6, (52, 54, 77)])  # feeder 停了：退回深色底
+        self.assertGreater(device.shown, 0)  # 界面照常画
+
+    def test_no_base_frames_once_exiting(self) -> None:
+        now = [100.0]
+        device = FakeDevice()
+        app = self.app(device, now)
+        device.open()
+        app.request_exit()
+        preview.write(self.paths.preview, preview.Frame(2, 1, 3, b"abcdef"))
+        app.frame()
+        self.assertEqual(device.bases, [])
+
+    def test_preview_removed_even_when_recovery_says_reboot(self) -> None:
+        # 恢复核实不了、提示「请重启」：Harness 不启动，上次留下的画面也要删掉，不留在内存里等重启。
+        Path(self.paths.preview).write_bytes(b"left over from a killed feeder")
+        self.record(boot=None)  # 开机编号缺失：核实不了
+        Path(self.paths.busy).write_text("999101")
+        app, device = self.run_app(FakeDevice(frames=60))
+        self.assertIsNotNone(app.controller.notice)
+        self.assertEqual(self.starts(), 0)
+        self.assertFalse(os.path.exists(self.paths.preview))
+
+    def test_failed_show_is_redrawn_right_away(self) -> None:
+        # 叠加层推不上去时设备退回单层并返回 False：这一帧作废，下一帧立刻按单层重画。
+        now = [100.0]
+        device = FakeDevice()
+        results = [False]
+        real = device.show
+
+        def show(canvas):  # noqa: ANN001, ANN202
+            real(canvas)
+            return results.pop(0) if results else None
+
+        device.show = show  # type: ignore[method-assign]
+        app = self.app(device, now)
+        device.open()
+        app.frame()
+        self.assertTrue(app.dirty)
+        app.frame()  # 时间没走：只因为上一帧作废才重画
+        self.assertEqual(device.shown, 2)
+        self.assertFalse(app.dirty)
+
+    def test_startup_and_exit_remove_preview_and_blank_base(self) -> None:
+        Path(self.paths.preview).write_bytes(b"left over from a killed feeder")
+        device = FakeDevice(frames=20_000)
+        seen: list[bool] = []
+        app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
+                  home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
+        app.harness.GONE_WAIT = 0.5
+        real_start = app.harness.start
+
+        def start() -> None:
+            seen.append(os.path.exists(self.paths.preview))
+            real_start()
+
+        app.harness.start = start  # type: ignore[method-assign]
+
+        def until() -> bool:
+            if device.shown == 2:
+                preview.write(self.paths.preview, preview.Frame(2, 1, 9, b"abcdef"))  # 运行中 feeder 写的
+            return device.shown > 5
+
+        device.until = until
+        app.run()
+        self.assertEqual(seen, [False])  # 上次留下的在启动 Harness 前就删了
+        self.assertIn(9, device.bases)
+        self.assertEqual(device.bases[-1], (0, 0, 0))  # 退出：底层也推黑，关掉界面层不会露出画面
+        self.assertFalse(os.path.exists(self.paths.preview))
 
 
 class ExitScreenTest(Case):
@@ -661,6 +780,7 @@ class ExitScreenTest(Case):
         app.run()
         self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
         self.assertEqual(device.trace[exit_at[0]:], ["harness.stop", "close"])
+        self.assertEqual(device.bases[-1], (0, 0, 0))  # 底层也推黑：关界面层时不露出最后一帧画面
 
     def test_unclean_found_in_exit_frame_draws_notice_once_before_stopping(self) -> None:
         # 刚发现没收干净的那一帧就收到退出：提示一次也没画过，先补画一次，再停 Harness、关屏。
@@ -681,6 +801,7 @@ class ExitScreenTest(Case):
         app.run()
         self.assertEqual(device.trace[exit_at[0]:], ["frame", "harness.stop", "close"])
         self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
+        self.assertEqual(device.bases[-1], (0, 0, 0))
 
     def signal_inside(self, where: str) -> tuple[FakeDevice, int]:
         """SIGTERM 在一帧的某一步中途到达（取画布、画页面、上屏），返回到达时显示顺序的位置。"""

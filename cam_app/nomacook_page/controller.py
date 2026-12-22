@@ -7,6 +7,9 @@
 - 没有进行中的会话：30 分钟内刚做完 → 做完屏，否则 → 待机屏；
 - 会话还没在手机上开始 → 摆放确认屏；做完或被结束 → 做完屏；
 - 当前步骤的计时已到点 → 时间到屏；计时进行中 → 计时屏；其余（含暂停）→ 做菜中屏。
+
+收起 / 展开：每次打开都是展开的。只有做菜中、计时两屏能收起；开始计时自动展开一次（之后可以再收起），
+有触摸结果时也展开。时间到、断网、摆放确认、待机、做完和提示屏不管收没收起都整屏显示。
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ EXIT_CONFIRM = 3.0
 PENDING_LIMIT = 16.0
 UNKNOWN_TEXT = "没有等到结果，不确定有没有生效，请看手机上的步骤。"
 READ_TOOLS = {"get_cooking_context"}
-# 换步骤之前就到的字幕在新步骤里不再显示，把位置让给新步骤的说明。
+# 换步骤之前就到的字幕在新步骤里不再显示，不让上一步的话盖在新步骤上。
 # 留 2 秒余量：确认步骤的那句口播可能比屏幕读到新步骤早一点点到。
 STEP_GRACE = 2.0
 _UNSET = object()
@@ -62,6 +65,9 @@ class Controller:
         self.stop = False
         self._step_key: object = _UNSET
         self.step_since = float("-inf")
+        self.collapsed = False
+        self._screen = ""
+        self._dismissed: object = None  # 点过「收起」的那条按钮结果：不再把页面顶开
 
     # 输入
 
@@ -148,6 +154,18 @@ class Controller:
         return Line("在听", GREEN)
 
     def page(self, now: float) -> Page:
+        page = self._page(now)
+        if page.screen == "timer" and self._screen != "timer":
+            self.collapsed = False  # 开始计时：收起着也弹出来
+        self._screen = page.screen
+        page.collapsed = self.collapsed and not self._popped()  # 哪些屏能收起由 screens.draw 决定
+        return page
+
+    def _popped(self) -> bool:
+        """按钮结果暂时把收起的页面顶开（不改收起状态，结果过后照旧收起）。"""
+        return self.toast is not None and self.toast is not self._dismissed
+
+    def _page(self, now: float) -> Page:
         self._expire(now)
         armed = now < self.exit_armed_until
         if self.notice is not None:
@@ -223,7 +241,6 @@ class Controller:
         page.index = step.get("index") if isinstance(step.get("index"), int) else None
         page.count = step.get("count") if isinstance(step.get("count"), int) else None
         page.title = str(step.get("title") or "")
-        page.instructions = "".join(str(text) for text in step.get("instructions") or [])
         page.prompt = str(step.get("completion_prompt") or "")
         page.paused = session.get("state") == "paused"
         page.buttons = [name for name in session.get("buttons") or [] if name in {"pause", "resume", "confirm"}]
@@ -240,6 +257,11 @@ class Controller:
         for button in self.buttons:
             if not button.hit(x, y):
                 continue
+            if button.name == "fold":
+                # 按屏上的样子翻转：按钮结果把页面顶开时点「收起」也立刻收起，这条结果不再顶开。
+                self.collapsed = not (self.collapsed and not self._popped())
+                self._dismissed = self.toast
+                return None
             if button.name == "exit":
                 return self._exit(now)
             if button.name == "restart":

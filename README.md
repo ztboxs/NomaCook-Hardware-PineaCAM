@@ -231,7 +231,7 @@ Bridge 后台定时向 Backend 拉取上下文，用的是 `get_cooking_context`
 
 ## CAM 专属页面
 
-`cam_app/` 是松果 CAM 首页应用 NomaCook：屏幕显示当前步骤、计时、CAM 在说什么、在听还是在说和连接状态，可以点「暂停 / 继续」「这一步好了」「退出」。语音、看画面、回声消除和调用做菜工具仍由预装 O5 Harness 负责，它以无界面模式运行：
+`cam_app/` 是松果 CAM 首页应用 NomaCook：取景式页面，摄像头画面全屏打底，上面一层半透明显示当前步骤、计时、CAM 在说什么、在听还是在说和连接状态，可以点「暂停 / 继续」「这一步好了」「收起 / 展开」「退出」（效果图和方案见 [`docs/cam-page/viewfinder/`](docs/cam-page/viewfinder/)）。语音、看画面、回声消除和调用做菜工具仍由预装 O5 Harness 负责，它以无界面模式运行：
 
 ```text
 cd /maixapp/modelbest/current/apps/map_omni_cam2
@@ -243,7 +243,17 @@ cd /maixapp/modelbest/current/apps/map_omni_cam2
 1. 打开时检查：已有 `o5-harness-rs` 在运行时提示「请先退出 O5 Harness」并退出，不结束它；`/root/.config/modelbest/binding.json` 不存在时提示「请先在 O5 Harness 里扫码绑定」（只检查是否存在，不读内容）；没有 `/root/nomacook_o5_config.json` 时提示先生成配置。因别的应用占着设备而不启动时（已有 Harness 在运行、busy 是别人的、已有 NomaCook 实例）**不开屏**：屏幕可能正被它用着，开屏会和它抢显示。这时只往 stderr 写一行（`last_run.log` 能看到）后正常退出。屏幕或触摸打不开时同样写一行后照常收尾退出，不以未处理异常结束。
 2. 拿运行锁 `/root/nomacook_cam.lock`（锁被占说明已有 NomaCook 在运行，提示后退出，什么都不动；锁文件本身出错提示「无法取得运行锁」），收拾上一次被强杀留下的东西（见下面的「启动恢复」），再写 `/root/nomacook_cam_owner.json`（运行记录），然后写 `/maixapp/modelbest/run/busy`（本进程号）。已有别的标记时提示设备正忙，不删除它。
 3. 从首页打开时先脱离首页服务（见下面的「首页」），再清空 `/tmp/nomacook_o5.log`（权限 600），在程序目录以子进程启动无界面 Harness（新会话，进程组号就是它的进程号），标准输出丢弃。等日志出现摄像头启动或会话就绪（最多 12 秒）后再打开屏幕和触摸：真机验证过的是 Harness 先运行、屏幕程序后打开，Harness 的旧版源码记录过屏幕先占用时摄像头初始化失败。
-4. 每 0.7 秒读一次 `/status`，跟随 Harness 日志，每 0.5 秒重画一次，有变化时立即重画；网络请求都在后台线程，触摸不会卡住。
+4. 每 0.7 秒读一次 `/status`，跟随 Harness 日志，每 0.5 秒重画一次，有变化时立即重画；网络请求都在后台线程，触摸不会卡住。取景画面有新的一张就推到屏幕底层，界面层不跟着重画（见下面的「取景画面」）。
+
+**取景画面**：摄像头一直归 Harness，页面不开摄像头。NomaCook 专用配置把 `device.cameraFeederPath` 设成 `/maixapp/apps/nomacook/nomacook_page/feeder.py`（转发 feeder），Harness 照常以 `nice -n 5 python3 <feeder> [宽 高] [--fps N] [--hmirror] [--vflip]` 启动它：
+
+- 它经 `launch.py` 启动官方 `/maixapp/modelbest/current/apps/map_omni_cam2/feeder_camera.py`，参数原样透传；官方 feeder 的帧流（`[u32 LE 长度][RGB888 宽×高×3]`）逐字节原样转发给 Harness，长度不符的帧也照转（Harness 自己跳过）。
+- 每 3 帧取一帧（默认 30 fps 时约 10 fps），长宽各缩一半（默认 256×192），先写同目录临时文件再改名，原子写到 `/dev/shm/nomacook_preview.rgb`（内存文件系统，不写闪存；临时文件先删再排他新建，权限 600，同名的文件或链接不会被沿用）。画面不打印、不落盘、不上传。
+- 提示：Harness 的 stderr 指向 `/dev/null`。页面启动 Harness 时经环境变量 `NOMACOOK_FEEDER_STDERR` 交给它一个指向页面 stderr 的描述符，Harness 启动 feeder 时不关描述符，转发 feeder 的提示（启动时一行「转发 宽x高」，画面写不进去时提示一次）就写到 `last_run.log`。只有文字，没有画面。
+- 退出：官方 feeder 退出 → 转发 feeder 跟着退出，退出码随它；Harness 关管道、发 SIGTERM/SIGINT/SIGHUP、或 Harness 自己没了（管道读端随它关掉，下一次写出错）→ 先 SIGTERM 官方 feeder，2 秒后仍在再 SIGKILL，回收后退出。两种情况都删掉画面文件。Harness 停 feeder 用的是 SIGKILL，这时转发 feeder 来不及收尾：官方 feeder 由父进程死亡信号跟着退出，画面文件由页面在退出收尾时删，被强杀后则由下次打开时（启动恢复之前，恢复提示「请重启」时也删）删。转发 feeder 自己不设父进程死亡信号：Linux 的这个信号绑在创建它的线程上，Harness 换个线程建相机，那个线程一退出就会误杀它。
+- 两个 feeder 都是 Harness 的子孙、在它的进程组里，照上面的「进程归属」跟踪、记录、清理和启动恢复。`nice`、`launch.py` 都会 `exec` 成别的程序（进程号和启动时间不变），所以跟踪时命令行变了也会更新记录，恢复时按命令行核实才对得上。
+
+页面读到新的一帧就推到显示的底层，`show(fit=FIT_COVER)` 由硬件放大到全屏；超过 1 秒没有新画面（feeder 停了、被强杀、或配置里没有转发 feeder）就退回深色底，界面照常。界面画在 `Display.add_channel()` 开的 BGRA8888 叠加层上，每个像素带 alpha，由显示硬件和底层混合，CPU 不做混合。叠加层上的颜色一律用 `Color.from_rgba` 明写 alpha（不透明就是 1.0），不依赖 RGB 转 BGRA 时怎么填 alpha。**叠加层用不了时的近似**：叠加层打不开，或建图、取色、上屏任何一步出错，就关掉它、退回单层（出错的那一帧马上按单层重画），画面并进界面那张图，随界面每 0.5 秒刷新一次；半透明底板换成盖在深色底上的不透明颜色，画面只在底板之间露出来（stderr 提示一次）。退出时底层和界面层都先推黑帧再关，关掉界面层不会露出画面；Harness 没收干净、提示要留在屏上时，底层也先推黑。
 5. 退出（点两次「退出」、首页让应用退出、收到 SIGTERM 或 SIGINT）：信号只设退出标记，由主循环收尾，清理途中再收到信号也不会打断。从要退出的那一帧起不再画任何东西；信号在画一帧的途中到达时，这一帧不上屏。顺序是：先往屏幕推一帧纯黑，立刻关屏幕和触摸（照开源拍学机：点退出后 UI 先停、显示先放，再停会话和摄像头；否则收 Harness 的几秒里屏幕停在最后一帧，关屏时就像闪了一下待机屏）；停后台连接；SIGTERM Harness，5 秒后仍在再 SIGKILL，再结束它留下的进程并核实都退出了；删除这次的 Harness 日志（只删本次建的那个文件，同名的新文件不动）；最后才归还 busy（只删内容是自己进程号的），busy 确实已经不在了才删除本实例写的运行记录；放开运行锁；本次杀过首页的，最后发后台命令在 NomaCook 退出后再拉起首页。这几项各自执行，前一项出错不影响后面。还有进程没退出、停的时候出错、或 busy 没删掉时，不删运行记录，交给下次打开时的启动恢复。例外：运行中 Harness 已经没收干净、屏幕上正提示「后台还有语音程序没退出」时，退出不先黑屏，提示留到收尾结束才关屏；刚发现没收干净、提示还没画出来就要退出时，先补画一次提示再停 Harness。MaixCAM2 的 `Display.close()` 只删显示通道（MaixCDK `maix_display_maixcam2.hpp` 的 `DisplayAx::close`），不关 VO 和背光，所以先推黑帧，关屏后留下的是黑屏。
 6. Harness 意外退出时，先清掉它留下的进程，再在屏幕上提示，允许重启一次。重启前再停一次、并和第一次打开一样重新检查（别的 Harness、绑定、配置，busy 仍是自己的），不通过就显示原因并退出，别人的进程和标记不动。它留下的进程清不掉时屏幕如实说「后台还有语音程序没退出，不能重启」，没有重启按钮，只能退出；屏幕和触摸照样关闭。
 
@@ -273,13 +283,15 @@ NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首�
 | 连不上本机 Bridge 超过 3 秒；Bridge 连不上 Backend 且上次成功已超过 5 秒；语音连上过之后又在重连 | 7 断网 |
 | 没有会话，30 分钟内刚结束 | 6 做完（做完 / 已结束两种） |
 | 没有会话 | 5 待机。三个状态点：联网（Backend 可达）、扫码绑定、语音就绪 |
-| 会话还没在手机上开始 | 1 摆放确认。摄像头由 Harness 使用，页面拿不到画面，只画摆放范围的示意 |
+| 会话还没在手机上开始 | 1 摆放确认。取景框直接框在画面上 |
 | 会话做完或被结束 | 6 做完 |
 | 当前步骤的计时已到点 | 4 时间到 |
 | 当前步骤的计时进行中 | 3 计时中，倒计时在两次拉取之间按本机时钟走 |
 | 其他（含暂停） | 2 做菜中。暂停时只有「继续」 |
 
-**字幕**：做菜、计时、时间到三屏有独立的字幕区，30px、最多 3 行，长句保留开头、末行截断加省略号，行首不放标点。三屏字幕区都从 y=216 起：思源黑体 30px 的字形在行顶下 9–40px，三行时最后一行下沿在 y=336，离按钮触摸区（按钮 y=356，热区向上多收 8px）还有 12px，点字幕不会点到「这一步好了」；计时数字和「时间到」标题相应上移。CAM 最近说的那句一直保留，直到下一句出现，或说完后 20 秒没有新内容再用 2 秒淡出；打断不清字幕。换了步骤之后，换步骤前 2 秒以前说的话不再显示，把位置让给新步骤的说明（留 2 秒是因为确认步骤的那句可能比屏幕读到新步骤早一点到）；同一步里照常保留。有字幕时，做菜屏的步骤说明让位（标题和「在说 / 在听」一行保留），字幕淡出后说明回来；计时屏的数字从 132px 缩到 88px。按钮结果提示（成功 4 秒，失败 7 秒）出现时占用同一块大字区，结束后字幕回来。
+**半透明层和收起**：做菜中、计时、时间到、断网、摆放确认五屏是盖在画面上的半透明层：顶部步骤条（第几步 · 菜名、步骤名、进度、「收起」「退出」），中间露出画面，只有在说 / 在听一枚小签和字幕底板，下面是半透明的「暂停」和「这一步好了」（按钮 84px 高）。没有字幕时中间只剩一行状态；步骤说明不再显示在屏幕上，步骤名在顶栏，说明由 CAM 口播。待机、做完和提示屏仍是不透明整屏。每次打开都是展开的；做菜中、计时两屏可以点「收起」，只留左上角步骤角标（圆点珊瑚色是在说、绿色是在听；计时中加上剩余时间）和「展开」，收起时点其他位置没有反应。开始计时时收起着也自动展开一次，之后可以再收起。有按钮结果提示时暂时展开，不改收起状态：提示过后照旧收起；提示期间点「收起」立刻收起。时间到、断网、摆放确认、待机、做完和提示屏不管收没收起都整屏显示，回到做菜中仍按用户收起的样子。「收起」的热区（x 404–520）和「退出」的（从 x=524 起）不重叠。
+
+**字幕**：做菜、计时、时间到三屏有独立的字幕底板，30px、最多 3 行，长句保留开头、末行截断加省略号，行首不放标点。三屏底板都从 y=228 起，第一行行顶 238：思源黑体 30px 的字形在行顶下 9–40px，三行时最后一行下沿在 y=358，底板下沿 364，离按钮触摸区（按钮 y=384，热区向上多收 8px，从 376 起）还有 18px，点字幕不会点到「这一步好了」。CAM 最近说的那句一直保留，直到下一句出现，或说完后 20 秒没有新内容再用 2 秒淡出；打断不清字幕。换了步骤之后，换步骤前 2 秒以前说的话不再显示，不盖在新步骤上（留 2 秒是因为确认步骤的那句可能比屏幕读到新步骤早一点到）；同一步里照常保留。淡出时底板和文字一起变透明，淡完中间只剩画面。按钮结果提示（成功 4 秒，失败 7 秒）出现时占用同一块大字区，结束后字幕回来。
 
 状态一行的优先级：在说 > 正在调用工具 > 语音启动中 > 已暂停 > 在听提示（字幕不再占这一行）。
 
@@ -299,11 +311,11 @@ NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首�
 
 ```bash
 cd /opt/nomacook-src
-python3 scripts/make_harness_config.py           # 生成 /root/nomacook_o5_config.json，不改 /root/o5_config.json
+python3 scripts/make_harness_config.py           # 生成 /root/nomacook_o5_config.json（含转发 feeder），不改 /root/o5_config.json
 python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook/ 并刷新首页
 ```
 
-- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 8 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
+- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 8 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`，`device.cameraFeederPath` 设为装好的转发 feeder `/maixapp/apps/nomacook/nomacook_page/feeder.py`（只影响 NomaCook 专用配置，首页 O5 照旧用官方 feeder）。旧配置没有这一项时页面照常，只是没有取景画面（深色底）。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
 - 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。
@@ -314,7 +326,7 @@ python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook
 python scripts/render_cam_pages.py --font /path/SourceHanSansCN-Regular.otf --out docs/cam-page
 ```
 
-用和板上相同的状态和日志路径渲染所有屏幕，结果在 [`docs/cam-page/`](docs/cam-page/)。板上用 MaixPy 的 `image` 绘制，字体是 `/maixapp/share/font/SourceHanSansCN-Regular.otf`，粗体用错开 1 像素重画模拟，细节会和 PNG 略有不同。
+用和板上相同的状态和日志路径渲染所有屏幕，结果在 [`docs/cam-page/`](docs/cam-page/)。半透明层叠在 Pillow 画的示意厨房上（不是照片），`-no-picture` 是没有画面时的深色底，`-collapsed` 是收起后。板上用 MaixPy 的 `image` 绘制，字体是 `/maixapp/share/font/SourceHanSansCN-Regular.otf`，粗体用错开 1 像素重画模拟，细节会和 PNG 略有不同。
 
 ## 板端步骤（待负责人批准的测试环境）
 

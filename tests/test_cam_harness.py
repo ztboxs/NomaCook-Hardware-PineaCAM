@@ -38,6 +38,12 @@ FAKE_HARNESS = textwrap.dedent(
     log = args[args.index("--log-file") + 1]
     with open("started.json", "w") as f:
         json.dump({{"argv": args, "cwd": os.getcwd(), "trace": os.environ.get("PAXUEJI_TRACE")}}, f)
+    err = os.environ.get("NOMACOOK_FEEDER_STDERR", "")
+    if err.isdigit():
+        try:
+            os.write(int(err), b"stderr-for-feeder\\n")  # 像转发 feeder 那样往这个描述符写
+        except OSError:
+            pass
     with open("starts.log", "a") as f:
         f.write("start\\n")
     def line(text):
@@ -118,6 +124,7 @@ class Fixture(unittest.TestCase):
             owner=str(base / "owner.json"),
             lock=str(base / "nomacook.lock"),
             proc=str(base / "proc"),
+            preview=str(base / "preview.rgb"),
         )
         # 本测试进程就是“页面”：写进模拟的 /proc，运行记录里才有可核实的启动时间。
         write_proc(base / "proc", os.getpid(), "python3", os.getppid(), 4242,
@@ -240,6 +247,28 @@ class HarnessTest(Fixture):
         self.assertNotIn("上一次的字幕", Path(self.paths.log).read_text())
         # 打开 trace 调试开关：支持的 Harness 会写语音块，屏幕据此判断在说；预装版不认，不影响。
         self.assertEqual(info["trace"], "1")
+
+    def test_feeder_notices_reach_page_stderr(self) -> None:
+        # Harness 自己的 stderr 丢弃；转发 feeder 的提示经单独的描述符写到页面的 stderr（last_run.log）。
+        with tempfile.TemporaryFile() as err:
+            saved = os.dup(2)
+            os.dup2(err.fileno(), 2)
+            try:
+                harness = Harness(self.paths)  # 默认经 launch.py 启动，和板上一样
+                harness.start()
+                self.addCleanup(harness.stop)
+                self.started()
+                deadline = time.monotonic() + 5
+                while True:
+                    err.seek(0)
+                    if b"stderr-for-feeder" in err.read() or time.monotonic() > deadline:
+                        break
+                    time.sleep(0.02)
+            finally:
+                os.dup2(saved, 2)
+                os.close(saved)
+            err.seek(0)
+            self.assertIn(b"stderr-for-feeder", err.read())
 
     def test_stop_with_sigterm(self) -> None:
         harness = Harness(self.paths)
@@ -393,6 +422,8 @@ class FakeDevice:
         self.events: list[str] = []
         # 显示相关的完整顺序：open、frame（普通一帧）、black（纯黑一帧）、close。
         self.trace: list[str] = []
+        # 推到底层（取景画面层）的内容：画面序号，或没有画面时的底色。
+        self.bases: list[object] = []
 
     def open(self) -> None:
         self.is_open = True
@@ -425,6 +456,9 @@ class FakeDevice:
         canvas = RecordingCanvas()
         self.canvases.append(canvas)
         return canvas
+
+    def show_base(self, frame, color=(52, 54, 77)) -> None:  # noqa: ANN001
+        self.bases.append(frame.seq if frame is not None else color)
 
     def show(self, canvas: RecordingCanvas) -> None:
         self.shown += 1
