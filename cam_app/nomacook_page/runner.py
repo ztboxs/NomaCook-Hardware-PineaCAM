@@ -21,7 +21,7 @@ from .home import Home
 from .owner import OwnerRecord, hold_lock, recover
 from .screens import CARDS, Button, Page, draw
 
-FRAME = 0.5  # 至少每 0.5 秒看一次界面内容变没变，变了才重画（计时每秒变）
+FRAME = 0.5  # 至少每 0.5 秒看一次界面内容变没变，变了才重画；倒计时和闪烁另按 next_change 准时看
 TICK = 0.03
 CAMERA_WAIT = 12.0
 NOTICE_SECONDS = 60.0
@@ -121,6 +121,7 @@ class App:
         """打开屏幕和触摸。失败（例如显示被别的程序占着）时记一行，不以未处理异常退出。"""
         self.controller.picture = False  # 刚打开时底层是深色底
         self.drawn = self.still = None
+        self.controller.buttons = []
         try:
             self.device.open()
             return True
@@ -199,7 +200,7 @@ class App:
         if page == self.drawn and not exiting:
             self.controller.show(page, self.controller.buttons)  # 屏幕没变，点按仍按最新状态提交
             self.dirty = False
-            self.next_frame = now + FRAME
+            self.next_frame = min(now + FRAME, self.controller.next_change(now))
             return
         still = replace(page, timer="", flash=False)
         if self.still is not None and self.still[0] == still:
@@ -214,12 +215,14 @@ class App:
                 still = replace(page, timer="", flash=False)
             buttons = draw(canvas, page)
             self.still = still, canvas, buttons
-        self.controller.show(page, buttons)
         if not exiting and (self.controller.stop or self.exit_requested):
             return  # 画的途中收到退出信号：这一帧已失效，不上屏
         if self.device.show(canvas) is False:
+            # 屏幕上还是原来那页：下一帧马上重画，画成之前只能收起和退出，不提交步骤。
             self.drawn = self.still = None
-            return  # 界面层出错，设备已退回单层：下一帧马上重画
+            self.controller.buttons = [b for b in self.controller.buttons or buttons if b.name in {"fold", "exit"}]
+            return
+        self.controller.show(page, buttons)
         self.drawn = page
         if canvas.panes != self.panes:
             self.panes = canvas.panes
@@ -228,7 +231,7 @@ class App:
         if not self.controller.harness_clean:
             self.unclean_shown = True
         self.dirty = False
-        self.next_frame = now + FRAME
+        self.next_frame = min(now + FRAME, self.controller.next_change(now))
 
     def _tap(self, x: int, y: int, now: float) -> None:
         action = self.controller.tap(x, y, now)

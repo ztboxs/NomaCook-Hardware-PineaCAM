@@ -214,6 +214,14 @@ class Controller:
             return Page(page.screen, picture=page.picture, collapsed=True)
         return page
 
+    def next_change(self, now: float) -> float:
+        """倒计时的数字下次变、或「时间到」下次换颜色的时刻；没有就是无穷大。"""
+        if self._screen == "timeup":
+            shown = now - self._timeup_since
+            return now - shown + (int(shown / FLASH_HALF) + 1) * FLASH_HALF if shown < FLASH_SECONDS else math.inf
+        left = self._time_left(self._known, self._known_at, now) if self._known else None
+        return now + left - math.ceil(left) + 1 if left is not None and left > 0 else math.inf
+
     def _page(self, now: float) -> Page:
         self._expire(now)
         if self.notice is not None:

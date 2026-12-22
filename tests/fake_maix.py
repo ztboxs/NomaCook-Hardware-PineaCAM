@@ -5,8 +5,8 @@
   而且取 ROI，越界抛异常；其余情况是 cv::rectangle，直接替换像素，越界裁掉。
 - draw_circle：cv::circle，直接替换。
 - draw_edges(fill=True)：cv::rectangle(左上, 右下)，直接替换像素，带 alpha 的颜色也不混合。
-- string_size 的高度 = 基线以上最高的字形 + 1 + 基线以下最深的字形；draw_string 却把基线放在
-  y + 基线以上最高的字形 + 1，不算基线以下的部分。字形上下沿按思源黑体的比例估。
+- string_size 的高度 = 基线以上最高的字形 + 1 + 基线以下最深的字形，线宽大于 0（默认是 1）时再加一个线宽；
+  draw_string 的线宽默认是 -1，把基线放在 y + 基线以上最高的字形 + 1，不算基线以下的部分。字形上下沿按思源黑体的比例估。
 - draw_string：FreeType 灰度字形，每个通道（含 alpha）按覆盖率向文字颜色靠两次。
 - crop、resize、draw_image：RGB888 之间是逐像素复制。
 - Image()：不给 bg 时内容是随机的。
@@ -45,8 +45,8 @@ def above(s: str) -> int:
     return max(glyph(char)[0] for char in s)
 
 
-def text_size(s: str) -> tuple[int, int]:
-    return len(s) * GLYPH_W, above(s) + 1 + max(0, *(glyph(char)[1] for char in s))
+def text_size(s: str, thickness: int = 1) -> tuple[int, int]:
+    return len(s) * GLYPH_W, above(s) + 1 + max(0, *(glyph(char)[1] for char in s)) + max(0, thickness)
 
 
 def packed(fmt: str, color: tuple) -> int:

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import types
 import unittest
@@ -103,7 +104,7 @@ def fake_maix(log: list, channel_error: bool = False, from_bytes_error: bool = F
     image.ResizeMethod = types.SimpleNamespace(NEAREST="nearest", BILINEAR="bilinear", AREA="area")
     image.load_font = lambda name, path, size: FONTS.__setitem__(name, size)
     image.set_default_font = lambda name: CURRENT.__setitem__(0, FONTS[name])
-    image.string_size = lambda s, scale=1.0: Size(*text_size(s))
+    image.string_size = lambda s, scale=1.0, thickness=1: Size(*text_size(s, thickness))
 
     def from_bytes(width, height, fmt, data):  # noqa: ANN001, ANN202
         if from_bytes_error:
@@ -288,6 +289,24 @@ class MaixDeviceTest(DeviceCase):
     def test_ui_show_failure_falls_back_to_single_layer(self) -> None:
         self.overlay_fails("ui_show")
 
+    def test_error_code_from_show_is_a_failed_frame(self) -> None:
+        # 第 5 轮建议 1：show 不抛异常、只返回错误码时，这一帧也没上屏。偶尔一次不拆界面层，连着三次才退回单层。
+        from contextlib import redirect_stderr
+
+        for code in (types.SimpleNamespace(name="ERR_NOT_READY"), 5):
+            with self.subTest(code), redirect_stderr(io.StringIO()):
+                device = self.device()
+                for result, shown in ((code, False), (code, False), (types.SimpleNamespace(name="ERR_NONE"), True), (code, False), (0, True)):
+                    RESULT[:] = [result]
+                    self.assertIs(device.show(device.canvas()), shown)
+                    self.assertFalse(device.single)
+                RESULT[:] = [code]
+                self.assertEqual([device.show(device.canvas()) for _ in range(3)], [False] * 3)
+                self.assertTrue(device.single)
+                self.assertIs(device.show(device.canvas()), False)  # 单层也一样看返回码
+                RESULT.clear()
+                self.assertIs(device.show(device.canvas()), True)
+
 
 class CachedPageTest(DeviceCase):
     def test_card_drawn_again_equals_a_full_drawing(self) -> None:
@@ -347,6 +366,30 @@ class GlassTest(DeviceCase):
             x, y = i % 256 * 5 // 2, i // 256 * 5 // 2
             self.assertTrue(all(split(glass.img.at(x + dx, y + dy))[3] == FROST for dx in (0, 2) for dy in (0, 2)), (x, y))
         self.assertEqual(device._picture_ok, True)
+
+    def test_blurred_area_is_exactly_what_the_glass_covers(self) -> None:
+        # 第 5 轮建议 2：小图上的一格放大后完全落在玻璃里才模糊，圆角每一行都是。
+        from nomacook_page.canvas import RecordingCanvas, pane_boxes
+
+        chip, hint = (24, 330, 275, 40, 20), (62, 428, 516, 38, 19)
+        panes = [(160, 165, 320, 150, 28), chip, hint, (24, 324, 592, 48, 16), (24, 284, 592, 88, 16), self.PANE, (0, 0, 640, 480, 0)]
+        for pane in panes:
+            canvas = RecordingCanvas()
+            canvas.glass(*pane)
+            glass = {(x, y) for left, top, w, h in canvas.frosts for y in range(top, top + h) for x in range(left, left + w)}
+            for width, height in ((256, 192), (320, 240)):
+                with self.subTest(pane, width=width):
+                    found = set()
+                    for x, y, w, h, rows in pane_boxes((pane,), width, height):
+                        for left, top, wide, count in rows:
+                            self.assertTrue(0 <= left and left + wide <= w and 0 <= top and top + count <= h)
+                            found |= {(x + left + i, y + top + j) for i in range(wide) for j in range(count)}
+
+                    def inside(x: int, y: int) -> bool:
+                        across = (x * 640 // width, ((x + 1) * 640 - 1) // width)
+                        return all((sx, sy) in glass for sx in across for sy in range(y * 480 // height, ((y + 1) * 480 - 1) // height + 1))
+
+                    self.assertEqual(found ^ {(x, y) for x in range(width) for y in range(height) if inside(x, y)}, set())
 
     def test_frame_itself_is_not_changed(self) -> None:
         device, frame = self.device(), self.frame()

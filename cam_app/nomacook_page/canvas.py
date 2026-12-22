@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
+from functools import lru_cache
 from typing import Any
 
 WIDTH, HEIGHT = 640, 480
@@ -50,14 +51,29 @@ def round_rows(w: int, h: int, r: float) -> list[tuple[int, int, int]]:
     return rows + ([(0, start, h - 2 * start)] if h > 2 * start else [])
 
 
-def pane_boxes(panes: tuple[Pane, ...], width: int, height: int) -> list[tuple[int, int, int, int, list[tuple[int, int, int]]]]:
-    """玻璃在取景小图上的位置：[(x, y, w, h, 圆角的横条)]。往里取整，模糊的部分不会露到玻璃外面。"""
+@lru_cache(maxsize=8)  # 每张画面都要用，玻璃位置却很少变
+def pane_boxes(panes: tuple[Pane, ...], width: int, height: int) -> list[tuple[int, int, int, int, list[tuple[int, int, int, int]]]]:
+    """玻璃在取景小图上的位置：[(x, y, w, h, 横条)]，横条是相对左上角的 (x, y, w, 几行)。
+
+    小图的一格放大后盖住屏幕上好几行，每行圆角缩进不同，按其中缩得最多的算：整格都在玻璃里才模糊。"""
     found = []
     for x, y, w, h, r in panes:
-        left, top = math.ceil(x * width / WIDTH), math.ceil(y * height / HEIGHT)
-        right, bottom = (x + w) * width // WIDTH, (y + h) * height // HEIGHT
-        if right - left > 1 and bottom - top > 1:
-            found.append((left, top, right - left, bottom - top, round_rows(right - left, bottom - top, r * width / WIDTH)))
+        insets = {y + top + i: inset for inset, top, count in round_rows(w, h, r) for i in range(count)}
+        rows: list[list[int]] = []
+        for row in range(height):
+            covered = [insets.get(line) for line in range(row * HEIGHT // height, ((row + 1) * HEIGHT - 1) // height + 1)]
+            if None in covered:
+                continue
+            inset = max(covered)  # type: ignore[type-var]
+            left, right = math.ceil((x + inset) * width / WIDTH), (x + w - inset) * width // WIDTH
+            if rows and rows[-1][0] == left and rows[-1][2] == right - left:
+                rows[-1][3] += 1
+            elif right > left:
+                rows.append([left, row, right - left, 1])
+        if rows:
+            left, top = min(part[0] for part in rows), rows[0][1]
+            right, bottom = max(part[0] + part[2] for part in rows), rows[-1][1] + rows[-1][3]
+            found.append((left, top, right - left, bottom - top, [(a - left, b - top, c, d) for a, b, c, d in rows]))
     return found
 
 
@@ -207,8 +223,8 @@ class PillowCanvas(Canvas):
                 part = small.crop((x, y, x + w, y + h))
                 soft = part.resize((max(2, w // SOFTEN), max(2, h // SOFTEN)), Image.Resampling.BOX)
                 small.paste(soft.resize((w, h), Image.Resampling.BILINEAR), (x, y))
-                for inset, top, count in rows:
-                    mask.paste(255, (x + inset, y + top, x + w - inset, y + top + count))
+                for left, top, wide, count in rows:
+                    mask.paste(255, (x + left, y + top, x + left + wide, y + top + count))
             size = (WIDTH, HEIGHT)
             base.paste(small.resize(size, Image.Resampling.BILINEAR), (0, 0), mask.resize(size, Image.Resampling.BILINEAR))
         return Image.alpha_composite(base, self.image).convert("RGB")

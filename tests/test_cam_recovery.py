@@ -931,6 +931,50 @@ class RedrawTest(Case):
         self.play(3)
         self.assertEqual(self.play(10)[:2], (0, 0))
 
+    def test_no_step_is_submitted_until_the_page_is_really_shown(self) -> None:
+        # 第 5 轮建议 1：换到第 2 步那次没推上去，屏幕上还是第 1 步（没有「上一步」）。
+        self.session = {"buttons": ["pause", "confirm"]}
+        self.play(1)
+        real, failing = self.device.show, [True]
+        self.device.show = lambda canvas: (real(canvas), not failing[0])[1]  # type: ignore[method-assign]
+        self.session = {"buttons": ["previous", "pause", "confirm"], "view_ref": "view-10"}
+        self.play(1)
+        for x in (110, 320, 520):
+            self.app._tap(x, 426, self.now[0])
+        self.assertEqual(self.app.link.touched, [])
+        self.assertEqual([b.name for b in self.app.controller.buttons], ["fold", "exit"])  # 收起和退出照常
+        failing[0] = False
+        before = self.device.shown
+        self.play(1)
+        self.assertEqual(self.device.shown - before, 1)  # 内容没再变，也要补推一次
+        self.app._tap(110, 426, self.now[0])
+        self.assertEqual(self.app.link.touched, [("previous", "view-10")])
+
+    def test_countdown_and_flash_keep_their_own_beat(self) -> None:
+        # 第 5 轮建议 4：状态每 0.7 秒来一次，不能打乱数字每秒、闪烁每半秒的节奏；到点最多晚一圈。
+        real, seen = self.device.show, []
+
+        def show(canvas):  # noqa: ANN001, ANN202
+            (word,) = [t for t in canvas.texts if t["size"] == 88]
+            seen.append((self.now[0], word["s"], word["color"]))
+            return real(canvas)
+
+        self.session = {"timer": self.TIMER}
+        self.now[0] = 660.65  # 离到点（700）还有 39.35 秒
+        self.device.show = show  # type: ignore[method-assign]
+        page, looks = self.app.controller.page, []
+        self.app.controller.page = lambda now: (looks.append(now), page(now))[1]  # type: ignore[method-assign]
+        self.play(55)
+        self.assertLess(len(looks), 55 * 5)  # 只在该看的时候看，不是每 30 毫秒一圈都看
+        numbers = [item for item in seen if item[1] != "时间到"]
+        self.assertEqual([word for _, word, _ in numbers][-30:], [f"00:{n:02}" for n in range(30, 0, -1)])
+        flashes = [item for item in seen if item[1] == "时间到"]
+        self.assertEqual(len(flashes), 21)  # 弹出一次，10 秒里换 20 次颜色，之后静止
+        for items, beat in ((numbers[-30:] + flashes[:1], 1.0), (flashes, 0.5)):
+            for (a, *_), (b, *_) in zip(items, items[1:]):
+                self.assertAlmostEqual(b - a, beat, delta=0.07)
+        self.assertTrue(700 <= flashes[0][0] < 700.2, flashes[0])
+
     def test_failed_push_is_drawn_again(self) -> None:
         self.play(1)
         real, answers = self.device.show, [False]
