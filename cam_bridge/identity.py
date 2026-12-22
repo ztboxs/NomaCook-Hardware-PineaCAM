@@ -15,6 +15,7 @@ from . import __version__
 from .config import Config, check_private_directory, valid_token
 from .errors import BridgeError
 from .transport import call
+from .times import parse_time
 
 CAPABILITIES = ("camera", "microphone", "speaker", "cam_harness")
 
@@ -104,16 +105,7 @@ def create_claim(config: Config) -> tuple[str, str, datetime]:
         },
     )
     token = result.get("claim_token")
-    try:
-        # Python 3.10 的 fromisoformat 不认识结尾的 Z。
-        expires_at = datetime.fromisoformat(str(result.get("expires_at")).replace("Z", "+00:00"))
-    except ValueError:
-        expires_at = None
-    if (
-        result.get("device_id") != device_id
-        or not valid_token(token)
-        or expires_at is None
-        or expires_at.tzinfo is None
-    ):
+    expires_at = parse_time(result.get("expires_at"))
+    if result.get("device_id") != device_id or not valid_token(token) or expires_at is None:
         raise BridgeError("RESPONSE_INVALID", "Backend 返回的绑定码无法识别。", 502, True)
     return device_id, token, expires_at

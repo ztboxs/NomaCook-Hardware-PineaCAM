@@ -148,6 +148,12 @@ class Session:
         self.timer = {**self.timer, "status": "elapsed", "elapsed_at": "2026-12-20T00:00:10Z"}
         self.control += 1
 
+    def cancel_timer(self) -> None:
+        """Backend StopWait：没到点的标 cancelled；已到点的保留 elapsed，只把 reminder_active 置 false。"""
+        status = "cancelled" if self.timer["status"] == "scheduled" else self.timer["status"]
+        self.timer = {**self.timer, "status": status, "reminder_active": False, "cancellation_reason": "user_cancelled"}
+        self.control += 1
+
     def phone_pause_resume(self) -> None:
         """手机上暂停再继续。Backend 每次继续都让会话代数加 1。"""
         self._pause({})
@@ -211,6 +217,12 @@ class Session:
         self.control += 1
 
 
+def go_time(moment: datetime) -> str:
+    """Go 的 time.Time 序列化（RFC 3339）：秒的小数部分省掉末尾的零，全是零就没有小数点。"""
+    fraction = f"{moment.microsecond:06d}".rstrip("0")
+    return moment.strftime("%Y-%m-%dT%H:%M:%S") + (f".{fraction}" if fraction else "") + "Z"
+
+
 class FakeDevice:
     """登记、绑定和在线接口的状态。fault 在请求生效之后破坏响应。"""
 
@@ -224,6 +236,7 @@ class FakeDevice:
         self.fault = ""
         self.delay = 0.0
         self.claim_seconds = 300
+        self.claim_microsecond = 0
 
     def handle(self, method: str, path: str, auth: str, body: dict | None) -> tuple[int, object]:
         if path == "/api/hardware/v1/device-activations":
@@ -264,7 +277,7 @@ class FakeDevice:
             return 201, {
                 "device_id": self.device_id,
                 "claim_token": self.claim,
-                "expires_at": due.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "expires_at": go_time(due.replace(microsecond=self.claim_microsecond)),
             }
         if method == "PUT" and path == f"/api/hardware/v1/devices/{self.device_id}/health":
             self.health.append(body)

@@ -6,6 +6,7 @@ import json
 import os
 import queue
 import stat
+import shutil
 import sys
 import tempfile
 import textwrap
@@ -52,6 +53,10 @@ FAKE_HARNESS = textwrap.dedent(
     if mode in ("stubborn", "stubborn_helper"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     line("12:00:00 INFO o5.session: 连接 wss://example.invalid（mode=omni）")
+    if mode == "crash_early":
+        sys.exit(1)  # 摄像头就绪之前就退出
+    while mode == "quiet":
+        time.sleep(0.05)  # 一直没等到摄像头
     line("12:00:01 INFO o5.camera: feeder_camera 子进程已启动：640x480")
     line("12:00:01 INFO o5.session: state -> Ready (会话就绪)")
     if mode == "crash":
@@ -417,8 +422,11 @@ class FakeDevice:
         self.taps = list(taps or [])
         self.frames = frames
         self.shown = 0
+        self.turns = 0  # 上屏以后主循环转了几圈（内容不变时不再上屏，不能用 shown 数）
         self.down = False
         self.canvases: list[RecordingCanvas] = []
+        self.made = 0  # 新建过几张画布
+        self.single = False  # 单层显示：画面并在界面图里
         self.events: list[str] = []
         # 显示相关的完整顺序：open、frame（普通一帧）、black（纯黑一帧）、close。
         self.trace: list[str] = []
@@ -439,6 +447,7 @@ class FakeDevice:
 
     def need_exit(self) -> bool:
         self.frames -= 1
+        self.turns += bool(self.shown)
         return self.frames < 0 or bool(self.until and self.until())
 
     def read_touch(self) -> tuple[int, int, bool]:
@@ -454,14 +463,18 @@ class FakeDevice:
 
     def canvas(self) -> RecordingCanvas:
         canvas = RecordingCanvas()
+        self.made += 1
         self.canvases.append(canvas)
         return canvas
 
-    def show_base(self, frame, color=(52, 54, 77)) -> None:  # noqa: ANN001
+    def show_base(self, frame, color=(52, 54, 77), panes=()) -> None:  # noqa: ANN001
+        self.panes = panes
         self.bases.append(frame.seq if frame is not None else color)
 
     def show(self, canvas: RecordingCanvas) -> None:
         self.shown += 1
+        if not any(canvas is seen for seen in self.canvases):
+            self.canvases.append(canvas)
         black = canvas.fills == [(0, 0, 0)] and not canvas.texts
         self.trace.append("black" if black else "frame")
 
@@ -512,51 +525,19 @@ class RunnerTest(Fixture):
         app = App(device, self.paths, harness=Harness(self.paths), link=link, home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
         return app, link
 
-    def test_trace_lines_redraw_only_when_speaking_changes(self) -> None:
+    def test_trace_lines_do_not_redraw(self) -> None:
+        # 语音块每秒几十行：不为它马上重画，在说还是在听照样记着（字幕保留多久要用）。
         app, _ = self.app(FakeDevice())
-        clock = [100.0]
-        app.clock = lambda: clock[0]
+        app.clock = lambda: 100.0
         app.dirty = False
         dl = "12:00:07 INFO trace: [trace] 1 dl bytes=48000 rate=24000"  # 1 秒语音
-        app._apply([dl])
-        self.assertTrue(app.dirty)  # 从在听变在说
-        self.assertTrue(app.controller.voice.speaking(100.5))
-        app._draw(clock[0])  # 屏幕上现在是「在说」
         app._apply([dl, "12:00:07 INFO trace: [trace] 1 mic_unit rms=812", dl])
-        self.assertFalse(app.dirty)  # 仍在说：语音块不触发重画
+        self.assertTrue(app.controller.voice.speaking(100.5))
         app._apply(["12:00:08 INFO trace: [trace] 1 flush"])
-        self.assertTrue(app.dirty)
         self.assertFalse(app.controller.voice.speaking(100.0))
-
-    def test_small_trace_chunks_redraw_only_when_shown_state_changes(self) -> None:
-        # 每 30ms 到一块 30ms 的语音、读日志晚 5ms：读到时上一块刚放完，但屏幕上一直是「在说」，不该每帧重画。
-        device = FakeDevice()
-        app, _ = self.app(device)
-        clock = [100.0]
-        app.clock = lambda: clock[0]
-        app._draw(clock[0])
-        before = device.shown
-        for _ in range(100):
-            clock[0] += 0.03
-            ms = int((time.time() - 0.005) * 1000)
-            app._apply([f"12:00:07 INFO trace: [trace] {ms} dl bytes=1440 rate=24000"])
-            if app.dirty:
-                app._draw(clock[0])
-        self.assertLessEqual(device.shown - before, 2)
-        self.assertTrue(app.shown_speaking)
-        # 放完后不再有语音块：下一次读日志就重画成在听，不用等定时刷新。
-        clock[0] += 1.0
-        app._apply([])
+        self.assertFalse(app.dirty)
+        app._apply(["12:00:09 INFO o5.main: [口播回合] 好的。"])
         self.assertTrue(app.dirty)
-
-    def test_playback_ready_shows_speaking_without_trace(self) -> None:
-        app, _ = self.app(FakeDevice())
-        clock = [100.0]
-        app.clock = lambda: clock[0]
-        app.dirty = False
-        app._apply(["12:00:07 INFO o5.audio_io: 播放通道就绪: 24000 Hz"])
-        self.assertTrue(app.dirty)
-        self.assertTrue(app.controller.voice.speaking(110.0))
 
     def test_harness_starts_before_screen_and_everything_is_released(self) -> None:
         device = FakeDevice(frames=40)
@@ -595,12 +576,12 @@ class RunnerTest(Fixture):
             app.run()
         # 别人占着设备：不开屏（屏幕可能在它手里），只写 stderr。
         self.assertEqual(device.opened, 0)
-        self.assertIn("设备正忙", err.getvalue())
+        self.assertIn("摄像头或麦克风被占用", err.getvalue())
         self.assertEqual(Path(self.paths.busy).read_text(), "99")
         self.assertFalse((Path(self.paths.app_dir) / "started.json").exists())
 
     def test_touch_goes_to_bridge_with_shown_view(self) -> None:
-        device = FakeDevice(taps=[(100, 400)], frames=60)
+        device = FakeDevice(taps=[(270, 420)], frames=60)
         app, link = self.app(device)
         app.run()
         self.assertEqual(link.touched, [("pause", "view-9")])
@@ -618,46 +599,165 @@ class RunnerTest(Fixture):
         self.assertIsNone(app.harness.process)
         self.assertFalse(Path(self.paths.busy).exists())
 
-    def test_harness_crash_shows_notice_and_restarts_once(self) -> None:
+    def test_unexpected_exit_restarts_automatically_once(self) -> None:
+        # 语音自己退出（板上：断网恢复后音频确认超时）：不用点按，自动重启一次，接着做。
         self.mode("crash")
         device = FakeDevice(frames=20_000)
-        app, _ = self.app(device)
-        restart = (400, 400)
-        device.until = lambda: device.opened >= 2 and app.controller.voice.link == "ready" and device.shown > 5
+        app, link = self.app(device)
 
-        def tap_when_ready() -> tuple[int, int, bool]:
-            # 等「重新启动语音」真的画出来再点，每次点完松开。
-            if not app.controller.restart_used and "restart" in [b.name for b in app.controller.buttons]:
+        def until() -> bool:
+            if self.starts() == 1 and app.controller.harness_exit is not None:
                 self.mode("normal")
-                device.down = not device.down
-                return (*restart, device.down)
-            device.down = False
-            return 0, 0, False
+            return device.opened >= 2 and app.controller.voice.link == "ready" and device.turns > 5
 
-        device.read_touch = tap_when_ready  # type: ignore[method-assign]
+        device.until = until
         app.run()
-        self.assertTrue(app.controller.restart_used)
+        self.assertEqual(self.starts(), 2)
+        self.assertTrue(app.controller.auto_restart_used)
+        self.assertFalse(app.controller.restart_used)  # 手动的那次还留着
         self.assertIsNone(app.controller.harness_exit)
-        # 重启时先关屏幕，等 Harness 接上摄像头后再打开。
+        # 重启前屏幕上说了在自动重启；先关屏幕，等 Harness 接上摄像头后再打开。
+        self.assertTrue(any("正在自动重启" in c.all_text() for c in device.canvases))
         self.assertEqual(device.events, ["open", "close", "open", "close"])
+        self.assertEqual(link.touched, [])  # 重启不替用户提交任何动作
         self.assertIsNone(app.harness.process)
+        self.assertFalse(Path(self.paths.busy).exists())
 
-
-    def crash_then_restart(self, before_restart) -> tuple[App, FakeDevice]:  # noqa: ANN001
+    def test_repeated_crash_never_loops(self) -> None:
+        # 每次启动都退出：自动一次、用户手动一次，之后只剩退出。一共启动 3 次，不循环。
         self.mode("crash")
         device = FakeDevice(frames=20_000)
         app, _ = self.app(device)
+        waited: list[int] = []
+
+        def read_touch() -> tuple[int, int, bool]:
+            names = [b.name for b in app.controller.buttons]
+            if app.controller.auto_restart_used and "restart" in names and len(waited) < 50:
+                waited.append(self.starts())  # 等着用户决定，不自己再启动
+                return 0, 0, False
+            device.down = "restart" in names and not device.down
+            return (400, 400, True) if device.down else (0, 0, False)
+
+        device.read_touch = read_touch  # type: ignore[method-assign]
+        device.until = lambda: (
+            app.controller.restart_used and app.controller.harness_exit is not None and not app.dirty
+            and "已经重启过" in device.canvases[-1].all_text()
+        )
+        app.run()
+        self.assertEqual(set(waited), {2})
+        self.assertEqual(self.starts(), 3)
+        self.assertEqual([b.name for b in app.controller.buttons], ["exit"])
+
+    def test_no_auto_restart_while_leaving(self) -> None:
+        # 语音退出的同一帧用户点了「退出」，或收到 SIGTERM：直接收尾，不重启。
+        for how in ("tap", "signal"):
+            with self.subTest(how):
+                (Path(self.paths.app_dir) / "starts.log").unlink(missing_ok=True)
+                self.mode("normal")
+                idle = {**SESSION, "active": False, "session": None}
+                device = FakeDevice(frames=20_000)
+                app, _ = self.app(device, idle)
+                real_exited = app.harness.exited
+                gone: list[int] = []
+
+                def exited(app=app, device=device, gone=gone, real_exited=real_exited, how=how):  # noqa: ANN001, ANN202
+                    if not gone and app.controller.voice.link == "ready" and device.turns > 3:
+                        app.harness.process.kill()
+                        while real_exited() is None:
+                            time.sleep(0.01)
+                        gone.append(1)
+                        if how == "signal":
+                            app.request_exit()
+                    return real_exited()
+
+                def read_touch(gone=gone, how=how) -> tuple[int, int, bool]:  # noqa: ANN001
+                    return (580, 40, True) if gone and how == "tap" else (0, 0, False)
+
+                app.harness.exited = exited  # type: ignore[method-assign]
+                device.read_touch = read_touch  # type: ignore[method-assign]
+                app.run()
+                self.assertEqual(gone, [1])
+                self.assertEqual(self.starts(), 1)
+                self.assertFalse(app.controller.auto_restart_used)
+                self.assertFalse(Path(self.paths.busy).exists())
+
+    def test_exit_requested_during_restart_checks(self) -> None:
+        # 重启前停 Harness 的那几秒里要求退出：不再启动第二次、不再开屏。
+        for how in ("signal", "need_exit"):
+            with self.subTest(how):
+                (Path(self.paths.app_dir) / "starts.log").unlink(missing_ok=True)
+                self.mode("crash")
+                device = FakeDevice(frames=20_000)
+                app, _ = self.app(device)
+                real_stop = app.harness.stop
+                asked: list[int] = []
+
+                def stop(app=app, real_stop=real_stop, asked=asked, how=how) -> bool:  # noqa: ANN001
+                    clean = real_stop()
+                    asked.append(1)
+                    if how == "signal":
+                        app.request_exit()
+                    return clean
+
+                app.harness.stop = stop  # type: ignore[method-assign]
+                device.until = lambda asked=asked, how=how: bool(asked) and how == "need_exit"
+                app.run()
+                self.assertEqual(self.starts(), 1)
+                self.assertEqual(device.opened, 1)
+                self.assertEqual(device.trace[-2:], ["black", "close"])
+                self.assertFalse(Path(self.paths.busy).exists())
+                self.assertFalse(Path(self.paths.owner).exists())
+
+    def test_exit_while_waiting_for_camera_does_not_open_screen(self) -> None:
+        self.mode("quiet")
+        device = FakeDevice(frames=20_000)
+        app, link = self.app(device)
+        device.until = lambda: self.starts() == 1
+        app.run()
+        self.assertEqual(device.trace, [])
+        self.assertFalse(link.started)
+        self.assertIsNone(app.harness.process)
+        self.assertFalse(Path(self.paths.busy).exists())
+
+    def test_auto_restart_waits_until_network_is_back(self) -> None:
+        self.mode("crash")
+        device = FakeDevice(frames=20_000)
+        app, link = self.app(device, {**SESSION, "backend_reachable": False, "refresh_age_seconds": 30})
+        seen: list[int] = []
+
+        def until() -> bool:
+            if app.controller.harness_exit is not None and len(seen) < 50:
+                seen.append(self.starts())
+                if len(seen) == 50:
+                    self.mode("normal")
+                    link.status = SESSION
+            return device.opened >= 2 and app.controller.voice.link == "ready"
+
+        device.until = until
+        app.run()
+        self.assertEqual(seen, [1] * 50)  # 断网期间一直等着，没有重启
+        self.assertEqual(self.starts(), 2)
+
+    def crash_then_restart(self, before_restart, manual: bool = True) -> tuple[App, FakeDevice]:  # noqa: ANN001
+        self.mode("crash")
+        device = FakeDevice(frames=20_000)
+        app, _ = self.app(device)
+        app.controller.auto_restart_used = manual  # 手动：当作自动的那次已经用过
         # 重启被拦下后显示提示屏，画出来就结束；真的重启了也立刻结束，交给断言判断。
         device.until = lambda: (app.controller.notice is not None and app.dirty is False) or (
-            app.controller.restart_used and device.opened >= 2
+            device.opened >= 2
         )
+        real_restart = app._restart
+
+        def restart(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            self.mode("normal")
+            before_restart()
+            return real_restart(*args, **kwargs)
+
+        app._restart = restart  # type: ignore[method-assign]
 
         def tap_when_ready() -> tuple[int, int, bool]:
-            if not app.controller.restart_used and "restart" in [b.name for b in app.controller.buttons]:
-                if not getattr(app, "_prepared", False):
-                    app._prepared = True  # type: ignore[attr-defined]
-                    self.mode("normal")
-                    before_restart()
+            if manual and not app.controller.restart_used and "restart" in [b.name for b in app.controller.buttons]:
                 device.down = not device.down
                 return (400, 400, device.down)
             device.down = False
@@ -668,27 +768,45 @@ class RunnerTest(Fixture):
         return app, device
 
     def starts(self) -> int:
-        return (Path(self.paths.app_dir) / "starts.log").read_text().count("start")
+        path = Path(self.paths.app_dir) / "starts.log"
+        return path.read_text().count("start") if path.exists() else 0
+
+    def each_restart(self):  # noqa: ANN201
+        """手动、自动重启各走一遍：启动前的重新检查是同一套。"""
+        for manual in (True, False):
+            with self.subTest(manual=manual):
+                (Path(self.paths.app_dir) / "starts.log").unlink(missing_ok=True)
+                yield manual
 
     def test_restart_checks_other_harness_again(self) -> None:
         proc = self.base / "proc"
         other = self.live()
-        app, device = self.crash_then_restart(lambda: write_proc(proc, other, "o5-harness-rs", 1, 100))
-        self.assertEqual(self.starts(), 1)
-        self.assertTrue(any("请先退出 O5 Harness" in c.all_text() for c in device.canvases))
-        os.kill(other, 0)  # 别人的 Harness 没被动
-        self.assertFalse(Path(self.paths.busy).exists())
+        for manual in self.each_restart():
+            app, device = self.crash_then_restart(lambda: write_proc(proc, other, "o5-harness-rs", 1, 100), manual)
+            self.assertEqual(self.starts(), 1)
+            self.assertTrue(any("请先退出 O5 Harness" in c.all_text() for c in device.canvases))
+            os.kill(other, 0)  # 别人的 Harness 没被动
+            self.assertFalse(Path(self.paths.busy).exists())
+            shutil.rmtree(proc / str(other))
 
     def test_restart_checks_busy_is_still_ours(self) -> None:
-        app, device = self.crash_then_restart(lambda: Path(self.paths.busy).write_text("77"))
-        self.assertEqual(self.starts(), 1)
-        self.assertTrue(any("设备正忙" in c.all_text() for c in device.canvases))
-        self.assertEqual(Path(self.paths.busy).read_text(), "77")
+        for manual in self.each_restart():
+            app, device = self.crash_then_restart(lambda: Path(self.paths.busy).write_text("77"), manual)
+            self.assertEqual(self.starts(), 1)
+            text = "".join(c.all_text() for c in device.canvases)
+            self.assertIn("摄像头或麦克风被占用", text)
+            self.assertIn("回到首页", text)  # 说明该怎么做
+            self.assertNotIn("设备正忙", text)
+            self.assertEqual(Path(self.paths.busy).read_text(), "77")
+            Path(self.paths.busy).unlink()
+            Path(self.paths.owner).unlink(missing_ok=True)
 
     def test_restart_checks_binding_and_config_again(self) -> None:
-        app, device = self.crash_then_restart(lambda: (self.base / "config.json").unlink())
-        self.assertEqual(self.starts(), 1)
-        self.assertTrue(any("还没有 NomaCook 语音配置" in c.all_text() for c in device.canvases))
+        for manual in self.each_restart():
+            (self.base / "config.json").write_text("{}")
+            app, device = self.crash_then_restart(lambda: (self.base / "config.json").unlink(), manual)
+            self.assertEqual(self.starts(), 1)
+            self.assertTrue(any("还没有 NomaCook 语音配置" in c.all_text() for c in device.canvases))
 
     def test_log_removed_on_exit(self) -> None:
         device = FakeDevice(frames=40)

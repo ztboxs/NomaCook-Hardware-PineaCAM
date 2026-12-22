@@ -55,6 +55,7 @@ TOUCH_TOOLS = {
     "pause": "pause_cooking",
     "resume": "resume_cooking",
     "confirm": "submit_step_confirmation",
+    "previous": "submit_step_correction",
 }
 
 
@@ -73,6 +74,8 @@ class ContextState:
     step_title: str
     status: str = ""
     used_by: str = ""
+    # 菜谱顺序里的上一步，做过才有。屏幕「上一步」的纠正目标。
+    previous_goal_id: str = ""
 
     @property
     def session_key(self) -> tuple[str, int]:
@@ -255,7 +258,18 @@ class BackendClient:
             if isinstance(guidance, dict)
             else "",
             status=str(snapshot.get("status") or ""),
+            previous_goal_id=self._previous_goal(graph),
         )
+
+    @staticmethod
+    def _previous_goal(graph: dict[str, Any]) -> str:
+        """goal_graph.nodes 按菜谱顺序排。Backend 只接受已经做到的步骤作为纠正目标。"""
+        before: dict[str, Any] = {}
+        for node in graph.get("nodes") or []:
+            if node.get("goal_id") == graph.get("focus_goal_id"):
+                return str(before.get("goal_id") or "") if before.get("state") in {"satisfied", "active"} else ""
+            before = node
+        return ""
 
     @staticmethod
     def _project(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -535,6 +549,12 @@ class BackendClient:
         同一代里的计时到点仍按冲突规则重新提交一次。
         """
         label = ACTIONS[TOUCH_TOOLS[button]][2]
+        values = {}
+        if button == "previous":
+            if not view.previous_goal_id:
+                text = "现在没有上一步可以回。"
+                raise BridgeError("CONTRACT_INVALID", text, 409, extra={"speech": text})
+            values["target_goal_id"] = view.previous_goal_id
         state = replace(view, context_ref=f"ctx-{uuid.uuid4()}", used_by="")
         with self._lock:
             # 核对和登记在同一把锁里：中间不会插进语音的新读取。
@@ -550,7 +570,7 @@ class BackendClient:
         deadline = time.monotonic() + self.config.timeout_seconds
         return self._act(
             TOUCH_TOOLS[button],
-            {"context_ref": state.context_ref},
+            {"context_ref": state.context_ref, **values},
             f"cam-{uuid.uuid4().hex}",
             f"touch-{uuid.uuid4().hex}",
             deadline,

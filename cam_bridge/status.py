@@ -17,6 +17,7 @@ from typing import Any, Callable
 from . import __version__
 from .backend import BackendClient, ContextState
 from .errors import BridgeError
+from .times import parse_time
 
 LOG = logging.getLogger("nomacook.cam_bridge")
 
@@ -44,15 +45,8 @@ def _iso(seconds: float) -> str:
 
 
 def _epoch(value: Any) -> float | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if moment.tzinfo is None:
-        return None
-    return moment.timestamp()
+    moment = parse_time(value)
+    return None if moment is None else moment.timestamp()
 
 
 @dataclass
@@ -240,11 +234,16 @@ class StatusMonitor:
                 "awaiting_confirmation": guidance.get("awaiting_confirmation") is True,
             },
             "timer": None,
-            "buttons": BUTTONS.get(state, []),
+            "buttons": ["previous"] * (state == "in_progress" and bool(view.state.previous_goal_id)) + BUTTONS.get(state, []),
             "view_ref": view.ref,
         }
         timer = snapshot.get("wait_timer")
-        if isinstance(timer, dict) and timer.get("status") in {"scheduled", "elapsed"}:
+        # 到点后才取消（或已换步）的计时，Backend 仍记 elapsed，只把 reminder_active 置 false：不再提醒。
+        if (
+            isinstance(timer, dict)
+            and timer.get("status") in {"scheduled", "elapsed"}
+            and timer.get("reminder_active") is not False
+        ):
             due = _epoch(timer.get("due_at"))
             elapsed = timer.get("status") == "elapsed"
             remaining = None

@@ -9,18 +9,19 @@ from __future__ import annotations
 import os
 import sys
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
 from . import preview
 from .bridge import BridgeLink
 from .controller import Controller
-from .harness import Busy, Harness, Notice, Paths, preflight
+from .harness import BUSY_NOTICE, Busy, Harness, Notice, Paths, preflight
 from .logs import LogFollower, remove_log
 from .home import Home
 from .owner import OwnerRecord, hold_lock, recover
-from .screens import draw
+from .screens import CARDS, Button, Page, draw
 
-FRAME = 0.5  # 没有变化时每 0.5 秒重画一次（计时每秒变）
+FRAME = 0.5  # 至少每 0.5 秒看一次界面内容变没变，变了才重画；倒计时和闪烁另按 next_change 准时看
 TICK = 0.03
 CAMERA_WAIT = 12.0
 NOTICE_SECONDS = 60.0
@@ -56,9 +57,12 @@ class App:
         self.pressed = False
         self.dirty = True
         self.next_frame = 0.0
+        self.drawn: Page | None = None  # 屏幕上现在是哪一页；内容没变就不画也不推
+        # 画好的那张：(除倒计时和闪烁以外的内容, 画布, 按钮)。只有它们变时，在这张上只重画那张卡。
+        self.still: tuple[Page, Any, list[Button]] | None = None
+        self.panes: tuple = ()  # 屏幕上的磨砂玻璃：推取景画面时把这几块模糊掉
         self.exit_requested = False
         self.unclean_shown = False  # 「后台还有语音程序没退出」的提示是否已经上过屏
-        self.shown_speaking = False  # 上一张上屏的画面是不是「在说」
         self.notice_until: float | None = None
         self.harness_started = False
         self.lock: int | None = None
@@ -74,6 +78,9 @@ class App:
 
     def _launch_harness(self) -> None:
         """启动 Harness 并等摄像头就绪。等的时候屏幕还没打开。"""
+        if self._should_exit():
+            self.request_exit()  # 重启前的检查要几秒，这期间可能已经要求退出：不再启动
+            return
         if self.device.is_open:
             self.device.close()
         self.follower = LogFollower(self.paths.log)
@@ -88,15 +95,33 @@ class App:
                 break
             if self.controller.voice.link in {"ready", "failed", "closed"}:
                 break
-            if self.harness.exited() is not None:
-                break
+            if self._check_harness() is not None:
+                break  # 立刻记下退出和有没有收干净：还没画过一帧就要退出时，收尾照样能提示
             self.sleep(0.1)
+        if self._should_exit() and self.controller.harness_clean:
+            self.request_exit()  # 等摄像头时就要求退出了：不开屏，直接收尾
+            return
         if not self._open_screen():
             self.request_exit()  # 屏幕打不开：照常收尾退出
         self.dirty = True
 
+    def _check_harness(self) -> int | None:
+        """看 Harness 退出没有。退出了就告诉 controller，并把没收干净的进程写进运行记录。"""
+        code = self.harness.exited()
+        if self.harness.changed:
+            self._record_harness()
+        if code is not None and self.controller.harness_exit is None:
+            self.controller.harness_exited(code, self.harness.clean)
+            # 记下没收干净的进程：本应用之后被强杀时，下次启动的恢复按记录核实。
+            self._record_harness()
+            self.dirty = True
+        return code
+
     def _open_screen(self) -> bool:
         """打开屏幕和触摸。失败（例如显示被别的程序占着）时记一行，不以未处理异常退出。"""
+        self.controller.picture = False  # 刚打开时底层是深色底
+        self.drawn = self.still = None
+        self.controller.buttons = []
         try:
             self.device.open()
             return True
@@ -124,12 +149,10 @@ class App:
                 continue
             voice.apply(event, now, wall)
             if event.kind in {"dl", "flush"}:
-                continue  # 语音块每秒几十行：整批处理完再和屏幕上显示的在说/在听比较
+                continue  # 语音块每秒几十行：不为它马上重画，「在说」的小签等下一次定时检查（最多半秒）
             if event.kind == "tool_done":
                 # 语音动作之后马上刷新屏幕上的步骤。
                 self.link.refresh()
-            self.dirty = True
-        if voice.speaking(now) != self.shown_speaking:
             self.dirty = True
 
     # 循环
@@ -138,14 +161,7 @@ class App:
         now = self.clock()
         controller = self.controller
         self._apply(self.follower.lines())
-        code = self.harness.exited()
-        if self.harness.changed:
-            self._record_harness()
-        if code is not None and controller.harness_exit is None:
-            controller.harness_exited(code, self.harness.clean)
-            # 记下没收干净的进程：本应用之后被强杀时，下次启动的恢复按记录核实。
-            self._record_harness()
-            self.dirty = True
+        self._check_harness()
         while not self.link.results.empty():
             op, result = self.link.results.get_nowait()
             controller.touch_result(op, result, now)
@@ -163,23 +179,59 @@ class App:
             return  # 要退出了：这一帧起不再画任何东西（照开源拍学机，点退出后 UI 立刻停）
         if self.preview.poll(now):
             # 新画面，或超过 1 秒没有新画面（退回深色底）。界面层不用跟着重画。
-            self.device.show_base(self.preview.frame)
+            self._show_picture()
         if self.dirty or now >= self.next_frame:
             self._draw(now)
+        if not self.dirty and controller.auto_restart_due(now) and not self._should_exit():
+            self._restart(auto=True)  # 「正在自动重启」已经上屏
+
+    def _show_picture(self) -> None:
+        """推取景画面。画面有没有真的上屏变了就重画界面：没有画面时要明说。"""
+        frame = self.preview.frame
+        picture = self.device.show_base(frame, panes=self.panes) is not False and frame is not None
+        if picture != self.controller.picture:
+            self.controller.picture = picture
+            self.dirty = True
+        if self.device.single:
+            self.drawn = self.still = None  # 画面在界面图里：到下一次定时连界面一起重画
 
     def _draw(self, now: float, exiting: bool = False) -> None:
-        canvas = self.device.canvas()
         page = self.controller.page(now)
-        self.controller.show(page, draw(canvas, page))
+        if page == self.drawn and not exiting:
+            self.controller.show(page, self.controller.buttons)  # 屏幕没变，点按仍按最新状态提交
+            self.dirty = False
+            self.next_frame = min(now + FRAME, self.controller.next_change(now))
+            return
+        still = replace(page, timer="", flash=False)
+        if self.still is not None and self.still[0] == still:
+            _, canvas, buttons = self.still
+            if page.screen in CARDS and not page.collapsed:
+                CARDS[page.screen](canvas, page)
+        else:
+            canvas = self.device.canvas()
+            if canvas.picture is not None:
+                self.controller.picture = canvas.picture  # 单层：以这一帧实际并进来没有为准
+                page = self.controller.page(now)
+                still = replace(page, timer="", flash=False)
+            buttons = draw(canvas, page)
+            self.still = still, canvas, buttons
         if not exiting and (self.controller.stop or self.exit_requested):
             return  # 画的途中收到退出信号：这一帧已失效，不上屏
         if self.device.show(canvas) is False:
-            return  # 界面层出错，设备已退回单层：下一帧马上重画
-        self.shown_speaking = self.controller.voice.speaking(now)
+            # 屏幕上还是原来那页：下一帧马上重画，画成之前只能收起和退出，不提交步骤。
+            self.drawn = self.still = None
+            self.controller.buttons = [b for b in self.controller.buttons or buttons if b.name in {"fold", "exit"}]
+            return
+        self.controller.show(page, buttons)
+        self.drawn = page
+        if canvas.panes != self.panes:
+            self.panes = canvas.panes
+            if self.preview.frame is not None and not self.device.single and not exiting:
+                self._show_picture()  # 玻璃的位置变了：马上按新位置模糊，不等下一张画面
         if not self.controller.harness_clean:
             self.unclean_shown = True
         self.dirty = False
-        self.next_frame = now + FRAME
+        self.next_frame = min(now + FRAME, self.controller.next_change(now))
 
     def _tap(self, x: int, y: int, now: float) -> None:
         action = self.controller.tap(x, y, now)
@@ -191,8 +243,11 @@ class App:
         elif action[0] == "restart":
             self._restart()
 
-    def _restart(self) -> None:
-        """重启前和第一次打开一样重新检查：别的 Harness、绑定、配置，以及 busy 仍是自己的。"""
+    def _restart(self, auto: bool = False) -> None:
+        """重启前和第一次打开一样重新检查：别的 Harness、绑定、配置，以及 busy 仍是自己的。
+
+        auto：Harness 意外退出后的那一次自动重启，检查和手动的完全一样，只是分开计数。
+        """
         if not self.harness.stop():
             self._record_harness()
             self.controller.harness_exited(self.controller.harness_exit or 0, False)
@@ -201,14 +256,14 @@ class App:
         try:
             preflight(self.paths)
             if not self.busy.owned():
-                raise Notice("设备正忙", "另一个应用正在使用摄像头或麦克风，请先退出它。")
+                raise Notice(*BUSY_NOTICE)
         except Notice as notice:
             # 不启动，显示原因后退出；别人的进程和标记不动。
             self.controller.notice = (notice.title, notice.detail)
             self.notice_until = self.clock() + NOTICE_SECONDS
             self.dirty = True
             return
-        self.controller.harness_restarted()
+        self.controller.harness_restarted(auto)
         self._launch_harness()
 
     def run(self) -> None:
@@ -232,7 +287,8 @@ class App:
                     self._notice(notice)
                 return
             self._launch_harness()
-            self.link.start()
+            if not self.exit_requested:  # 屏幕打不开或已收到退出信号：直接收尾
+                self.link.start()
             while not self._should_exit() and not self.controller.stop:
                 self.frame()
                 if self.notice_until is not None and self.clock() >= self.notice_until:

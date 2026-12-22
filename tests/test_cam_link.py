@@ -5,10 +5,12 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cam_bridge.config import Config
 from cam_bridge.server import build_server
+from tests.fake_backend import go_time
 from tests.test_bridge import BridgeCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "cam_app"))
@@ -90,8 +92,71 @@ class LinkTest(BridgeCase):
         self.wait(lambda: "没有提交" in self.frame()[1])
         self.assertEqual(self.backend.session.step, 1)
 
-    def test_timer_elapsed_shows_time_up(self) -> None:
+    def start_timer(self, seconds: float, microsecond: int | None = None) -> None:
+        """样例里的到点时间是固定的过去时间，这里改成从现在算起。microsecond 指定秒的小数部分。"""
         self.call("set_wait_timer", context_ref=self.ref(), duration_seconds=10)
+        due = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        if microsecond is not None:
+            due = due.replace(microsecond=microsecond) + timedelta(seconds=1)
+        self.backend.session.timer["due_at"] = go_time(due)
+        self.backend.session.control += 1
+
+    def test_one_digit_fraction_counts_down_to_time_up(self) -> None:
+        # 到点时间以 .1Z 结尾：照样有倒计时，照样本机到点。
+        self.start_timer(1.0, microsecond=100_000)
+        self.assertTrue(self.backend.session.timer["due_at"].endswith(".1Z"))
+        self.wait(lambda: self.frame()[0] == "timer")
+        self.wait(lambda: self.frame()[0] == "timeup")
+        self.assertEqual(self.backend.session.timer["status"], "scheduled")
+
+    def test_time_up_right_after_first_failed_refresh(self) -> None:
+        # 读快照返回 503、动作接口仍可用：到点后点原来的按钮，一笔动作都不发。
+        self.start_timer(1.5)
+        self.wait(lambda: self.frame()[0] == "timer")
+        self.backend.snapshot_status = 503
+        self.wait(lambda: self.link.snapshot()[0]["backend_reachable"] is False)
+        self.wait(lambda: self.frame()[0] == "timeup")
+        self.assertLess(self.link.snapshot()[0]["refresh_age_seconds"], 5)  # 还在断网页的宽限期内
+        self.assertIn("还没同步", self.frame()[1])
+        self.assertEqual([b.name for b in self.controller.buttons], ["exit"])
+        self.backend.snapshot_status = 200
+        self.wait(lambda: self.frame()[0] == "timeup" and len(self.controller.buttons) == 3)
+        # 普通「时间到」在屏上时再失败一次：第一个轮询周期里点原来的「这一步好了」。
+        (old,) = [b for b in self.controller.buttons if b.name == "confirm"]
+        self.backend.snapshot_status = 503
+        self.wait(lambda: self.link.snapshot()[0]["backend_reachable"] is False)
+        self.controller.update_status(*self.link.snapshot())
+        self.assertIsNone(self.controller.tap(old.x + 10, old.y + 10, time.monotonic()))
+        self.assertEqual([b for b in self.backend.posts if b["action"] == "confirm_stage"], [])
+        self.assertEqual(self.backend.session.step, 0)
+
+    def test_time_up_while_backend_is_down(self) -> None:
+        # 倒计时中断网，跨过到点：先是断网页，到点后提醒时间到，写明没同步，不能提交。
+        self.start_timer(7.5)
+        self.wait(lambda: self.frame()[0] == "timer")
+        self.backend.close()
+        self.wait(lambda: self.frame()[0] == "offline", timeout=8)
+        self.wait(lambda: self.frame()[0] == "timeup", timeout=8)
+        self.assertIn("网络断了", self.frame()[1])
+        self.assertIn("还没同步", self.frame()[1])
+        self.assertEqual([b.name for b in self.controller.buttons], ["exit"])
+        self.assertEqual(self.backend.session.step, 0)
+
+    def test_countdown_reaches_zero_before_backend_marks_it(self) -> None:
+        # Backend 还没标到点：屏幕自己倒数到零就提醒，但不提交任何动作，步骤不动。
+        self.start_timer(1.5)
+        self.wait(lambda: self.frame()[0] == "timer")
+        self.wait(lambda: self.frame()[0] == "timeup")
+        self.assertEqual(self.backend.session.timer["status"], "scheduled")
+        self.assertEqual(self.backend.session.step, 0)
+        self.assertEqual([b for b in self.backend.posts if b["action"] == "confirm_stage"], [])
+        # 计时取消：离开时间到屏，还在同一步。
+        self.backend.session.cancel_timer()
+        self.wait(lambda: self.frame()[0] == "main")
+        self.assertEqual(self.backend.session.step, 0)
+
+    def test_timer_elapsed_shows_time_up(self) -> None:
+        self.start_timer(600)
         self.wait(lambda: self.frame()[0] == "timer")
         self.backend.session.elapse_timer()
         self.wait(lambda: self.frame()[0] == "timeup")
