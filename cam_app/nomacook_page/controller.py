@@ -91,7 +91,8 @@ class Controller:
     def update_status(self, status: dict[str, Any] | None, fetched_at: float, failed_since: float | None) -> None:
         self.status, self.fetched_at, self.bridge_failed_since = status, fetched_at, failed_since
         session = self._session()
-        if session is not None or (status or {}).get("backend_reachable") is True:
+        # 没有会话时看 Bridge 成功读过没有：读过就是会话已经结束；还没读过（刚重启）就先留着旧的。
+        if session is not None or (status or {}).get("refresh_age_seconds") is not None:
             self._known, self._known_at = session, fetched_at
         step = (session.get("step") or {}) if session else {}
         key = None if session is None else (session.get("dish_id"), step.get("index"), step.get("title"))
@@ -151,15 +152,18 @@ class Controller:
         session = self.status.get("session") if self.status else None
         return session if isinstance(session, dict) else None
 
-    def _offline(self, now: float) -> tuple[str, str] | None:
-        if self.bridge_failed_since is not None and now - self.bridge_failed_since >= BRIDGE_GRACE:
+    def _offline(self, now: float, wait: bool = True) -> tuple[str, str] | None:
+        """断网的标题和说明。wait：等过宽限期才算，免得一次失败就闪断网页；到点时不等，一失败就算。"""
+        if self.bridge_failed_since is not None and (not wait or now - self.bridge_failed_since >= BRIDGE_GRACE):
             return "屏幕连不上 NomaCook", "语音还能用，也可以在手机上继续。正在重新连接 Bridge。"
         if self.status is None and now - self.started >= BRIDGE_GRACE * 2:
             return "屏幕连不上 NomaCook", "请确认 NomaCook Bridge 服务已经启动。"
         status = self.status or {}
         age = status.get("refresh_age_seconds")
-        if status.get("backend_reachable") is False and (age is None or age >= BACKEND_GRACE):
+        if status.get("backend_reachable") is False and (not wait or age is None or age >= BACKEND_GRACE):
             return "网络断了", ""
+        if not wait and status.get("backend_reachable") is None:
+            return "正在重新连接", "NomaCook Bridge 刚启动，正在读取最新步骤。也可以在手机上继续。"
         if self.voice.ever_ready and self.voice.link in {"connecting", "reconnecting"}:
             return "网络断了", "先关小火。语音连接恢复后会回到这一步，\n也可以在手机上继续。"
         return None
@@ -242,9 +246,10 @@ class Controller:
         if base.subtitle and self._stale_subtitle(now):
             base.subtitle, base.subtitle_alpha = "", 0.0  # 上一步的话，不留在新步骤上
         base.speaking = self.voice.speaking(now)
-        offline = self._offline(now)
+        time_up = self._time_up(now)
+        offline = self._offline(now, wait=not time_up)
         if offline is not None:
-            if self._time_up(now):
+            if time_up:
                 detail = (offline[1] or OFFLINE_TEXT).replace("\n", "") + "恢复后再确认这一步。"
                 page = self._blocked_timeup(offline[0], detail, [])
                 page.exit_armed = armed
@@ -363,6 +368,8 @@ class Controller:
                 return ("restart",)
             if self.pending:
                 return None
+            if self._time_up(now) and not self._online():
+                return None  # 到点了但状态没同步：屏上还没重画的旧按钮也不提交
             session = self.shown
             view_ref = session.get("view_ref") if session else None
             if not isinstance(view_ref, str) or button.name not in (session or {}).get("buttons", []):

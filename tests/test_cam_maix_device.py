@@ -223,6 +223,17 @@ class MaixDeviceTest(unittest.TestCase):
                     self.assertIs(device.show_base(FRAME), shown)
         self.assertEqual(self.err.getvalue().count("底层画面推不上去"), 1)
 
+    def test_base_show_integer_code(self) -> None:
+        # err.Err 的编号固定，ERR_NONE 是 0、其余都不是 0：绑定要是直接返回整数，非零就是失败。
+        from contextlib import redirect_stderr
+
+        device = self.device()
+        with redirect_stderr(self.err):
+            for value, shown in ((0, True), (-1, False), (13, False), (True, True), (None, True)):
+                with self.subTest(value=value):
+                    RESULT[:] = [value]
+                    self.assertIs(device.show_base(FRAME), shown)
+
     def test_base_layer_failure_does_not_stop_the_page(self) -> None:
         from contextlib import redirect_stderr
 

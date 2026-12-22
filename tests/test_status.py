@@ -134,9 +134,14 @@ class StatusContentTest(StatusCase):
             self.now = DUE + 1
             self.assertEqual(self.monitor.status()["session"]["timer"]["remaining_seconds"], 0, text)
 
+    def test_zone_minutes_up_to_59_are_accepted(self) -> None:
+        for text in ("2026-01-01T05:45:00+05:45", "2026-01-01T00:59:00+00:59", "2025-12-31T20:30:00-03:30"):
+            self.assertEqual(_epoch(text), DUE, text)
+
     def test_bad_or_zoneless_time_is_refused(self) -> None:
         for text in (None, 5, "", "Z", "2026-01-01", "2026-01-01T00:00:00", "2026-01-01T00:00:00.1",
-                     "2026-01-01T00:00:00.Z", "2026-13-01T00:00:00Z", "2026-01-01T00:00:00.1ZZ", "2026-01-01T00:00:00Z\n"):
+                     "2026-01-01T00:00:00.Z", "2026-13-01T00:00:00Z", "2026-01-01T00:00:00.1ZZ", "2026-01-01T00:00:00Z\n",
+                     "2026-01-01T00:00:00+00:60", "2026-01-01T00:00:00+01:99", "2026-01-01T00:00:00-08:60"):
             with self.subTest(text=text):
                 self.assertIsNone(_epoch(text))
 

@@ -250,8 +250,8 @@ class MaixDevice:
         img = self._image(frame) if frame is not None else None
         try:
             shown = self.screen.show(img if img is not None else self._solid_image(color), fit=self.image.Fit.FIT_COVER)
-            # MaixPy 的 show 返回 err.Err，出错时可能不抛异常。
-            code = getattr(shown, "name", "ERR_NONE")
+            # MaixPy 的 show 返回 err.Err，出错时可能不抛异常。ERR_NONE 固定是 0，直接返回整数时非零就是失败。
+            code = getattr(shown, "name", f"code {shown}" if type(shown) is int and shown else "ERR_NONE")
             if code != "ERR_NONE":
                 raise RuntimeError(code)
         except Exception as exc:

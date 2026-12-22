@@ -109,6 +109,27 @@ class LinkTest(BridgeCase):
         self.wait(lambda: self.frame()[0] == "timeup")
         self.assertEqual(self.backend.session.timer["status"], "scheduled")
 
+    def test_time_up_right_after_first_failed_refresh(self) -> None:
+        # 读快照返回 503、动作接口仍可用：到点后点原来的按钮，一笔动作都不发。
+        self.start_timer(1.5)
+        self.wait(lambda: self.frame()[0] == "timer")
+        self.backend.snapshot_status = 503
+        self.wait(lambda: self.link.snapshot()[0]["backend_reachable"] is False)
+        self.wait(lambda: self.frame()[0] == "timeup")
+        self.assertLess(self.link.snapshot()[0]["refresh_age_seconds"], 5)  # 还在断网页的宽限期内
+        self.assertIn("还没同步", self.frame()[1])
+        self.assertEqual([b.name for b in self.controller.buttons], ["exit"])
+        self.backend.snapshot_status = 200
+        self.wait(lambda: self.frame()[0] == "timeup" and len(self.controller.buttons) == 3)
+        # 普通「时间到」在屏上时再失败一次：第一个轮询周期里点原来的「这一步好了」。
+        (old,) = [b for b in self.controller.buttons if b.name == "confirm"]
+        self.backend.snapshot_status = 503
+        self.wait(lambda: self.link.snapshot()[0]["backend_reachable"] is False)
+        self.controller.update_status(*self.link.snapshot())
+        self.assertIsNone(self.controller.tap(old.x + 10, old.y + 10, time.monotonic()))
+        self.assertEqual([b for b in self.backend.posts if b["action"] == "confirm_stage"], [])
+        self.assertEqual(self.backend.session.step, 0)
+
     def test_time_up_while_backend_is_down(self) -> None:
         # 倒计时中断网，跨过到点：先是断网页，到点后提醒时间到，写明没同步，不能提交。
         self.start_timer(7.5)

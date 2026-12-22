@@ -198,6 +198,86 @@ class ScreenChoiceTest(unittest.TestCase):
                 self.assertIsNone(c.tap(580, 40, NOW + 600))
                 self.assertIn("再点一次", render(c, NOW + 600)[1].all_text())
 
+    def test_time_up_blocks_submit_from_first_failure(self) -> None:
+        # 到点时已经收到失败信号：不等断网页的 3 秒、5 秒，马上写明没同步、不给提交按钮。
+        def backend(c: Controller, left: int) -> None:
+            c.update_status(self.down(left, age=2), NOW + 9, None)
+
+        def bridge(c: Controller, left: int) -> None:
+            c.update_status(c.status, NOW, NOW + 9)
+
+        for heading, fail in (("网络断了", backend), ("屏幕连不上 NomaCook", bridge)):
+            with self.subTest(fail.__name__):
+                c = self.counting(10)
+                fail(c, 1)
+                c.collapsed = False
+                screen, _, before = render(c, NOW + 9.5)
+                self.assertEqual((screen, [b.name for b in before]), ("timer", ["fold", "exit", "pause", "confirm"]))  # 没到点：照旧防抖
+                spots = [(b.x + b.w // 2, b.y + b.h // 2) for b in before if b.name in {"pause", "confirm"}]
+                # 到点了、还没重画：屏上仍是计时屏的按钮，点了也不提交。
+                self.assertEqual([c.tap(x, y, NOW + 10) for x, y in spots], [None, None])
+                screen, canvas, buttons = render(c, NOW + 10)
+                self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit"]))
+                self.assertIn(heading, canvas.all_text())
+                self.assertIn("还没同步", canvas.all_text())
+                self.assertEqual([c.tap(x, y, NOW + 10) for x, y in spots], [None, None])
+                self.assertFalse(c.pending)
+                # 刷新成功：按最新状态恢复。
+                c.update_status(status(timer={**TIMER, "elapsed": True}), NOW + 11, None)
+                screen, canvas, buttons = render(c, NOW + 11)
+                self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit", "pause", "confirm"]))
+                self.assertNotIn("还没同步", canvas.all_text())
+                self.assertEqual(c.tap(*spots[1], NOW + 11)[:2], ("touch", "confirm"))
+
+    def test_first_failure_while_time_up_is_on_screen(self) -> None:
+        # 普通「时间到」已经在屏上，这时才收到失败：重画之前点原来的按钮也不提交。
+        c = make(status(timer={**TIMER, "elapsed": True}))
+        spots = [(b.x + b.w // 2, b.y + b.h // 2) for b in render(c)[2] if b.name != "exit"]
+        self.assertEqual(len(spots), 2)
+        c.update_status(self.down(0, age=2), NOW + 1, None)
+        self.assertEqual([c.tap(x, y, NOW + 1) for x, y in spots], [None, None])
+        self.assertEqual([b.name for b in render(c, NOW + 1)[2]], ["exit"])
+
+    def test_grace_period_without_time_up_is_unchanged(self) -> None:
+        # 没到点时一次失败不闪断网页，按钮照常。
+        for timer in (None, {**TIMER, "remaining_seconds": 60}):
+            for value, failed in ((self.down(60, age=4.9), None), (status(), NOW - 2.9)):
+                with self.subTest(timer=timer, failed=failed):
+                    c = make({**value, "session": status(timer=timer)["session"]})
+                    c.update_status(c.status, NOW, failed)
+                    screen, _, buttons = render(c)
+                    self.assertEqual(screen, "timer" if timer else "main")
+                    (button,) = [b for b in buttons if b.name == "confirm"]
+                    self.assertEqual(c.tap(button.x + 10, button.y + 10, NOW)[:2], ("touch", "confirm"))
+
+    def test_restarted_bridge_before_first_read_keeps_time_up(self) -> None:
+        # Bridge 刚重启、第一次拉取还没完成：没有会话不等于会话结束，到点照样提醒。
+        c = self.counting(10)
+        blank = {**STATUS, "active": False, "session": None, "backend_reachable": None, "refresh_age_seconds": None}
+        c.update_status(blank, NOW + 9, None)
+        screen, canvas, buttons = render(c, NOW + 10)
+        self.assertEqual((screen, [b.name for b in buttons]), ("timeup", ["exit"]))
+        self.assertIn("还没同步", canvas.all_text())
+        self.assertNotIn("网络断了", canvas.all_text())
+        # 第一次就读到会话已经没有了：不再提醒。
+        c.update_status({**blank, "backend_reachable": True, "refresh_age_seconds": 0.1}, NOW + 11, None)
+        self.assertEqual(render(c, NOW + 11)[0], "idle")
+
+    def test_session_known_to_be_over_clears_old_timer(self) -> None:
+        # 页面失联期间 Bridge 读到会话结束，下一次刷新又失败：Bridge 成功读过、没有会话，就是结束了。
+        ended = {"state": "stopped", "stage_count": 5, "ended_at": "2026-01-01T00:00:00Z"}
+        for record in (ended, None):  # None：Bridge 重启过，没有结束记录
+            with self.subTest(ended=record is not None):
+                c = self.counting(10)
+                c.update_status(c.status, NOW, NOW + 1)
+                self.assertEqual(render(c, NOW + 10)[0], "timeup")
+                gone = {**STATUS, "active": False, "session": None, "ended": record, "backend_reachable": False}
+                c.update_status({**gone, "refresh_age_seconds": 2}, NOW + 12, None)
+                self.assertEqual(render(c, NOW + 12)[0], "done" if record else "idle")
+                c.update_status({**gone, "refresh_age_seconds": 30}, NOW + 40, None)
+                self.assertEqual(render(c, NOW + 40)[0], "offline")
+                self.assertEqual(c.tap(580, 40, NOW + 40), ("exit",))  # 不在做菜了：点一次就退出
+
     def test_offline_time_up_follows_newest_snapshot_after_recovery(self) -> None:
         same = {**TIMER, "remaining_seconds": 0}
         cases = {
