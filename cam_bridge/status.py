@@ -117,8 +117,6 @@ class StatusMonitor:
         self._ended: dict[str, Any] | None = None
         self._reachable: bool | None = None
         self._last_ok: float | None = None
-        # 最近一次拉取（不论成败）开始时的读取序号。
-        self._read = 0
 
     # 线程
 
@@ -164,16 +162,17 @@ class StatusMonitor:
                 # 先校验快照，坏快照按拉取失败处理，不更新成功时间。
                 state = self.client.state_of(found[1], found[0])
         except BridgeError as exc:
-            self._failed(exc.code, seq)
+            self._failed(exc.code)
             return
         except Exception as exc:
-            self._failed(type(exc).__name__, seq)
+            self._failed(type(exc).__name__)
             return
+        self.client.record(seq, state, found[1] if found is not None else None)
         now = self.clock()
         with self._lock:
             if self._reachable is not True:
                 LOG.info("status backend reachable")
-            self._reachable, self._last_ok, self._read = True, now, seq
+            self._reachable, self._last_ok = True, now
             if found is None:
                 self._view = None
                 if ended is not None:
@@ -197,9 +196,8 @@ class StatusMonitor:
             LOG.warning("status final snapshot unavailable: %s", type(exc).__name__)
             return {**self._summary(last), "state": "ended"}
 
-    def _failed(self, reason: str, seq: int = 0) -> None:
+    def _failed(self, reason: str) -> None:
         with self._lock:
-            self._read = max(self._read, seq)
             if self._reachable is not False:
                 LOG.warning("status backend unreachable: %s", reason)
             self._reachable = False
@@ -226,11 +224,6 @@ class StatusMonitor:
         with self._lock:
             view = self._views.get(ref) if isinstance(ref, str) else None
             return view.state if view is not None and self._view is not None else None
-
-    def latest(self) -> tuple[View | None, bool, int]:
-        """最近一次有效的状态、最近一次拉取成功没有、那次拉取的读取序号。"""
-        with self._lock:
-            return self._view, self._reachable is True, self._read
 
     # 输出
 

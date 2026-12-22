@@ -93,6 +93,15 @@ class ContextState:
         )
 
 
+@dataclass(frozen=True)
+class Known:
+    """最后一次成功拿到的状态，读取和动作的返回都算；读取失败不影响它。state 为空表示没有会话。"""
+
+    seq: int = 0
+    state: ContextState | None = None
+    snapshot: dict[str, Any] = field(default_factory=dict)
+
+
 @dataclass
 class UnknownAction:
     state: ContextState
@@ -132,6 +141,7 @@ class BackendClient:
         self._latest_key: tuple[str, int] | None = None
         self._latest_seq = 0
         self._seq = 0
+        self._known = Known()
         self._unknown_action: UnknownAction | None = None
         self._flights: dict[str, Flight] = {}
         self._observation_lock = threading.Lock()
@@ -395,6 +405,20 @@ class BackendClient:
         with self._lock:
             self._note(state.session_key, seq)
 
+    def record(self, seq: int, state: ContextState | None, snapshot: dict[str, Any] | None) -> None:
+        """登记一次成功拿到的状态。同一会话的控制版本只增不减，按它排先后；其余按开始读取的先后。"""
+        with self._lock:
+            old = self._known
+            order, latest = (seq,), (old.seq,)
+            if state is not None and old.state is not None and state.session_id == old.state.session_id:
+                order, latest = (state.control_revision, seq), (old.state.control_revision, old.seq)
+            if order >= latest:
+                self._known = Known(seq, state, snapshot or {})
+
+    def known(self) -> Known:
+        with self._lock:
+            return self._known
+
     def _note(self, key: tuple[str, int], seq: int) -> bool:
         """登记读到的 (会话, 代数)。比已知的旧（同会话代数更小，或换会话但读得更早）时返回 False。调用方持锁。"""
         latest = self._latest_key
@@ -471,6 +495,7 @@ class BackendClient:
         with self._lock:
             unknown = self._unknown_action
         if found is None:
+            self.record(seq, None, None)
             with self._lock:
                 # 比已知的读数旧（读完前别的线程已读到新会话）就不清，免得清掉更新的引用。
                 if self._note(NO_SESSION, seq):
@@ -481,6 +506,7 @@ class BackendClient:
         else:
             session_id, snapshot = found
             state = self._state(snapshot, session_id)
+            self.record(seq, state, snapshot)
             context = self._project(snapshot)
             result = {
                 "ok": True,
@@ -790,6 +816,7 @@ class BackendClient:
         try:
             snapshot = result["session_snapshot"]
             new_state = self._state(snapshot, state.session_id)
+            self.record(seq or 0, new_state, snapshot)
             context = self._project(snapshot)
             speech = message
             if action in {"confirm_stage", "correct_stage"}:

@@ -18,8 +18,10 @@ from tests.fake_backend import STEPS, Session, go_time
 from tests.test_bridge import MAX_CHARS, ROOT, BridgeCase, size
 from tests.test_status import DUE, StatusCase
 
-SILENT = {"cancelled", "already_handled", "waiting"}
-DONE_WORDS = ("已完成", "完成了", "已确认", "下一步")
+ONLINE = "时间到了，看看这一步好了没有。好了就跟我说。"
+OFFLINE = "时间到了，请去看一下。"
+# Backend 4cef12e 自带菜谱的原文（docs/catalog/bundled-recipes-73f6e8c.json）。
+CLAIMS_DONE = "菜已装盘，热源关闭已由你明确确认。 请检查后明确告诉我“这一步完成了”；未完成或不确定请直接说明。"
 
 
 def iso(seconds: float) -> str:
@@ -33,7 +35,7 @@ class WaitCase(StatusCase):
         super().setUp()
         self.events: list[tuple[float, object]] = []
         self.polled = 0.0
-        self.offline = False
+        self.polling = True
 
     def make_service(self, timeout: float = 2.0) -> BridgeService:
         client = BackendClient(Config(self.backend.url, self.token, timeout_seconds=timeout))
@@ -45,7 +47,7 @@ class WaitCase(StatusCase):
         self.now += seconds
         while self.events and self.events[0][0] <= self.now:
             self.events.pop(0)[1]()
-        if self.now - self.polled >= 2:
+        if self.polling and self.now - self.polled >= 2:
             self.polled = self.now
             self.monitor.refresh()
 
@@ -63,6 +65,25 @@ class WaitCase(StatusCase):
     def cut_network(self) -> None:
         self.backend.snapshot_status = 503
 
+    def restore_network(self) -> None:
+        self.backend.snapshot_status = 200
+
+    def fresh(self) -> Session:
+        """换一个新会话，时钟回到到点前 90 秒。"""
+        self.backend.session, self.now, self.events, self.polling = Session(), DUE - 90, [], True
+        self.restore_network()
+        return self.backend.session
+
+    def change_unseen(self, change) -> None:  # noqa: ANN001
+        """到点前 1 秒手机上改了状态，后台拉取还没赶上。"""
+        self.at(1.5, lambda: setattr(self, "polling", False))
+        self.at(1, change)
+
+    def assert_reminded(self, result: dict, at: float, speech: str) -> None:
+        self.assertEqual((result["status"], result.get("speech")), ("elapsed", speech))
+        self.assertGreaterEqual(self.now, at - 0.001)
+        self.assertLess(self.now, at + 0.1)
+
     def assert_silent(self, result: dict, status: str) -> None:
         self.assertEqual(result["status"], status)
         self.assertNotIn("speech", result)
@@ -70,31 +91,66 @@ class WaitCase(StatusCase):
 
 
 class TimerWaitTest(WaitCase):
-    def test_returns_at_due_with_prompt_and_submits_nothing(self) -> None:
+    def test_returns_at_due_and_submits_nothing(self) -> None:
         self.set_timer()
         posts, step = len(self.backend.posts), self.backend.session.step
         result = self.wait()
-        self.assertEqual(result["status"], "elapsed")
-        self.assertEqual(result["speech"], "时间到了。准备好后告诉我。")
-        # 不早于到点，也不晚过 1 秒；这时 Backend 还没扫到，计时仍是 scheduled。
-        self.assertGreaterEqual(self.now, DUE - 0.001)
-        self.assertLess(self.now, DUE + 1)
+        # 这时 Backend 还没扫到，计时仍是 scheduled。
+        self.assert_reminded(result, DUE, ONLINE)
         self.assertEqual(self.backend.session.timer["status"], "scheduled")
         self.assertEqual((len(self.backend.posts), self.backend.session.step), (posts, step))
 
-    def test_default_speech_without_prompt_never_claims_done(self) -> None:
+    def test_speech_never_repeats_the_recipe_prompt(self) -> None:
+        for online in (True, False):
+            with self.subTest(online=online):
+                session = self.fresh()
+                original = session.snapshot
+
+                def snapshot(original=original) -> dict:  # noqa: ANN001
+                    value = original()
+                    value["guidance"]["completion_prompt"] = CLAIMS_DONE
+                    return value
+
+                session.snapshot = snapshot
+                self.set_timer()
+                if not online:
+                    self.at(20, self.cut_network)
+                result = self.wait()
+                self.assertEqual(result["speech"], ONLINE if online else OFFLINE)
+                self.assertNotIn("装盘", json.dumps(result, ensure_ascii=False))
+                self.assertIn("不要补充", result["message"])
+
+    def test_change_just_before_due_is_checked_at_due(self) -> None:
+        def step() -> None:
+            self.backend.session.cancel_timer()
+            self.backend.session.phone_confirm()
+
+        def replace() -> None:
+            self.backend.session = Session()
+
+        changes = {
+            "cancel": lambda: self.backend.session.cancel_timer(),
+            "step": step,
+            "finish": lambda: self.backend.session._finish({}),
+            "replace": replace,
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                self.fresh()
+                self.set_timer()
+                self.change_unseen(change)
+                self.assert_silent(self.wait(), "cancelled")
+
+    def test_extension_just_before_due_keeps_waiting(self) -> None:
         self.set_timer()
-        original = self.backend.session.snapshot
 
-        def snapshot() -> dict:
-            value = original()
-            value["guidance"]["completion_prompt"] = ""
-            return value
+        def extend() -> None:
+            self.backend.session.timer.update(due_at=iso(DUE + 60), timer_revision=2)
+            self.backend.session.control += 1
 
-        self.backend.session.snapshot = snapshot
-        speech = self.wait()["speech"]
-        self.assertEqual(speech, "时间到了，看看这一步好了没有。好了就跟我说。")
-        self.assertFalse([word for word in DONE_WORDS if word in speech])
+        self.change_unseen(extend)
+        self.at(-10, lambda: setattr(self, "polling", True))
+        self.assert_reminded(self.wait(), DUE + 60, ONLINE)
 
     def test_cancelled_before_due(self) -> None:
         self.set_timer()
@@ -162,18 +218,90 @@ class TimerWaitTest(WaitCase):
     def test_offline_across_due_still_reminds_without_step_words(self) -> None:
         self.set_timer()
         self.at(20, self.cut_network)
-        result = self.wait()
-        self.assertEqual(result["status"], "elapsed")
-        self.assertLess(abs(self.now - DUE), 1)
-        self.assertEqual(result["speech"], "时间到了，请去看一下。")
+        self.assert_reminded(self.wait(), DUE, OFFLINE)
 
-    def test_offline_right_after_setting_waits_for_an_answer(self) -> None:
-        # 设完计时马上断网：手里还是没有计时的旧状态，不能当成已取消。
+    def test_offline_right_after_setting_still_reminds_on_time(self) -> None:
+        # 后台上一次读到的还没有计时；设置成功后马上断网，到点后 15 秒才恢复。
         self.monitor.refresh()
         self.set_timer()
         self.cut_network()
-        self.at(30, lambda: setattr(self.backend, "snapshot_status", 200))
+        self.at(-15, self.restore_network)
+        self.assert_reminded(self.wait(), DUE, OFFLINE)
+
+    def test_offline_after_resetting_does_not_mistake_the_old_timer(self) -> None:
+        # 旧计时提醒过；重设后只有语音读到了新计时，随即断网。
+        self.set_timer()
         self.assertEqual(self.wait()["status"], "elapsed")
+        self.backend.session.elapse_timer()
+        self.monitor.refresh()
+        self.backend.session.next_due = iso(DUE + 60)
+        self.set_timer()
+        self.call("get_cooking_context")
+        self.cut_network()
+        self.at(-75, self.restore_network)
+        self.assert_reminded(self.wait(), DUE + 60, OFFLINE)
+
+    def test_late_old_read_does_not_hide_the_new_timer(self) -> None:
+        # 后台在设计时之前就开始读，设置成功之后才读完：不能盖掉设置返回的新状态。
+        original = self.service.client.read_session
+
+        def slow(deadline: float):  # noqa: ANN202
+            found = original(deadline)
+            self.service.client.read_session = original
+            self.set_timer()
+            self.cut_network()
+            return found
+
+        self.service.client.read_session = slow
+        self.monitor.refresh()
+        self.assert_reminded(self.wait(), DUE, OFFLINE)
+
+    def phone_timer(self) -> None:
+        """手机上设的计时，Bridge 还没读到。"""
+        self.backend.session.timer = {
+            "status": "scheduled", "step_ref": STEPS[0], "due_at": iso(DUE), "timer_id": "a", "timer_revision": 1,
+        }
+
+    def test_timer_seen_only_by_the_model_read_survives_going_offline(self) -> None:
+        self.monitor.refresh()
+        self.phone_timer()
+        self.assertIn("next_step", self.call("get_cooking_context"))
+        self.cut_network()
+        self.assert_reminded(self.wait(), DUE, OFFLINE)
+
+    def test_later_state_wins_over_a_read_that_arrives_late(self) -> None:
+        # 后台读得晚、但读到的是设计时之前的内容：控制版本小，不能盖掉。换了会话就不比版本。
+        client = self.service.client
+        old = client.read_session(time.monotonic() + 2)
+        self.set_timer()
+        client.record(client.next_read(), client.state_of(old[1], old[0]), old[1])
+        self.assertIsNotNone(client.known().snapshot["wait_timer"])
+        self.fresh()
+        new = client.read_session(time.monotonic() + 2)
+        client.record(client.next_read(), client.state_of(new[1], new[0]), new[1])
+        self.assertEqual(client.known().state.session_id, self.backend.session.id)
+
+    def test_one_place_while_nothing_is_read_yet(self) -> None:
+        self.phone_timer()
+        self.cut_network()
+        self.at(60, lambda: setattr(self, "polling", False))
+        seen: list[dict] = []
+
+        def ask() -> None:
+            self.restore_network()
+            seen.extend([self.call("get_cooking_context"), self.call("wait_for_timer")])
+
+        self.at(50, ask)
+        self.assert_reminded(self.wait(), DUE, ONLINE)
+        self.assertNotIn("next_step", seen[0])
+        self.assert_silent(seen[1], "already_handled")
+
+    def test_offline_without_any_known_timer_waits_for_an_answer(self) -> None:
+        # Bridge 刚启动就断网：不知道有没有计时，不能当成已取消。
+        self.phone_timer()
+        self.cut_network()
+        self.at(30, self.restore_network)
+        self.assert_reminded(self.wait(), DUE, ONLINE)
 
     def test_state_from_before_the_call_is_not_trusted(self) -> None:
         # 上一个计时已经提醒过，马上又设了一个：后台还没拉到新的，不能按旧的回答。
@@ -181,10 +309,9 @@ class TimerWaitTest(WaitCase):
         self.assertEqual(self.wait()["status"], "elapsed")
         self.backend.session.elapse_timer()
         self.monitor.refresh()
+        self.backend.session.next_due = iso(DUE + 60)
         self.set_timer()
-        self.backend.session.timer.update(timer_id="second", due_at=iso(DUE + 60))
-        self.assertEqual(self.wait()["status"], "elapsed")
-        self.assertGreaterEqual(self.now, DUE + 60 - 0.001)
+        self.assert_reminded(self.wait(), DUE + 60, ONLINE)
 
     def test_no_timer_returns_at_once(self) -> None:
         self.assert_silent(self.wait(), "cancelled")
@@ -347,6 +474,58 @@ class ServerWaitTest(BridgeCase):
         waiting.close()
         self.assertTrue(self.until(lambda: handlers() == 0))
         self.assertFalse(self.waiting())
+
+    def test_only_one_waits_before_anything_is_read(self) -> None:
+        self.backend.snapshot_status = 503
+        waiting = [self.open("wait_for_timer") for _ in range(5)]
+        replies: list[dict] = []
+
+        def read(connection: http.client.HTTPConnection) -> None:
+            try:
+                replies.append(json.loads(connection.getresponse().read()))
+            except (OSError, http.client.HTTPException):
+                pass
+
+        for connection in waiting:
+            threading.Thread(target=read, args=(connection,), daemon=True).start()
+        self.assertTrue(self.until(lambda: len(replies) >= 4))
+        time.sleep(0.6)
+        self.assertEqual([reply["status"] for reply in replies], ["already_handled"] * 4)
+
+    def test_place_is_released_when_disconnected_before_anything_is_read(self) -> None:
+        self.backend.snapshot_status = 503
+        waiter = self.server.service.waiter
+        first = self.open("wait_for_timer")
+        self.assertTrue(self.until(lambda: waiter._owner is not None))
+        first.close()
+        self.assertTrue(self.until(lambda: waiter._owner is None))
+
+    def test_check_at_due_gives_up_after_a_second_and_blocks_nothing(self) -> None:
+        self.set_timer(1.5)
+        due = time.monotonic() + 1.5
+        client = self.server.service.client
+        self.post("get_cooking_context")
+        ref = self.post("get_cooking_context")["context_ref"]
+        release = threading.Event()
+        self.addCleanup(release.set)
+        checking = threading.Event()
+
+        def hang(_deadline: float):  # noqa: ANN202
+            if time.monotonic() > due - 0.05:
+                checking.set()
+            release.wait(10)  # 域名解析卡住：超时时间管不到它
+            raise OSError
+
+        waiting = self.open("wait_for_timer")
+        self.assertTrue(self.until(self.waiting))
+        client.read_session = hang
+        self.assertTrue(checking.wait(3))
+        start = time.monotonic()
+        self.assertTrue(self.post("pause_cooking", context_ref=ref)["ok"])
+        self.assertLess(time.monotonic() - start, 0.5)
+        result = json.loads(waiting.getresponse().read())
+        self.assertEqual((result["status"], result["speech"]), ("elapsed", OFFLINE))
+        self.assertLess(time.monotonic() - due, 1.3)
 
     def test_wait_reads_backend_at_once_instead_of_next_poll(self) -> None:
         monitor = self.server.service.monitor
