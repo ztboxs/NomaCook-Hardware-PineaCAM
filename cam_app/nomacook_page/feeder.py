@@ -1,7 +1,8 @@
 """NomaCook 的摄像头 feeder：配在 NomaCook 专用 Harness 配置的 device.cameraFeederPath 里。
 
-Harness 以 `nice -n 5 python3 feeder.py [宽 高] [--fps N] [--hmirror] [--vflip]` 启动它。它做三件事：
+Harness 以 `nice -n 5 python3 feeder.py [宽 高] [--fps N] [--hmirror] [--vflip]` 启动它。它做这几件事：
 
+0. 先整理一次内存（见 make_room）：缓解打开摄像头时板子整机重启，不是根治。
 1. 经 launch.py 启动官方 feeder_camera.py 为子进程，参数原样传过去；子进程设父进程死亡信号，
    本进程被强杀（Harness 停 feeder 时直接 SIGKILL）时官方 feeder 跟着退出。本进程自己不设：
    Linux 的父进程死亡信号绑在创建它的线程上，Harness 换线程建相机时会误杀；Harness 没了时
@@ -24,6 +25,7 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 
 try:
     from . import launch, preview
@@ -36,6 +38,10 @@ EVERY = 3
 CHUNK = 1 << 20
 STOP_WAIT = 2.0
 STDERR_ENV = "NOMACOOK_FEEDER_STDERR"
+# 摄像头驱动初始化要 64 KiB 的连续内存（4 KiB 页的 order 4）。
+BLOCK_ORDER = 4
+# 整理后 64 KiB 以上的空闲块折合少于这么多个就再丢一次页面缓存。经验值，不是驱动给的数。
+ENOUGH_BLOCKS = 128
 
 
 def _notices() -> None:
@@ -56,6 +62,54 @@ def say(text: str) -> None:
         print(f"[nomacook_feeder] {text}", file=sys.stderr, flush=True)
     except (OSError, ValueError):
         pass
+
+
+def free_blocks(proc: str) -> int:
+    """/proc/buddyinfo 里 64 KiB 及以上的空闲块，折合成多少个 64 KiB。格式不认识时抛 ValueError。"""
+    total = zones = 0
+    with open(os.path.join(proc, "buddyinfo"), encoding="ascii") as file:
+        for line in file:
+            words = line.split()  # Node 0, zone DMA32 <order 0 的块数> <order 1> …
+            if len(words) <= 4 + BLOCK_ORDER or words[0] != "Node" or words[2] != "zone":
+                raise ValueError("buddyinfo")
+            total += sum(int(count) << i for i, count in enumerate(words[4 + BLOCK_ORDER :]))
+            zones += 1
+    if not zones:
+        raise ValueError("buddyinfo")
+    return total
+
+
+def _poke(proc: str, name: str) -> None:
+    fd = os.open(os.path.join(proc, "sys", "vm", name), os.O_WRONLY)
+    try:
+        os.write(fd, b"1\n")
+    finally:
+        os.close(fd)
+
+
+def make_room(proc: str = "/proc") -> None:
+    """官方 feeder 打开摄像头之前，把零碎的空闲内存拼成大块；还不够就丢掉干净的页面缓存再拼一次。
+
+    板上有过一次：打开摄像头时 64 KiB 的分配失败，紧接着驱动非法访问，整机重启。两者的因果是推测。
+    只改运行时状态；哪一步失败都照常启动。
+    """
+    start = time.monotonic()
+    counts: list[int] = []
+    dropped, problem = False, ""
+    try:
+        counts.append(free_blocks(proc))
+        _poke(proc, "compact_memory")
+        counts.append(free_blocks(proc))
+        if counts[-1] < ENOUGH_BLOCKS:
+            _poke(proc, "drop_caches")
+            dropped = True
+            _poke(proc, "compact_memory")
+            counts.append(free_blocks(proc))
+    except (OSError, ValueError) as exc:
+        problem = f"，没做完：{type(exc).__name__}"
+    blocks = "→".join(map(str, counts)) or "未知"
+    cache = "丢了" if dropped else "没丢"
+    say(f"整理内存：64 KiB 以上空闲块 {blocks}，{cache}页面缓存，{(time.monotonic() - start) * 1000:.0f} 毫秒{problem}")
 
 
 def frame_size(argv: list[str]) -> tuple[int, int]:
@@ -124,7 +178,7 @@ def forward(src, out: int, width: int, height: int, path: str) -> bool:  # noqa:
         count += 1
 
 
-def main(argv: list[str], *, official: str = OFFICIAL, path: str = preview.PATH) -> int:
+def main(argv: list[str], *, official: str = OFFICIAL, path: str = preview.PATH, proc: str = "/proc") -> int:
     _notices()  # 先于挪帧流，见 _notices
     # 帧流管道挪到备用描述符，fd 1 指向 /dev/null：本进程任何意外输出都不会混进帧流。
     out = os.dup(1)
@@ -135,6 +189,7 @@ def main(argv: list[str], *, official: str = OFFICIAL, path: str = preview.PATH)
         signal.signal(signum, _stop)
     width, height = frame_size(argv)
     say(f"转发 {width}x{height}，取景画面每 {EVERY} 帧写一次")
+    make_room(proc)
     child = subprocess.Popen(
         [sys.executable, "-I", os.path.abspath(launch.__file__), str(os.getpid()), sys.executable, official, *argv],
         stdin=subprocess.DEVNULL,

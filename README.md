@@ -268,9 +268,10 @@ cd /maixapp/modelbest/current/apps/map_omni_cam2
 
 **取景画面**：摄像头一直归 Harness，页面不开摄像头。NomaCook 专用配置把 `device.cameraFeederPath` 设成 `/maixapp/apps/nomacook/nomacook_page/feeder.py`（转发 feeder），Harness 照常以 `nice -n 5 python3 <feeder> [宽 高] [--fps N] [--hmirror] [--vflip]` 启动它：
 
+- 启动官方 feeder 之前先整理一次内存（见「排障」），首次打开和语音重启都会经过这里。
 - 它经 `launch.py` 启动官方 `/maixapp/modelbest/current/apps/map_omni_cam2/feeder_camera.py`，参数原样透传；官方 feeder 的帧流（`[u32 LE 长度][RGB888 宽×高×3]`）逐字节原样转发给 Harness，长度不符的帧也照转（Harness 自己跳过）。
 - 每 3 帧取一帧（默认 30 fps 时约 10 fps），长宽各缩一半（默认 256×192），先写同目录临时文件再改名，原子写到 `/dev/shm/nomacook_preview.rgb`（内存文件系统，不写闪存；临时文件先删再排他新建，权限 600，同名的文件或链接不会被沿用）。画面不打印、不落盘、不上传。
-- 提示：Harness 的 stderr 指向 `/dev/null`。页面启动 Harness 时经环境变量 `NOMACOOK_FEEDER_STDERR` 交给它一个指向页面 stderr 的描述符，Harness 启动 feeder 时不关描述符，转发 feeder 的提示（启动时一行「转发 宽x高」，画面写不进去时提示一次）就写到 `last_run.log`。只有文字，没有画面。
+- 提示：Harness 的 stderr 指向 `/dev/null`。页面启动 Harness 时经环境变量 `NOMACOOK_FEEDER_STDERR` 交给它一个指向页面 stderr 的描述符，Harness 启动 feeder 时不关描述符，转发 feeder 的提示（启动时一行「转发 宽x高」、一行「整理内存」，画面写不进去时提示一次）就写到 `last_run.log`。只有文字，没有画面。
 - 退出：官方 feeder 退出 → 转发 feeder 跟着退出，退出码随它；Harness 关管道、发 SIGTERM/SIGINT/SIGHUP、或 Harness 自己没了（管道读端随它关掉，下一次写出错）→ 先 SIGTERM 官方 feeder，2 秒后仍在再 SIGKILL，回收后退出。两种情况都删掉画面文件。Harness 停 feeder 用的是 SIGKILL，这时转发 feeder 来不及收尾：官方 feeder 由父进程死亡信号跟着退出，画面文件由页面在退出收尾时删，被强杀后则由下次打开时（启动恢复之前，恢复提示「请重启」时也删）删。转发 feeder 自己不设父进程死亡信号：Linux 的这个信号绑在创建它的线程上，Harness 换个线程建相机，那个线程一退出就会误杀它。
 - 两个 feeder 都是 Harness 的子孙、在它的进程组里，照上面的「进程归属」跟踪、记录、清理和启动恢复。`nice`、`launch.py` 都会 `exec` 成别的程序（进程号和启动时间不变），所以跟踪时命令行变了也会更新记录，恢复时按命令行核实才对得上。
 
@@ -356,6 +357,11 @@ python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
 - 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。
+
+### 排障
+
+- **症状**：打开 NomaCook（或语音重启）十几秒内，板子自己整机重启。2026-12-22 的一次记录是：摄像头驱动初始化时要不到 64 KiB 的连续内存，随后驱动非法访问，内核崩溃；两者的因果是推测。
+- **缓解办法，不是根治**：转发 feeder 在启动官方 feeder 之前写一次 `compact_memory`，把零碎的空闲内存拼成大块；64 KiB 以上的空闲块折合仍少于 128 个（经验值）时，再丢一次干净的页面缓存、重新整理。`last_run.log` 里有一行「整理内存」，写着前后的块数、是否丢了缓存和耗时。驱动没有改，内存之后还会变碎，仍有可能重启。
 
 ### 板上自检画法
 
