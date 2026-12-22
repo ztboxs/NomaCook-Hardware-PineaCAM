@@ -11,7 +11,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from .backend import WAIT_NEXT, ContextState
+from .backend import WAIT_NEXT, ContextState, time_is_up
 from .errors import BridgeError
 from .status import StatusMonitor, _epoch, page_state, reported_timer
 
@@ -95,6 +95,7 @@ class TimerWaiter:
     ) -> None:
         self.monitor = monitor
         self.client = monitor.client
+        self.client.timer_view = self.view
         self.pause = pause
         self.monotonic = monotonic
         self._lock = threading.Lock()
@@ -122,20 +123,34 @@ class TimerWaiter:
             left = math.inf if due is None else due - now
         return (state.session_id, raw.get("timer_id"), raw.get("timer_revision")), left
 
-    def hints(self, state: ContextState, snapshot: dict[str, Any]) -> dict[str, Any]:
-        """读取上下文时附带的：剩余秒数；有计时但没人在等、也没提醒过时，叫模型去等。"""
+    def view(self, state: ContextState, snapshot: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
+        """给 BackendClient.timer_view：剩余时间的说法，和返回里附带的字段。
+
+        附带的字段：剩余秒数；有计时但没人在等、也没提醒过时，叫模型去等。
+        """
         timer = self._timer(state, snapshot)
         if timer is None:
-            return {}
+            return None, {}
         key, left = timer
-        result: dict[str, Any] = {}
+        speech, result = "", {}
         if 0 < left < math.inf:
-            result["timer_remaining_seconds"] = math.ceil(left)
+            speech, result["timer_remaining_seconds"] = remaining_speech(left), math.ceil(left)
         with self._lock:
-            waiting = self._owner is not None and self._owner[1] in (None, key)
+            # 改时只加计时版本，编号不变：正在等旧版本的请求会接着等新的。
+            waiting = self._owner is not None and (self._owner[1] is None or self._owner[1][:2] == key[:2])
             if key != self._reminded and not waiting:
                 result["next_step"] = WAIT_NEXT
-        return result
+        return speech, result
+
+    def guard_reduce(self, context_ref: str) -> None:
+        """减时间提交之前：引用里的计时已经到点就不提交。用过的引用不拦，照旧重放。"""
+        state, known = self.client.unused(context_ref), self.client.known()
+        timer = self._timer(known.state, known.snapshot)
+        if state is None or timer is None:
+            return
+        key, left = timer
+        if left <= 0 and key == (state.session_id, state.timer_id, state.timer_revision):
+            raise time_is_up(context_ref)
 
     def guard(self, context_ref: str) -> None:
         """语音确认提交之前：该反问就抛出反问，不占用引用，也不产生请求编号。

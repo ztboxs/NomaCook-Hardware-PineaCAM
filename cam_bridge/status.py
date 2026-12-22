@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from . import __version__
-from .backend import BackendClient, ContextState
+from .backend import BackendClient, ContextState, active_timer
 from .errors import BridgeError
 from .times import parse_time
 
@@ -51,13 +51,8 @@ def _epoch(value: Any) -> float | None:
 
 def reported_timer(state: ContextState, snapshot: dict[str, Any], now: float) -> dict[str, Any] | None:
     """还要提醒的计时，没有就返回 None。屏幕和 wait_for_timer 都按它判断到点。"""
-    timer = snapshot.get("wait_timer")
-    # 到点后才取消（或已换步）的计时，Backend 仍记 elapsed，只把 reminder_active 置 false：不再提醒。
-    if (
-        not isinstance(timer, dict)
-        or timer.get("status") not in {"scheduled", "elapsed"}
-        or timer.get("reminder_active") is False
-    ):
+    timer = active_timer(snapshot)
+    if timer is None:
         return None
     due = _epoch(timer.get("due_at"))
     elapsed = timer.get("status") == "elapsed"

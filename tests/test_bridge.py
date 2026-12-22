@@ -212,10 +212,12 @@ class ActionTest(BridgeCase):
         self.assertEqual(len(self.backend.calls), sent)
 
     def test_rejected_action_does_not_use_up_ref(self) -> None:
-        timed = self.call("set_wait_timer", context_ref=self.ref(), duration_seconds=30)
-        error = self.fails("set_wait_timer", context_ref=timed["context_ref"], duration_seconds=60)
+        ref = self.ref()
+        self.backend.reject = (409, {"error": {"code": "TIMER_ALREADY_ACTIVE", "message": "synthetic"}})
+        error = self.fails("set_wait_timer", context_ref=ref, duration_seconds=60)
         self.assertEqual(error.code, "TIMER_ALREADY_ACTIVE")
-        self.assertTrue(self.call("pause_cooking", context_ref=timed["context_ref"])["accepted"])
+        self.backend.reject = None
+        self.assertTrue(self.call("pause_cooking", context_ref=ref)["accepted"])
 
     def test_wait_timer_uses_backend_mode(self) -> None:
         self.call("set_wait_timer", context_ref=self.ref(), duration_seconds=30)

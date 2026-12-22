@@ -28,6 +28,7 @@ UNKNOWN = "ACTION_RESULT_UNKNOWN"
 CONFLICT = "REVISION_CONFLICT"
 STALE = "GENERATION_STALE"
 NOT_ACTIVE = "SESSION_NOT_ACTIVE"
+TIMER_CONFLICT = "TIMER_REVISION_CONFLICT"
 # 冲突后自动重新提交的前提：除控制版本（和计时）外，这些字段都没有变化。
 SAME_STEP_FIELDS = (
     "session_generation",
@@ -47,10 +48,15 @@ ACTIONS = {
     "submit_step_confirmation": ("confirm_stage", "explicit", "确认步骤"),
     "submit_step_correction": ("correct_stage", "explicit", "纠正步骤"),
     "set_wait_timer": ("set_wait_timer", "explicit", "设置计时"),
+    "adjust_wait_timer": ("adjust_wait_timer", "explicit", "修改计时"),
+    "cancel_wait_timer": ("cancel_wait_timer", "explicit", "取消计时"),
     "pause_cooking": ("pause", "none", "暂停"),
     "resume_cooking": ("resume", "none", "继续"),
     "finish_cooking": ("finish", "explicit", "结束做菜"),
 }
+
+# 改已有计时的动作 -> 成功时说的话。不说「改好了」：从喇叭回到麦克风，会被当成用户确认。
+TIMER_EDITS = {"adjust_wait_timer": "计时已经改了", "cancel_wait_timer": "计时取消了"}
 
 # 屏幕按钮 -> 语音工具。触摸和语音走同一条提交路径。
 TOUCH_TOOLS = {
@@ -78,6 +84,10 @@ class ContextState:
     used_by: str = ""
     # 菜谱顺序里的上一步，做过才有。屏幕「上一步」的纠正目标。
     previous_goal_id: str = ""
+    # 当前步骤还要提醒的计时，没有时编号为空。改时和取消针对的就是它，不会改到后来的计时。
+    timer_id: str = ""
+    timer_revision: Any = None
+    timer_status: str = ""
 
     @property
     def session_key(self) -> tuple[str, int]:
@@ -119,6 +129,26 @@ class Flight:
     error: BridgeError | None = None
 
 
+def active_timer(snapshot: dict[str, Any]) -> dict[str, Any] | None:
+    """还要提醒的计时，没有就返回 None。"""
+    timer = snapshot.get("wait_timer")
+    # 到点后才取消（或已换步）的计时，Backend 仍记 elapsed，只把 reminder_active 置 false：不再提醒。
+    if (
+        not isinstance(timer, dict)
+        or timer.get("status") not in {"scheduled", "elapsed"}
+        or timer.get("reminder_active") is False
+    ):
+        return None
+    return timer
+
+
+def time_is_up(context_ref: str) -> BridgeError:
+    """到点后再减时间：不提交。Backend 会接受并把计时版本加 1，等于再提醒一次。"""
+    text = "时间已经到了。"
+    extra = {"speech": text, "context_ref": context_ref, "reread_required": False}
+    return BridgeError("TIMER_ELAPSED", text, 409, extra=extra)
+
+
 def _unknown() -> BridgeError:
     return BridgeError(UNKNOWN, "没有收到可信的动作结果，动作可能已经生效。", 504, False)
 
@@ -144,6 +174,11 @@ class BackendClient:
         self._known = Known()
         self._unknown_action: UnknownAction | None = None
         self._flights: dict[str, Flight] = {}
+        # 由 TimerWaiter 接上：按一份快照给出 (剩余时间的说法, 附带的剩余秒数和 next_step)。
+        # 说法为 None 表示没有计时，为空表示说不出还剩多久。
+        self.timer_view: Callable[[ContextState, dict[str, Any]], tuple[str | None, dict[str, Any]]] = (
+            lambda _state, _snapshot: (None, {})
+        )
         self._observation_lock = threading.Lock()
         # (会话 ID 和生成号, stream_id, 已被接受的最后序号)
         self._observation_stream: tuple[tuple[str, int], str, int] | None = None
@@ -256,6 +291,9 @@ class BackendClient:
         if not isinstance(graph, dict):
             raise _invalid("Backend 缺少 goal_graph。")
         guidance = snapshot.get("guidance")
+        timer = active_timer(snapshot) or {}
+        if timer.get("step_ref") != graph.get("focus_goal_id"):
+            timer = {}
         return ContextState(
             context_ref=f"ctx-{uuid.uuid4()}",
             session_id=session_id,
@@ -271,6 +309,9 @@ class BackendClient:
             else "",
             status=str(snapshot.get("status") or ""),
             previous_goal_id=self._previous_goal(graph),
+            timer_id=str(timer.get("timer_id") or ""),
+            timer_revision=timer.get("timer_revision"),
+            timer_status=str(timer.get("status") or ""),
         )
 
     @staticmethod
@@ -491,10 +532,7 @@ class BackendClient:
     def state_of(self, snapshot: dict[str, Any], session_id: str) -> ContextState:
         return self._state(snapshot, session_id)
 
-    def context(
-        self, hints: Callable[[ContextState, dict[str, Any]], dict[str, Any]] = lambda _state, _snapshot: {}
-    ) -> dict[str, Any]:
-        """hints 按这份快照给出计时的剩余秒数，和要不要现在去等。"""
+    def context(self) -> dict[str, Any]:
         deadline = time.monotonic() + self.config.timeout_seconds
         seq = self.next_read()
         found = self.read_session(deadline)
@@ -521,7 +559,7 @@ class BackendClient:
                 "context": context,
                 "speech": self._step_speech(context),
             }
-            result.update(hints(state, snapshot))
+            result.update(self.timer_view(state, snapshot)[1])
             short = {"speech": self._step_speech(context, full=False)}
             self._add_previous_action(short, unknown, state)
             self._add_previous_action(result, unknown, state)
@@ -642,8 +680,11 @@ class BackendClient:
         input_turn_ref: str,
         deadline: float,
     ) -> dict[str, Any]:
-        action, confirmation, label = ACTIONS[tool]
         state, newly_claimed = self._claim(values["context_ref"], request_id)
+        if tool == "set_wait_timer" and state.timer_status == "scheduled":
+            # 用户说「改成五分钟」时模型常常还是来设计时。按引用里的计时判断，重试时结果一样。
+            tool, values = "adjust_wait_timer", {**values, "adjustment": "replace"}
+        action, confirmation, label = ACTIONS[tool]
         # 发出前取序号：回执晚到时按发出的先后登记，不盖过这期间读到的新会话。
         seq = self.next_read()
         payload: dict[str, Any] = {}
@@ -657,7 +698,18 @@ class BackendClient:
                 "duration_seconds": values["duration_seconds"],
                 "mode": "conversational",
             }
+        if action in TIMER_EDITS:
+            payload = {
+                "focus_goal_id": state.focus_goal_id,
+                "timer_id": state.timer_id,
+                "expected_timer_revision": state.timer_revision,
+            }
+        if action == "adjust_wait_timer":
+            payload.update(adjustment=values["adjustment"], duration_seconds=values["duration_seconds"])
         try:
+            if action in TIMER_EDITS and not state.timer_id:
+                # 引用里没有计时可改：不提交，读一次最新状态再说有没有。
+                raise BridgeError(TIMER_CONFLICT, "没有计时。", 409)
             result = self._send(
                 state, action, confirmation, request_id, input_turn_ref, payload, deadline
             )
@@ -665,7 +717,7 @@ class BackendClient:
             with self._lock:
                 if exc.code == UNKNOWN:
                     self._unknown_action = UnknownAction(state, request_id, action, label)
-                elif exc.code in (CONFLICT, STALE):
+                elif exc.code in (CONFLICT, STALE, TIMER_CONFLICT):
                     # 过期的引用不再接受任何动作，之后要用重新读取得到的引用。
                     state.used_by = f"{request_id}/conflict"
                     # Backend 先查回执再比较版本，版本冲突说明这个请求之前没有生效。
@@ -675,8 +727,8 @@ class BackendClient:
                     state.used_by = ""
             if exc.code == UNKNOWN:
                 raise
-            if exc.code == STALE:
-                # 会话代数变了（手机上开始或继续过），不重新提交，只返回最新状态。
+            if exc.code in (STALE, TIMER_CONFLICT):
+                # 会话代数变了（手机上开始或继续过），或计时已经不是原来那个：不重新提交，只返回最新状态。
                 raise self._failed(exc, label, state, self._latest(state, exc, deadline, seq), seq) from exc
             if exc.code != CONFLICT:
                 raise self._rejected(state, label, exc, deadline, seq) from exc
@@ -708,9 +760,12 @@ class BackendClient:
     ) -> dict[str, Any]:
         """版本冲突后读取最新状态。只有控制版本变了时，用新版本重新提交一次。"""
         latest = self._latest(state, conflict, deadline, seq)
-        if latest is None or not self._only_control_changed(state, latest[0]):
+        if latest is None or not self._only_control_changed(state, latest[0], action in TIMER_EDITS):
             raise self._failed(conflict, label, state, latest, seq)
         fresh = latest[0]
+        if payload.get("adjustment") == "reduce" and fresh.timer_status == "elapsed":
+            self._remember(fresh, seq)
+            raise time_is_up(fresh.context_ref)
         # 新的请求编号和话轮：Backend 不为被拒绝的请求登记幂等记录或消耗话轮。
         retry_id, retry_turn = f"cam-{uuid.uuid4().hex}", f"{source}-{uuid.uuid4().hex}"
         try:
@@ -729,15 +784,17 @@ class BackendClient:
         return self._action_result(fresh, action, result, result["replayed"], seq)
 
     @staticmethod
-    def _only_control_changed(old: ContextState, new: ContextState) -> bool:
+    def _only_control_changed(old: ContextState, new: ContextState, same_timer: bool = False) -> bool:
+        """same_timer：改计时的动作还要求计时编号和版本没变，否则会改到别的计时，或重复加时。"""
+        fields = SAME_STEP_FIELDS + (("timer_id", "timer_revision") if same_timer else ())
         return new.control_revision > old.control_revision and all(
-            getattr(old, name) == getattr(new, name) for name in SAME_STEP_FIELDS
+            getattr(old, name) == getattr(new, name) for name in fields
         )
 
     def _latest(
         self, state: ContextState, error: BridgeError, deadline: float, seq: int | None = None
-    ) -> tuple[ContextState, dict[str, Any]] | None:
-        """优先用拒绝响应里的快照，没有时读一次 control-snapshot。读不到返回 None。"""
+    ) -> tuple[ContextState, dict[str, Any], dict[str, Any]] | None:
+        """最新的 (状态, 给模型的上下文, 快照)。优先用拒绝响应里的，没有时读一次。读不到返回 None。"""
         path = f"/api/hardware/v1/cooking-sessions/{state.session_id}/control-snapshot"
         try:
             snapshot = error.snapshot
@@ -745,7 +802,7 @@ class BackendClient:
                 snapshot = self._data(self._request("GET", path, deadline)[1])
             fresh = self._state(snapshot, state.session_id)
             self.record(seq or 0, fresh, snapshot)
-            return fresh, self._project(snapshot)
+            return fresh, self._project(snapshot), snapshot
         except (BridgeError, AttributeError, KeyError, TypeError) as exc:
             LOG.warning("latest snapshot unavailable: %s", type(exc).__name__)
             return None
@@ -766,7 +823,7 @@ class BackendClient:
         error: BridgeError,
         label: str,
         old: ContextState,
-        latest: tuple[ContextState, dict[str, Any]] | None,
+        latest: tuple[ContextState, dict[str, Any], dict[str, Any]] | None,
         seq: int | None = None,
     ) -> BridgeError:
         """没有提交的结果。读到了最新状态就附带新引用、上下文和当前步骤。"""
@@ -788,10 +845,19 @@ class BackendClient:
                 "reread_required": True,
             }
             return error
-        fresh, context = latest
+        fresh, context, snapshot = latest
         prefix = lead + "我已重新读取，"
         speech = prefix + self._step_speech(context, full=False)
+        timer: dict[str, Any] = {}
+        if label in {ACTIONS[name][2] for name in TIMER_EDITS} and error.code != NOT_ACTIVE:
+            # 改计时没改成：说现在的计时还剩多久，由用户再说一次。
+            left, timer = self.timer_view(fresh, snapshot)
+            speech = "现在没有计时。" if left is None else f"{prefix}现在的计时{left}要改请再说一次。"
+            if left == "":
+                speech = f"{prefix}要改计时请再说一次。"
+            prefix = speech
         error.extra = {
+            **timer,
             "reread_required": False,
             "context_ref": fresh.context_ref,
             "context": context,
@@ -804,7 +870,7 @@ class BackendClient:
         if not self._fits(result):
             error.extra = {"speech": lead + "这一步内容太长，需要先重新读取。", "reread_required": True}
             return error
-        keys = ("reread_required", "context_ref", "context", "speech", "content_truncated")
+        keys = (*timer, "reread_required", "context_ref", "context", "speech", "content_truncated")
         error.extra = {key: result[key] for key in keys if key in result}
         self._remember(fresh, seq)
         return error
@@ -817,9 +883,9 @@ class BackendClient:
         if replayed:
             text = "这个操作之前已经提交过，需要先重新读取当前步骤。"
             return {**common, "reread_required": True, "message": text, "speech": text}
-        if action == "set_wait_timer":
+        if action in {"set_wait_timer", "adjust_wait_timer"}:
             common["next_step"] = WAIT_NEXT
-        message = str(result.get("message") or "操作已完成")[:200].rstrip("。") + "。"
+        message = (TIMER_EDITS.get(action) or str(result.get("message") or "操作已完成")[:200].rstrip("。")) + "。"
         try:
             snapshot = result["session_snapshot"]
             new_state = self._state(snapshot, state.session_id)
@@ -828,6 +894,14 @@ class BackendClient:
             speech = message
             if action in {"confirm_stage", "correct_stage"}:
                 speech += self._step_speech(context)
+            if action == "adjust_wait_timer":
+                # 已经有人在等时不用再叫模型去等：它会按新时间接着等。
+                left, timer = self.timer_view(new_state, snapshot)
+                common = {**common, **timer}
+                if "next_step" not in timer:
+                    del common["next_step"]
+                if left:
+                    speech = message = f"{TIMER_EDITS[action]}，{left}"
             full = {
                 **common,
                 "context_ref": new_state.context_ref,

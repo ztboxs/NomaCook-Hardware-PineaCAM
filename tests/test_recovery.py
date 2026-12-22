@@ -117,7 +117,8 @@ class ConflictRecoveryTest(RecoveryCase):
         ref = self.timer_elapsed_ref()
         result = self.call("set_wait_timer", context_ref=ref, duration_seconds=20)
         self.assertTrue(result["accepted"])
-        first, retry = [b for b in self.backend.posts if b["action"] == "set_wait_timer"][1:]
+        # 引用里的计时还在走，按改时提交；到点后编号和版本没变，重新提交一次。
+        first, retry = [b for b in self.backend.posts if b["action"] == "adjust_wait_timer"]
         self.assertEqual(retry["payload"], first["payload"])
         self.assertEqual(self.backend.session.timer["status"], "scheduled")
 

@@ -109,7 +109,7 @@
         },
         {
           "name": "set_wait_timer",
-          "description": "在用户明确要求等待后设置等待计时。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已设置计时，否则照返回的 speech 说。成功后马上调用 wait_for_timer。",
+          "description": "在用户明确要求等待后新设等待计时。改已有的计时用 adjust_wait_timer。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已设置计时，否则照返回的 speech 说。成功后马上调用 wait_for_timer。",
           "url": "http://127.0.0.1:8765/tools/set_wait_timer",
           "parameters": {
             "type": "object",
@@ -129,6 +129,67 @@
             "required": [
               "context_ref",
               "duration_seconds"
+            ]
+          },
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 15,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "adjust_wait_timer",
+          "description": "用户要改计时时间时调用。adjustment：改成多久用 replace，再加多久用 extend，减多久用 reduce；duration_seconds 是用户说的那个时长。计时进行中和到点提醒后都能改。返回后照 speech 说；有 next_step 就马上调用 wait_for_timer。结果未知时不要自己再改一次。",
+          "url": "http://127.0.0.1:8765/tools/adjust_wait_timer",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "context_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "adjustment": {
+                "type": "string",
+                "enum": [
+                  "replace",
+                  "extend",
+                  "reduce"
+                ]
+              },
+              "duration_seconds": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 86400
+              }
+            },
+            "required": [
+              "context_ref",
+              "adjustment",
+              "duration_seconds"
+            ]
+          },
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 15,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "cancel_wait_timer",
+          "description": "用户明确说不要计时了时调用，取消当前计时。返回后照 speech 说。",
+          "url": "http://127.0.0.1:8765/tools/cancel_wait_timer",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "context_ref": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "context_ref"
             ]
           },
           "foreground": true,
