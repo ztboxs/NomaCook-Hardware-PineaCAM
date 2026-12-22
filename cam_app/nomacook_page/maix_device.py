@@ -1,6 +1,6 @@
 """板上的屏幕和触摸。用到的 MaixPy 接口：
-image.load_font / set_default_font / string_size / from_bytes、Image.draw_rect / draw_circle / draw_string /
-resize / copy、Color.from_rgb / from_rgba、display.Display().show(img, fit) / add_channel()、
+image.load_font / set_default_font / string_size / from_bytes、Image.draw_edges / draw_rect / draw_circle / draw_string /
+resize、Color.from_rgb / from_rgba、display.Display().show(img, fit) / add_channel()、
 touchscreen.TouchScreen().read()、app.need_exit()。
 
 取景式用显示的两个硬件图层（MaixPy 官方例子 display_multi_channel.py 的做法）：
@@ -76,16 +76,27 @@ class MaixCanvas(Canvas):
             self._font = name
         return scale
 
+    def _block(self, x: int, y: int, w: int, h: int, color: Color) -> None:
+        """实心矩形，直接替换像素，越界的部分裁掉。
+
+        不能用 draw_rect：BGRA 图上颜色带 alpha 时它和已有像素混合（MaixCDK maix_image.cpp），而
+        draw_circle 是替换，拼出来的圆角底板会深浅不一。draw_edges 的 fill=True 就是
+        cv::rectangle(左上, 右下)，和 draw_circle 一样是替换，也比混合快。
+        """
+        right, bottom = x + w - 1, y + h - 1
+        corners = [[x, y], [right, y], [right, bottom], [x, bottom]]
+        self.img.draw_edges(corners, self._color(color), fill=True)
+
     def fill(self, color: Color) -> None:
         if self._skip(color):
             if not self.overlay and not self.picture:
-                self.img.draw_rect(0, 0, WIDTH, HEIGHT, self._color(UNDER), thickness=-1)
+                self._block(0, 0, WIDTH, HEIGHT, UNDER)
             return
-        self._paint(lambda: self.img.draw_rect(0, 0, WIDTH, HEIGHT, self._color(color), thickness=-1))
+        self._paint(lambda: self._block(0, 0, WIDTH, HEIGHT, color))
 
     def rect(self, x: int, y: int, w: int, h: int, color: Color) -> None:
         if w > 0 and h > 0 and not self._skip(color):
-            self._paint(lambda: self.img.draw_rect(x, y, w, h, self._color(color), thickness=-1))
+            self._paint(lambda: self._block(x, y, w, h, color))
 
     def circle(self, cx: int, cy: int, r: int, color: Color) -> None:
         if not self._skip(color):

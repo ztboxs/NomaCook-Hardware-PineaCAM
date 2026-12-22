@@ -10,35 +10,50 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "cam_app"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from nomacook_page.canvas import CLEAR, UNDER, glass  # noqa: E402
 from nomacook_page.preview import Frame  # noqa: E402
+from tests.fake_maix import GLYPH_W, Pixels, split  # noqa: E402
 
 
 RESULT: list = []  # screen.show 的返回值；空的就没有返回值
 FAIL: set[str] = set()  # 测试里让哪一步失败：bgra（建 BGRA 图）、rgba（from_rgba）、ui_show（推界面层）
 
 
-class FakeImage:
+class FakeImage(Pixels):
+    """按真实语义画像素，同时记下调用。"""
+
     def __init__(self, width: int, height: int, fmt: str, bg=None, source=None) -> None:  # noqa: ANN001
         if fmt == "BGRA8888" and "bgra" in FAIL:
             raise TypeError("no BGRA image")
-        self.width, self.height, self.format, self.bg, self.source = width, height, fmt, bg, source
+        super().__init__(width, height, fmt, bg)
+        self.bg, self.source = bg, source
         self.ops: list[tuple] = []
 
     def draw_rect(self, x, y, w, h, color, thickness=1) -> None:  # noqa: ANN001
         self.ops.append(("rect", x, y, w, h, color))
+        super().draw_rect(x, y, w, h, color, thickness)
+
+    def draw_edges(self, corners, color, size=0, thickness=1, fill=False) -> None:  # noqa: ANN001
+        (x, y), (x2, y2) = corners[0], corners[2]
+        self.ops.append(("rect", x, y, x2 - x + 1, y2 - y + 1, color))
+        super().draw_edges(corners, color, size, thickness, fill)
 
     def draw_circle(self, x, y, r, color, thickness=1) -> None:  # noqa: ANN001
         self.ops.append(("circle", x, y, r, color))
+        super().draw_circle(x, y, r, color, thickness)
 
     def draw_string(self, x, y, s, color, scale=1.0) -> None:  # noqa: ANN001
         self.ops.append(("text", x, y, s, color))
+        super().draw_string(x, y, s, color, scale)
 
     def resize(self, width: int, height: int) -> "FakeImage":
         if "resize" in FAIL:
             raise RuntimeError("resize failed")
-        return FakeImage(width, height, self.format, source=self)
+        image = FakeImage(width, height, self.format, source=self)
+        image.data = self.scaled(width, height)
+        return image
 
 
 class Size:
@@ -75,7 +90,7 @@ def fake_maix(log: list, channel_error: bool = False, from_bytes_error: bool = F
     def from_rgba(r, g, b, a):  # noqa: ANN001, ANN202
         if "rgba" in FAIL and a > 0:  # 建透明底图用的 (0,0,0,0) 照常
             raise ValueError("bad alpha")
-        return ("rgba", r, g, b, round(a, 3))
+        return ("rgba", r, g, b, a)
 
     image = types.SimpleNamespace()
     image.Format = types.SimpleNamespace(FMT_RGB888="RGB888", FMT_BGRA8888="BGRA8888")
@@ -87,13 +102,15 @@ def fake_maix(log: list, channel_error: bool = False, from_bytes_error: bool = F
     image.Image = FakeImage
     image.load_font = lambda name, path, size: None
     image.set_default_font = lambda name: None
-    image.string_size = lambda s, scale=1.0: Size(len(s) * 10)
+    image.string_size = lambda s, scale=1.0: Size(len(s) * GLYPH_W)
 
     def from_bytes(width, height, fmt, data):  # noqa: ANN001, ANN202
         if from_bytes_error:
             raise TypeError("bad")
         log.append(("from_bytes", width, height, fmt, len(data)))
-        return FakeImage(width, height, fmt)
+        image = FakeImage(width, height, fmt)
+        image.data = [r | g << 8 | b << 16 for r, g, b in zip(data[::3], data[1::3], data[2::3])]
+        return image
 
     image.from_bytes = from_bytes
     display = types.SimpleNamespace(Display=lambda: FakeDisplay(log, channel_error=channel_error, show_error=show_error))
@@ -106,7 +123,7 @@ def fake_maix(log: list, channel_error: bool = False, from_bytes_error: bool = F
 FRAME = Frame(256, 192, 3, bytes(256 * 192 * 3))
 
 
-class MaixDeviceTest(unittest.TestCase):
+class DeviceCase(unittest.TestCase):
     def device(self, **kwargs):  # noqa: ANN003, ANN201
         self.addCleanup(FAIL.clear)
         self.addCleanup(RESULT.clear)
@@ -124,6 +141,8 @@ class MaixDeviceTest(unittest.TestCase):
             device.open()
         return device
 
+
+class MaixDeviceTest(DeviceCase):
     def shows(self, name: str) -> list:
         return [entry for entry in self.log if entry[0] == "show" and entry[1] == name]
 
@@ -144,7 +163,7 @@ class MaixDeviceTest(unittest.TestCase):
         canvas.rect(0, 0, 640, 110, glass((52, 54, 77), 176))
         canvas.text(10, 10, "炒番茄", (255, 255, 255), 30)
         self.assertEqual(canvas.img.ops, [
-            ("rect", 0, 0, 640, 110, ("rgba", 52, 54, 77, round(176 / 255, 3))),
+            ("rect", 0, 0, 640, 110, ("rgba", 52, 54, 77, 176 / 255)),
             ("text", 10, 10, "炒番茄", ("rgba", 255, 255, 255, 1.0)),  # 不透明色也明写 alpha=1
         ])
         canvas.fill((0, 0, 0))
@@ -277,6 +296,120 @@ class MaixDeviceTest(unittest.TestCase):
 
     def test_ui_show_failure_falls_back_to_single_layer(self) -> None:
         self.overlay_fails("ui_show")
+
+
+class PixelTest(DeviceCase):
+    """真正画出来的像素。BGRA 图上 draw_rect 会混合、draw_circle 是替换：同一块底板不能因此深浅不一。"""
+
+    def values(self, canvas, box: tuple[int, int, int, int]) -> set[tuple[int, int, int, int]]:  # noqa: ANN001
+        self.assertIsNone(canvas.failed)
+        x, y, w, h = box
+        return {split(canvas.img.at(i, j)) for i in range(x, x + w) for j in range(y, y + h)}
+
+    def test_round_rect_is_one_colour(self) -> None:
+        canvas = self.device().canvas()
+        canvas.round_rect(100, 100, 200, 84, 42, glass((52, 54, 77), 176))
+        ink = (77, 54, 52, 176)  # 内存里是 B G R A
+        self.assertEqual(self.values(canvas, (90, 90, 220, 104)), {(0, 0, 0, 0), ink})
+        self.assertEqual(self.values(canvas, (142, 100, 116, 84)) | self.values(canvas, (100, 141, 200, 2)), {ink})
+
+    def test_outline_and_bars_replace_what_is_below(self) -> None:
+        canvas = self.device().canvas()
+        canvas.fill(glass((216, 106, 78), 222))
+        canvas.rect(0, 0, 640, 110, glass((52, 54, 77), 176))
+        canvas.outline(524, 18, 92, 44, 22, glass((255, 255, 255), 140), glass((52, 54, 77), 150))
+        self.assertEqual(self.values(canvas, (0, 110, 640, 370)), {(78, 106, 216, 222)})
+        self.assertEqual(self.values(canvas, (0, 0, 520, 110)), {(77, 54, 52, 176)})
+        self.assertEqual(
+            self.values(canvas, (524, 18, 92, 44)), {(77, 54, 52, 176), (255, 255, 255, 140), (77, 54, 52, 150)}
+        )
+
+    def test_rect_edges_and_clipping(self) -> None:
+        for kwargs in ({}, {"channel_error": True}):  # 界面层、单层
+            with self.subTest(**kwargs):
+                device = self.device(**kwargs)
+                canvas = device.canvas()
+                canvas.fill((9, 9, 9))
+                under = self.values(canvas, (0, 0, 640, 480))
+                self.assertEqual(len(under), 1)
+                color = glass((52, 54, 77), 176) if not kwargs else (1, 2, 3)
+                canvas.rect(600, 470, 100, 100, color)  # 越界：裁掉，不报错
+                canvas.rect(10, 20, 3, 1, color)
+                (new,) = self.values(canvas, (600, 470, 40, 10))
+                self.assertNotIn(new, under)
+                self.assertEqual(self.values(canvas, (10, 20, 3, 1)), {new})
+                around = self.values(canvas, (9, 19, 5, 1)) | self.values(canvas, (9, 21, 5, 1))
+                self.assertEqual(around | {split(canvas.img.at(9, 20)), split(canvas.img.at(13, 20))}, under)
+
+    def test_text_leaves_no_hole_in_panel(self) -> None:
+        canvas = self.device().canvas()
+        canvas.round_rect(100, 100, 200, 84, 18, glass((52, 54, 77), 176))
+        canvas.text(130, 120, "炒番茄", (255, 255, 255), 30, bold=True)
+        found = self.values(canvas, (120, 110, 60, 40))
+        self.assertIn((255, 255, 255, 255), found)  # 字是实的
+        self.assertGreater(len(found), 2)  # 有抗锯齿边
+        for b, g, r, a in found:
+            self.assertTrue(77 <= b and 54 <= g and 52 <= r and 176 <= a, (b, g, r, a))
+
+    def check(self, **kwargs):  # noqa: ANN003, ANN202
+        from check_maix_canvas import Check
+
+        device = self.device(**kwargs)
+        return Check(device.image, device.fonts)
+
+    def test_board_self_check_passes(self) -> None:
+        check = self.check()
+        self.assertEqual(check.run(), [])
+        self.assertIn("画一屏", "".join(check.notes))
+
+    def test_board_self_check_finds_blended_rects(self) -> None:
+        # 换回会混合的 draw_rect：自检要报出坐标和值。
+        from unittest import mock
+
+        from nomacook_page.maix_device import MaixCanvas
+
+        def blended(canvas, x, y, w, h, color) -> None:  # noqa: ANN001
+            canvas._paint(lambda: canvas.img.draw_rect(x, y, w, h, canvas._color(color), thickness=-1))
+
+        check = self.check()
+        with mock.patch.object(MaixCanvas, "rect", blended):
+            check.panels()
+            check.edges()
+        text = "\n".join(check.problems)
+        self.assertRegex(text, r"各种不透明度的底板：\(\d+,\d+\) 应该是 52,54,77,\d+，实际 \d+,\d+,\d+,\d+")
+        self.assertIn("矩形 10,20,30,40：(10,20) 应该是 52,54,77,176，实际 36,37,53,121", text)
+        self.assertIn("矩形 600,460,100,90：画不出来", text)  # 越界的矩形抛异常
+
+    def test_board_self_check_finds_bad_text(self) -> None:
+        from unittest import mock
+
+        check = self.check()
+        panel = glass((52, 54, 77), 176)
+
+        def paint(canvas) -> None:  # noqa: ANN001
+            canvas.rect(0, 0, 100, 60, panel)
+            canvas.text(20, 20, "好了", (255, 255, 255), 30)
+
+        bare = check.shapes("好的", paint)
+        check.texts("好的", paint, bare)
+        self.assertEqual(check.problems, [])
+        with mock.patch.object(FakeImage, "draw_string", lambda img, x, y, *a, **k: img.data.__setitem__(y * 640 + x, 0)):
+            check.texts("打洞", paint, bare)
+        self.assertIn("打洞 的文字：(20,20)", check.problems[0])
+        check.problems.clear()
+
+        def outside(canvas) -> None:  # noqa: ANN001
+            canvas.text(300, 300, "好了", (255, 255, 255), 30)
+
+        check.texts("没有底板", outside, check.shapes("没有底板", outside))
+        self.assertIn("没有底板 的文字：(301,300)", check.problems[0])
+
+    def test_board_self_check_opens_no_device(self) -> None:
+        import ast
+
+        tree = ast.parse((ROOT / "scripts" / "check_maix_canvas.py").read_text())
+        imported = [a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "maix" for a in n.names]
+        self.assertEqual(imported, ["image"])
 
 
 if __name__ == "__main__":

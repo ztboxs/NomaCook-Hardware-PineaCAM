@@ -45,7 +45,7 @@ python scripts/render_viewfinder_mockups.py --font /path/SourceHanSansCN-Regular
 
 **要上板核实的点**（这次没上板）：
 
-1. MaixPy 在 BGRA 图上画带 alpha 的形状，是直接写入 alpha，还是和底下已画的内容混合。如果是混合，现在由矩形和圆拼成的圆角矩形，重叠处会变深，需要改成不重叠的拼法。
+1. MaixPy 在 BGRA 图上画带 alpha 的形状，是直接写入 alpha，还是和底下已画的内容混合。如果是混合，现在由矩形和圆拼成的圆角矩形，重叠处会变深，需要改成不重叠的拼法。**已查清（2026-12-22 上板）**：`draw_rect` 会混合、`draw_circle` 是替换，已改用替换像素的 `draw_edges(fill=True)`。
 2. 第 1 层和第 0 层同时由页面进程推送是否稳定。官方例子用两个线程分别推，我们可以照做。
 3. 退出时两层都要先推一帧透明或黑色再关，沿用 PR #4 的退出顺序。
 
