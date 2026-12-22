@@ -17,8 +17,10 @@ from .status import StatusMonitor, _epoch, page_state, reported_timer
 LOG = logging.getLogger("nomacook.cam_bridge")
 
 TICK = 0.5
-# 工具的 timeoutSeconds 是 3600，提前一分钟主动返回，让模型再调用一次。
-WAIT_SECONDS = 3540.0
+# 预装 Harness 的工具时限最大 120 秒。没到点就等 WAIT_SECONDS 返回，让模型再调用一次；
+# 从调用算起 WHOLE_SECONDS 内能到点的一次等到底，不分段。再加上到点核对的 1 秒，仍在时限内。
+WAIT_SECONDS = 110.0
+WHOLE_SECONDS = 115.0
 # 到点时核对一次 Backend，最多等这么久。
 CHECK_SECONDS = 1.0
 
@@ -26,10 +28,16 @@ CHECK_SECONDS = 1.0
 # 用户还没确认，不能念。断网时步骤可能已经在手机上变了，不提步骤。
 ONLINE = "时间到了，看看这一步好了没有。好了就跟我说。"
 OFFLINE = "时间到了，请去看一下。"
+# 没到点、要模型再等一段时返回的话。
+WAITING = "还没到点，现在再调用一次 wait_for_timer，不要说话。"
 
 
 def _silent(status: str, message: str) -> dict[str, Any]:
     return {"ok": True, "status": status, "message": message}
+
+
+def _handled() -> dict[str, Any]:
+    return _silent("already_handled", "这个计时已经在等或已经提醒过，不要说话，也不要再调用。")
 
 
 def _elapsed(online: bool) -> dict[str, Any]:
@@ -53,7 +61,7 @@ class TimerWaiter:
         self.pause = pause
         self.monotonic = monotonic
         self._lock = threading.Lock()
-        # 正在等的请求和它等的计时（还没读到计时时是 None）；最近一次已经提醒过的计时。
+        # 最新的那个等待请求和它等的计时（还没读到计时时是 None）；最近一次已经提醒过的计时。
         self._owner: tuple[object, tuple[Any, ...] | None] | None = None
         self._reminded: tuple[Any, ...] | None = None
 
@@ -77,21 +85,24 @@ class TimerWaiter:
         """有计时，但没人在等，也还没提醒过。"""
         timer = self._timer(state, snapshot)
         with self._lock:
-            return timer is not None and timer[0] != self._reminded and not self._taken(None, timer[0])
+            waiting = self._owner is not None and self._owner[1] in (None, timer and timer[0])
+            return timer is not None and timer[0] != self._reminded and not waiting
 
-    def _taken(self, me: object, key: tuple[Any, ...] | None) -> bool:
-        """别的请求已经在等这个计时，或者还没读到计时、先占着名额。调用方持锁。"""
-        return self._owner is not None and self._owner[0] is not me and self._owner[1] in (None, key)
+    def _mine(self, me: object) -> bool:
+        """我还是不是最新的那个请求。模型会重叠调用，只留最新的，旧的静默返回。调用方持锁。"""
+        return self._owner is not None and self._owner[0] is me
 
     def wait(self, gone: Callable[[], bool]) -> dict[str, Any] | None:
         """gone 表示 Harness 已经断开，这时返回 None。"""
         me = object()
+        with self._lock:
+            self._owner = (me, None)
         LOG.info("timer wait started")
         try:
             result = self._wait(me, gone)
         finally:
             with self._lock:
-                if self._owner is not None and self._owner[0] is me:
+                if self._mine(me):
                     self._owner = None
         status = "cancelled" if result is None else result["status"]
         if status in {"elapsed", "cancelled"}:
@@ -101,7 +112,7 @@ class TimerWaiter:
     def _wait(self, me: object, gone: Callable[[], bool]) -> dict[str, Any] | None:
         place = None  # 开始等的那个会话和步骤
         called = self.client.next_read()
-        limit = self.monotonic() + WAIT_SECONDS
+        start = self.monotonic()
         self.monitor.wake()
         while not gone():
             known = self.client.known()
@@ -111,8 +122,8 @@ class TimerWaiter:
             fresh = known.seq > called
             with self._lock:
                 reminded = key is not None and key == self._reminded
-                if self._taken(me, key) or (reminded and fresh):
-                    return _silent("already_handled", "这个计时已经在等或已经提醒过，不要说话，也不要再调用。")
+                if not self._mine(me) or (reminded and fresh):
+                    return _handled()
                 self._owner = (me, key)
             now_at = (known.state.session_id, known.state.focus_goal_id) if timer and known.state else None
             place = place or now_at
@@ -123,11 +134,14 @@ class TimerWaiter:
                 known = self.client.known()
                 if not gone() and self._timer(known.state, known.snapshot) == (key, 0.0):
                     with self._lock:
-                        self._reminded = key
-                    return _elapsed(online)
-                continue  # 刚被取消、换步或延长：按最新的状态重新判断
-            if self.monotonic() >= limit:
-                return _silent("waiting", "还没到点，现在再调用一次 wait_for_timer，不要说话。")
+                        if self._mine(me):
+                            self._reminded = key
+                            return _elapsed(online)
+                continue  # 刚被取消、换步、延长，或有了更新的请求：重新判断
+            waited = self.monotonic() - start
+            if waited >= WAIT_SECONDS and waited + left > WHOLE_SECONDS:
+                # 断网时提醒过又来等：读不到新状态，不能说还没到点。
+                return _handled() if reminded else _silent("waiting", WAITING)
             self.pause(TICK if reminded else min(TICK, max(left, 0.01)))
         return None
 

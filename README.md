@@ -8,7 +8,7 @@
 
 ## CPM Harness 工具清单
 
-`schemas/cpm-tools.json` 是可以直接合并到 `/root/o5_config.json` 的配置片段，结构为 `tools.custom.http`。每项已经包含 `name`、`description`、`url`、`parameters`、`foreground: true`、`background: false`、`timeoutSeconds` 和 `maxResultChars`。工具 URL 默认指向 `127.0.0.1:8765`。
+`schemas/cpm-tools.json` 是可以直接合并到 `/root/o5_config.json` 的配置片段，结构为 `tools.custom.http`。每项已经包含 `name`、`description`、`url`、`parameters`、`foreground: true`、`background: false`、`timeoutSeconds` 和 `maxResultChars`。预装 Harness 1.1.13 板上实测，`timeoutSeconds` 最大 120：从 121 起整个工具被跳过，模型看不到它，日志里只有一行「跳过 tools.custom」。工具 URL 默认指向 `127.0.0.1:8765`。
 
 Bridge 提供以下工具。
 
@@ -43,8 +43,8 @@ Bridge 提供以下工具。
 |---|---|---|
 | `elapsed` | 到点并核对过，不等 Backend 每 5 秒一次的扫描 | 马上原样说 `speech`，不得补充步骤已完成、已关火之类的话。只有两句固定的话：联网时「时间到了，看看这一步好了没有。好了就跟我说。」，断网时「时间到了，请去看一下。」 |
 | `cancelled` | 没有计时、计时被取消、换步、会话结束或换了会话 | 不说话 |
-| `already_handled` | 同一个计时已经有请求在等，或已经提醒过 | 不说话，不再调用 |
-| `waiting` | 等了 59 分钟还没到点（工具的 `timeoutSeconds` 是 3600） | 再调用一次 |
+| `already_handled` | 有更新的等待请求接手了，或这个计时已经提醒过 | 不说话，不再调用 |
+| `waiting` | 等了 110 秒还没到点（工具的 `timeoutSeconds` 是 120，预装 Harness 的上限）。从调用算起 115 秒内能到点的一次等到底，不返回这个 | 再调用一次 |
 
 - 等待按 Bridge 最后一次成功拿到的状态计时：后台拉取、`get_cooking_context` 和动作成功的返回都算，读取失败不影响它，所以设完计时马上断网也能按时提醒。
 - 到点时再读一次 Backend，核对会话、步骤和计时（含版本），总共最多等 1 秒：已取消、换步、结束或换了会话就不说话，已延长就继续等，读不到才按断网提醒。
@@ -52,7 +52,8 @@ Bridge 提供以下工具。
 - 延长或重设后按最新的计时继续等；到点后又延长的，到新的时间再提醒一次。暂停时 Backend 的计时照走，到点照样提醒。到点判断和 `/status` 的 `timer` 是同一个函数。
 - 模型可能忘了调用：`set_wait_timer` 成功的返回，以及 `get_cooking_context` 发现有计时没人等、也没提醒过时，都带 `next_step`，要求现在就调用 `wait_for_timer`。语音重启后靠它接上，重启期间刚好到点的也会补提醒。
 - Harness 断开后，等待的线程在 1 秒内退出。日志只记开始等、到点返回和取消。
-- 等待期间能否照常对话、`timeoutSeconds` 有没有更低的上限、到点后多久开口，都要在板上确认。
+- 模型会重叠调用，只留最新的那个请求：旧的在下一次检查时（最多半秒；正在到点核对时最多 1 秒）静默返回，不会两个都报到点。
+- 2026-12-22 板上用预装 1.1.13、假服务和合成语音试过：时限改成 120 后，设完计时 3 次都自动去等，到点 3 次都完整说出提醒，等待中能正常问答，单次挂 115 秒没有断开。返回 `waiting` 时会续上，但会插一句「还没到点，我再等一会儿」。
 
 ### taskPrompt
 
@@ -360,6 +361,8 @@ python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
 - 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。
+
+- 装完打开一次 NomaCook，**必须确认启动日志里没有「跳过 tools.custom」**：`last_run.log` 里不能有「有工具没有加载」这一行（页面看到 Harness 日志里的「跳过 tools.custom」就会记下来，带原因，屏幕上不提示）。有就说明模型少了工具，先别用。生成配置时也会检查每个工具的 `timeoutSeconds` 是 1–120 的整数，超出就报错，不生成。
 
 ### 排障
 

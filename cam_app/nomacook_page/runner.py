@@ -147,6 +147,9 @@ class App:
             event = parse_line(line)
             if event is None:
                 continue
+            if event.kind == "skipped":
+                self._report("有工具没有加载", event.text)  # 只进 last_run.log，不弹给用户
+                continue
             voice.apply(event, now, wall)
             if event.kind in {"dl", "flush"}:
                 continue  # 语音块每秒几十行：不为它马上重画，「在说」的小签等下一次定时检查（最多半秒）

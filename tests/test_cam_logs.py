@@ -46,6 +46,10 @@ REAL = {
         "link", "connecting"
     ),
     "12:00:00 INFO o5.session: WebSocket 已连接，等待排队/会话": Event("link", "connecting"),
+    # 2026-12-22 板上预装 1.1.13 的原文
+    "12:00:00 WARNING o5.custom: 跳过 tools.custom.http[5]: timeoutSeconds 或 maxResultChars 超出范围": Event(
+        "skipped", "跳过 tools.custom.http[5]: timeoutSeconds 或 maxResultChars 超出范围"
+    ),
     "12:00:01 INFO o5.session: session.created: id=abc": Event("link", "ready"),
     "12:00:01 INFO o5.session: state -> Ready (会话就绪)": Event("link", "ready"),
     "12:00:09 ERROR o5.session: 会话失败: 网络中断": Event("link", "failed"),

@@ -52,6 +52,8 @@ FAKE_HARNESS = textwrap.dedent(
             f.write(text + "\\n")
     if mode in ("stubborn", "stubborn_helper"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if mode == "skipped":
+        line("12:00:00 WARNING o5.custom: 跳过 tools.custom.http[5]: timeoutSeconds 或 maxResultChars 超出范围")
     line("12:00:00 INFO o5.session: 连接 wss://example.invalid（mode=omni）")
     if mode == "crash_early":
         sys.exit(1)  # 摄像头就绪之前就退出

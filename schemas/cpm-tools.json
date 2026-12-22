@@ -148,7 +148,7 @@
           },
           "foreground": true,
           "background": false,
-          "timeoutSeconds": 3600,
+          "timeoutSeconds": 120,
           "maxResultChars": 3800
         },
         {

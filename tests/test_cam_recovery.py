@@ -524,6 +524,18 @@ class OwnershipTest(Case):
         self.assertEqual(Path(self.paths.owner).read_text(), before)
 
 
+class SkippedToolTest(Case):
+    def test_tool_the_harness_skipped_is_written_to_last_run_log(self) -> None:
+        for mode, times in (("skipped", 1), ("normal", 0)):
+            with self.subTest(mode):
+                self.mode(mode)
+                device, err = self.run_quietly(FakeDevice(frames=20_000))
+                self.assertEqual(err.count("有工具没有加载"), times)
+                self.assertEqual(err.count("tools.custom.http[5]: timeoutSeconds 或 maxResultChars 超出范围"), times)
+                self.assertTrue(device.opened)
+                self.assertNotIn("没有加载", self.texts(device))
+
+
 class OccupiedTest(Case):
     """别的应用占着设备而拒绝启动：不开屏（屏幕可能正被它用着），只往 stderr 写一行，正常退出。"""
 

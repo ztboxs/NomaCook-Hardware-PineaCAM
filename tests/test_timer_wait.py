@@ -13,13 +13,14 @@ from cam_bridge.backend import BackendClient
 from cam_bridge.config import Config
 from cam_bridge.server import BridgeService, build_server
 from cam_bridge.status import StatusMonitor
-from cam_bridge.timer_wait import WAIT_SECONDS, TimerWaiter
+from cam_bridge.timer_wait import WAITING, TimerWaiter
 from tests.fake_backend import STEPS, Session, go_time
-from tests.test_bridge import MAX_CHARS, ROOT, BridgeCase, size
+from tests.test_bridge import MAX_CHARS, BridgeCase, size
 from tests.test_status import DUE, StatusCase
 
 ONLINE = "时间到了，看看这一步好了没有。好了就跟我说。"
 OFFLINE = "时间到了，请去看一下。"
+HARNESS_TIMEOUT = 120  # 预装 Harness 1.1.13 实测：timeoutSeconds 大于它，整个工具被跳过
 # Backend 4cef12e 自带菜谱的原文（docs/catalog/bundled-recipes-73f6e8c.json）。
 CLAIMS_DONE = "菜已装盘，热源关闭已由你明确确认。 请检查后明确告诉我“这一步完成了”；未完成或不确定请直接说明。"
 
@@ -43,7 +44,7 @@ class WaitCase(StatusCase):
         return BridgeService(client, monitor, TimerWaiter(monitor, pause=self.pause, monotonic=lambda: self.now))
 
     def pause(self, seconds: float) -> None:
-        self.assertLess(self.now, DUE + 2 * WAIT_SECONDS, "一直没有返回")
+        self.assertLess(self.now, DUE + 1000, "一直没有返回")
         self.now += seconds
         while self.events and self.events[0][0] <= self.now:
             self.events.pop(0)[1]()
@@ -145,12 +146,12 @@ class TimerWaitTest(WaitCase):
         self.set_timer()
 
         def extend() -> None:
-            self.backend.session.timer.update(due_at=iso(DUE + 60), timer_revision=2)
+            self.backend.session.timer.update(due_at=iso(DUE + 20), timer_revision=2)
             self.backend.session.control += 1
 
         self.change_unseen(extend)
         self.at(-10, lambda: setattr(self, "polling", True))
-        self.assert_reminded(self.wait(), DUE + 60, ONLINE)
+        self.assert_reminded(self.wait(), DUE + 20, ONLINE)
 
     def test_cancelled_before_due(self) -> None:
         self.set_timer()
@@ -210,10 +211,10 @@ class TimerWaitTest(WaitCase):
             with self.subTest(change=change):
                 self.backend.session, self.now, self.events = Session(), DUE - 90, []
                 self.set_timer()
-                self.at(30, lambda new=change: self.backend.session.timer.update(due_at=iso(DUE + 60), **new))
+                self.at(30, lambda new=change: self.backend.session.timer.update(due_at=iso(DUE + 20), **new))
                 self.assertEqual(self.wait()["status"], "elapsed")
-                self.assertGreaterEqual(self.now, DUE + 60 - 0.001)
-                self.assertLess(self.now, DUE + 61)
+                self.assertGreaterEqual(self.now, DUE + 20 - 0.001)
+                self.assertLess(self.now, DUE + 21)
 
     def test_offline_across_due_still_reminds_without_step_words(self) -> None:
         self.set_timer()
@@ -292,9 +293,9 @@ class TimerWaitTest(WaitCase):
             seen.extend([self.call("get_cooking_context"), self.call("wait_for_timer")])
 
         self.at(50, ask)
-        self.assert_reminded(self.wait(), DUE, ONLINE)
+        self.assert_silent(self.wait(), "already_handled")
         self.assertNotIn("next_step", seen[0])
-        self.assert_silent(seen[1], "already_handled")
+        self.assert_reminded(seen[1], DUE, ONLINE)
 
     def test_offline_without_any_known_timer_waits_for_an_answer(self) -> None:
         # Bridge 刚启动就断网：不知道有没有计时，不能当成已取消。
@@ -323,30 +324,109 @@ class TimerWaitTest(WaitCase):
         self.assert_silent(self.wait(), "already_handled")
         self.backend.session.elapse_timer()
         self.assert_silent(self.wait(), "already_handled")
+        self.assertLess(self.now, DUE + 5)  # 联网时马上回答，不挂到时限
         # 到点后又延长（Backend 把计时版本加 1）：到新的时间再提醒一次。
         self.backend.session.timer.update(status="scheduled", timer_revision=2, due_at=iso(DUE + 60))
         self.assertEqual(self.wait()["status"], "elapsed")
         self.assertGreaterEqual(self.now, DUE + 60 - 0.001)
 
-    def test_second_caller_returns_while_first_keeps_waiting(self) -> None:
-        self.set_timer()
-        second: list[dict] = []
-        self.at(50, lambda: second.append(self.call("wait_for_timer")))
-        self.assertEqual(self.wait()["status"], "elapsed")
-        self.assert_silent(second[0], "already_handled")
+    def overlap(self, seconds: float) -> tuple[dict, dict]:
+        """到点前 seconds 秒又来一个等待请求。返回 (旧的, 新的) 两个结果。"""
+        newer: list[dict] = []
+        self.at(seconds, lambda: newer.append(self.call("wait_for_timer")))
+        older = self.wait()
+        return older, newer[0]
 
-    def test_returns_waiting_before_harness_timeout_then_continues(self) -> None:
-        tools = json.loads((ROOT / "schemas/cpm-tools.json").read_text(encoding="utf-8"))
-        tool = next(t for t in tools["tools"]["custom"]["http"] if t["name"] == "wait_for_timer")
-        self.assertEqual(tool["timeoutSeconds"], 3600)
-        self.assertLess(WAIT_SECONDS, tool["timeoutSeconds"] - 30)
+    def test_only_the_newest_request_reminds(self) -> None:
+        for online in (True, False):
+            with self.subTest(online=online):
+                self.fresh()
+                self.set_timer()
+                if not online:
+                    self.at(60, self.cut_network)
+                older, newer = self.overlap(50)
+                self.assertEqual((newer["status"], newer["speech"]), ("elapsed", ONLINE if online else OFFLINE))
+                self.assert_silent(older, "already_handled")
+
+    def test_request_arriving_during_the_check_takes_over(self) -> None:
         self.set_timer()
-        self.backend.session.timer["due_at"] = iso(self.now + WAIT_SECONDS + 60)
-        start = self.now
-        self.assert_silent(self.wait(), "waiting")
-        self.assertLess(self.now - start, WAIT_SECONDS + 1)
+        client, newer = self.service.client, []
+        original = client.read_session
+
+        def read(deadline: float):  # noqa: ANN202
+            if self.now >= DUE - 0.001 and not newer:
+                newer.append(None)
+                newer[0] = self.call("wait_for_timer")
+            return original(deadline)
+
+        client.read_session = read
+        older = self.wait()
+        self.assertEqual(newer[0]["status"], "elapsed")
+        self.assert_silent(older, "already_handled")
+
+    def test_overlap_after_retiming_reminds_once_at_the_new_time(self) -> None:
+        for change in ({"timer_revision": 2}, {"timer_id": "again"}):
+            with self.subTest(change=change):
+                self.fresh()
+                self.set_timer()
+                self.at(50, lambda new=change: self.backend.session.timer.update(due_at=iso(DUE + 20), **new))
+                older, newer = self.overlap(49)
+                self.assert_reminded(newer, DUE + 20, ONLINE)
+                self.assert_silent(older, "already_handled")
+                self.assert_silent(self.wait(), "already_handled")
+
+    def far_timer(self, seconds: float) -> float:
+        """还有 seconds 秒到点的计时，返回到点时刻。"""
+        self.fresh()
+        self.set_timer()
+        due = self.now + seconds
+        self.backend.session.timer["due_at"] = iso(due)
+        self.monitor.refresh()
+        return due
+
+    def test_waits_in_parts_only_when_due_is_too_far(self) -> None:
+        due = self.far_timer(114.9)
+        self.assert_reminded(self.wait(), due, ONLINE)  # 115 秒以内一次等到底
+        for seconds in (116, 300):
+            with self.subTest(seconds=seconds):
+                due = self.far_timer(seconds)
+                parts = 0
+                while True:
+                    start, result = self.now, self.wait()
+                    if result["status"] != "waiting":
+                        break
+                    parts += 1
+                    self.assert_silent(result, "waiting")
+                    self.assertEqual(result["message"], WAITING)
+                    self.assertTrue(110 <= self.now - start < 111, self.now - start)
+                    self.assertIn("next_step", self.call("get_cooking_context"))  # 模型没续上时，靠它再提示
+                self.assertEqual(parts, seconds // 113)
+                self.assert_reminded(result, due, ONLINE)
+
+    def test_never_outlasts_the_harness_timeout(self) -> None:
+        # 等的途中不断延长、断网、已经提醒过，都要在工具时限之前返回。
+        def extended() -> None:
+            due = self.far_timer(100)
+            self.at(DUE - due + 5, lambda: self.backend.session.timer.update(due_at=iso(due + 12), timer_revision=2))
+
+        def unknown() -> None:
+            self.fresh()
+            self.service = self.make_service()
+            self.monitor = self.service.monitor
+            self.cut_network()
+
+        for name, prepare in (("extended", extended), ("unknown", unknown)):
+            with self.subTest(name):
+                prepare()
+                start = self.now
+                self.assertIn(self.wait()["status"], {"waiting", "elapsed"})
+                self.assertLess(self.now - start, HARNESS_TIMEOUT - 3)
+
+    def test_already_reminded_while_offline_is_not_called_waiting(self) -> None:
+        self.set_timer()
+        self.at(20, self.cut_network)
         self.assertEqual(self.wait()["status"], "elapsed")
-        self.assertLess(abs(self.now - start - WAIT_SECONDS - 60), 1)
+        self.assert_silent(self.wait(), "already_handled")
 
     def test_harness_gone_releases_the_timer(self) -> None:
         self.set_timer()
@@ -395,6 +475,23 @@ class HintTest(WaitCase):
         self.backend.session.elapse_timer()
         self.assertIn("next_step", self.call("get_cooking_context"))
         self.assertEqual(self.wait()["status"], "elapsed")
+
+    def test_context_hints_when_the_waiting_request_is_for_an_old_timer(self) -> None:
+        # 换步后马上设了新计时，旧的等待还没来得及返回：它不会接着等新的，要提示再调用。
+        self.set_timer()
+        seen: list[dict] = []
+
+        def move() -> None:
+            session = self.backend.session
+            old = session.timer
+            session.cancel_timer()
+            session.phone_confirm()
+            session.timer = {**old, "timer_id": "second", "step_ref": STEPS[1], "due_at": iso(DUE + 20)}
+            seen.append(self.call("get_cooking_context"))
+
+        self.at(50, move)
+        self.assert_silent(self.wait(), "cancelled")
+        self.assertIn("next_step", seen[0])
 
     def test_no_hint_for_cancelled_timer(self) -> None:
         self.set_timer()
@@ -491,6 +588,19 @@ class ServerWaitTest(BridgeCase):
         self.assertTrue(self.until(lambda: len(replies) >= 4))
         time.sleep(0.6)
         self.assertEqual([reply["status"] for reply in replies], ["already_handled"] * 4)
+
+    def test_overlapping_requests_get_one_reminder(self) -> None:
+        self.set_timer(1.5)
+        replies: dict[int, dict] = {}
+
+        def read(number: int, connection: http.client.HTTPConnection) -> None:
+            replies[number] = json.loads(connection.getresponse().read())
+
+        for number in range(4):
+            threading.Thread(target=read, args=(number, self.open("wait_for_timer")), daemon=True).start()
+            time.sleep(0.1)
+        self.assertTrue(self.until(lambda: len(replies) == 4))
+        self.assertEqual([replies[n]["status"] for n in range(4)], ["already_handled"] * 3 + ["elapsed"])
 
     def test_place_is_released_when_disconnected_before_anything_is_read(self) -> None:
         self.backend.snapshot_status = 503

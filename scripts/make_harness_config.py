@@ -28,6 +28,8 @@ FEEDER = "/maixapp/apps/nomacook/nomacook_page/feeder.py"
 HOME_CONFIG = "o5_config.json"
 # OTA 管理的目录，生成的配置不能放在里面（会被升级覆盖或干扰升级）。
 OTA_DIR = Path("/maixapp/modelbest")
+# 预装 Harness 1.1.13 板上实测（2026-12-22）：timeoutSeconds 从 121 起整个工具被跳过，只在日志里记一行。
+MAX_TIMEOUT = 120
 
 
 def task_prompt(readme: str) -> str:
@@ -35,6 +37,16 @@ def task_prompt(readme: str) -> str:
     if found is None:
         raise SystemExit("README 里没有找到 taskPrompt 代码块。")
     return found.group(1)
+
+
+def check_timeouts(tools: list[dict]) -> None:
+    for tool in tools:
+        value = tool.get("timeoutSeconds")
+        if type(value) is not int or not 1 <= value <= MAX_TIMEOUT:
+            raise SystemExit(
+                f"工具 {tool.get('name')} 的 timeoutSeconds 是 {value!r}，必须是 1–{MAX_TIMEOUT} 的整数。"
+                "预装 Harness 1.1.13 实测，超出时整个工具会被跳过，模型看不到它。没有生成配置。"
+            )
 
 
 def build(example: dict, prompt: str, tools: list[dict]) -> dict:
@@ -74,6 +86,7 @@ def generate(src: Path, example: Path, out: Path) -> dict:
     prompt = task_prompt((src / "README.md").read_text(encoding="utf-8"))
     with (src / "schemas" / "cpm-tools.json").open(encoding="utf-8") as file:
         tools = json.load(file)["tools"]["custom"]["http"]
+    check_timeouts(tools)
     config = build(base, prompt, tools)
     write_private(out, config)
     return config

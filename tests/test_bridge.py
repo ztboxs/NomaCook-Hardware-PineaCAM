@@ -568,7 +568,9 @@ class SchemaTest(unittest.TestCase):
             )
             self.assertTrue(item["foreground"])
             self.assertFalse(item["background"])
-            self.assertEqual(item["timeoutSeconds"], 3600 if item["name"] == "wait_for_timer" else 15)
+            # 预装 Harness 1.1.13 实测：大于 120 时整个工具被跳过，模型看不到。
+            self.assertLessEqual(item["timeoutSeconds"], 120)
+            self.assertEqual(item["timeoutSeconds"], 120 if item["name"] == "wait_for_timer" else 15)
             self.assertEqual(item["maxResultChars"], MAX_CHARS)
             self.assertEqual(item["parameters"], TOOL_SCHEMAS[item["name"]])
 
