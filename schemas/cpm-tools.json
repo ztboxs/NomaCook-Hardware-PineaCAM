@@ -138,7 +138,7 @@
         },
         {
           "name": "wait_for_timer",
-          "description": "等当前计时到点。set_wait_timer 成功后，或返回里有 next_step 时马上调用。到点才返回，等待时照常和用户对话。返回 elapsed 就马上原样说出 speech，不得补充步骤已完成、已关火之类的话；返回 waiting 就再调用一次；其他结果不要说话。",
+          "description": "等当前计时到点。set_wait_timer 成功后，或返回里有 next_step 时马上调用。到点才返回，等待时照常和用户对话。返回 elapsed 就马上原样说出 speech，不得补充步骤已完成、已关火之类的话；返回 waiting 时只说 speech，然后马上再调用一次；其他结果不要说话。",
           "url": "http://127.0.0.1:8765/tools/wait_for_timer",
           "parameters": {
             "type": "object",

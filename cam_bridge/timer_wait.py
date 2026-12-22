@@ -21,15 +21,36 @@ TICK = 0.5
 # 从调用算起 WHOLE_SECONDS 内能到点的一次等到底，不分段。再加上到点核对的 1 秒，仍在时限内。
 WAIT_SECONDS = 110.0
 WHOLE_SECONDS = 115.0
-# 到点时核对一次 Backend，最多等这么久。
+# 到点、或返回剩余时间之前核对一次 Backend，最多等这么久。
 CHECK_SECONDS = 1.0
 
 # 只用固定的话。菜谱的 completion_prompt 里有「热源关闭已由你明确确认」这样的检查条件，
 # 用户还没确认，不能念。断网时步骤可能已经在手机上变了，不提步骤。
 ONLINE = "时间到了，看看这一步好了没有。好了就跟我说。"
 OFFLINE = "时间到了，请去看一下。"
-# 没到点、要模型再等一段时返回的话。
-WAITING = "还没到点，现在再调用一次 wait_for_timer，不要说话。"
+# 没到点时让模型报剩余时间再接着等：板上试过，它每次都会插一句，做不到不说话，就给它一句有用的。
+WAIT_AGAIN = "现在就调用 wait_for_timer。"
+
+
+def _chinese(number: int) -> str:
+    """1 到 9999 的中文数字。"""
+    if number > 9999:
+        return str(number)
+    text, gap = "", False
+    for unit, name in ((1000, "千"), (100, "百"), (10, "十"), (1, "")):
+        digit = number // unit % 10
+        if digit:
+            text += ("零" if gap else "") + "零一二三四五六七八九"[digit] + name
+        gap = not digit and bool(text)
+    return text[1:] if text.startswith("一十") else text
+
+
+def remaining_speech(left: float) -> str:
+    """90 秒及以上按最近的整分钟，不到 90 秒按最近的 10 秒。"""
+    if left < 90:
+        return f"还剩大约{_chinese(max(1, int(left / 10 + 0.5)) * 10)}秒。"
+    minutes = int(left / 60 + 0.5)
+    return f"还剩大约{'两' if minutes == 2 else _chinese(minutes)}分钟。"
 
 
 def _silent(status: str, message: str) -> dict[str, Any]:
@@ -38,6 +59,12 @@ def _silent(status: str, message: str) -> dict[str, Any]:
 
 def _handled() -> dict[str, Any]:
     return _silent("already_handled", "这个计时已经在等或已经提醒过，不要说话，也不要再调用。")
+
+
+def _waiting(left: float) -> dict[str, Any]:
+    # 一直没读到过计时（刚启动就断网）：不知道还剩多久，不编。
+    speech = {} if left == math.inf else {"speech": remaining_speech(left)}
+    return {"ok": True, "status": "waiting", **speech, "next_step": WAIT_AGAIN}
 
 
 def _elapsed(online: bool) -> dict[str, Any]:
@@ -61,6 +88,7 @@ class TimerWaiter:
         self.pause = pause
         self.monotonic = monotonic
         self._lock = threading.Lock()
+        self._checking = threading.Lock()  # 核对线程拿着，读完才放：没读完的最多一个
         # 最新的那个等待请求和它等的计时（还没读到计时时是 None）；最近一次已经提醒过的计时。
         self._owner: tuple[object, tuple[Any, ...] | None] | None = None
         self._reminded: tuple[Any, ...] | None = None
@@ -129,41 +157,51 @@ class TimerWaiter:
             place = place or now_at
             if now_at != place or (place is None and fresh):
                 return _silent("cancelled", "这个计时不用提醒了，不要说话，也不要再等。")
-            if left <= 0 and not reminded:
+            waited = self.monotonic() - start
+            late = waited >= WAIT_SECONDS and waited + left > WHOLE_SECONDS
+            if late and reminded:
+                return _handled()  # 断网时提醒过又来等：读不到新状态，不能说还剩多久
+            if late or (left <= 0 and not reminded):
                 online = self._check()
+                if gone():
+                    return None
                 known = self.client.known()
-                if not gone() and self._timer(known.state, known.snapshot) == (key, 0.0):
-                    with self._lock:
-                        if self._mine(me):
+                newest, left = self._timer(known.state, known.snapshot) or (None, math.inf)
+                with self._lock:
+                    if self._mine(me) and newest == key and (key or not online):
+                        if left <= 0:
                             self._reminded = key
                             return _elapsed(online)
-                continue  # 刚被取消、换步、延长，或有了更新的请求：重新判断
-            waited = self.monotonic() - start
-            if waited >= WAIT_SECONDS and waited + left > WHOLE_SECONDS:
-                # 断网时提醒过又来等：读不到新状态，不能说还没到点。
-                return _handled() if reminded else _silent("waiting", WAITING)
+                        if late:
+                            return _waiting(left)
+                continue  # 刚被取消、换步、改时，或有了更新的请求：重新判断
             self.pause(TICK if reminded else min(TICK, max(left, 0.01)))
         return None
 
     def _check(self) -> bool:
-        """到点时再读一次 Backend，返回读成功没有。
+        """再读一次 Backend，返回读成功没有。
 
-        放在单独的线程里等：域名解析不受请求时限约束，卡住时也只等 CHECK_SECONDS。不持任何锁。
+        放在单独的线程里等：域名解析不受请求时限约束，卡住时也只等 CHECK_SECONDS，不挡别的工具。
+        上一次核对到时还没结束，就不再开新线程，按读不到算。
         """
+        end = time.monotonic() + CHECK_SECONDS
+        if not self._checking.acquire(timeout=CHECK_SECONDS):
+            return False
         done, read = threading.Event(), []
 
         def run() -> None:
             try:
                 seq = self.client.next_read()
-                found = self.client.read_session(time.monotonic() + CHECK_SECONDS)
+                found = self.client.read_session(end)
                 state = None if found is None else self.client.state_of(found[1], found[0])
                 self.client.record(seq, state, None if found is None else found[1])
                 read.append(True)
             except Exception as exc:  # 读不到就按断网提醒
                 LOG.warning("timer check failed: %s", type(exc).__name__)
             finally:
+                self._checking.release()
                 done.set()
 
         threading.Thread(target=run, name="timer-check", daemon=True).start()
-        done.wait(CHECK_SECONDS)
+        done.wait(max(0.0, end - time.monotonic()))
         return bool(read)
