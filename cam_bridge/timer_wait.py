@@ -163,8 +163,7 @@ class TimerWaiter:
                 speech = AFTER
             else:
                 return
-            if since > ANSWER_WITHIN:
-                self._asked = (key, now, speech)
+            self._asked = (key, now, speech)  # 每拦一次都重新计时：反问又从喇叭里说了一遍
         LOG.info("step confirmation asked back")
         message = f"没有提交。先问用户：{speech}必须等用户重新说一遍做完了，才能再次调用；不要自己再调用。"
         raise BridgeError(
@@ -229,6 +228,7 @@ class TimerWaiter:
                     if self._mine(me) and newest == key and (key or not online):
                         if left <= 0:
                             self._reminded, self._reminded_at = key, self.monotonic()
+                            self._asked = None  # 提醒之前的反问作废，要重新问
                             return _elapsed(online)
                         if late:
                             return _waiting(left)

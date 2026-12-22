@@ -674,7 +674,10 @@ class ConfirmGuardTest(WaitCase):
                 self.now += 3.9
                 self.assert_asked(self.confirm(ref), speech, ref)  # 4 秒内再来的多半是喇叭里的反问
                 self.assertEqual((self.confirms(), self.backend.session.step), (before, 0))
-                self.now += 0.1  # 从第一次反问算满 4 秒，中间那次不重新计时
+                self.now += 3.9  # 每拦一次都重新计时
+                self.assert_asked(self.confirm(ref), speech, ref)
+                self.assertEqual((self.confirms(), self.backend.session.step), (before, 0))
+                self.now += 4
                 self.assertTrue(self.confirm(ref)["accepted"])  # 同一个引用仍然能用
                 self.assertEqual((self.confirms(), self.backend.session.step), (before + 1, 1))
 
@@ -690,8 +693,20 @@ class ConfirmGuardTest(WaitCase):
                 self.assert_asked(self.confirm(ref), EARLY, ref)
                 self.now += 3
                 self.assert_asked(self.confirm(ref), EARLY, ref)  # 重新反问，重新计时
-                self.now += 1
+                self.now += 4
                 self.assertTrue(self.confirm(ref)["accepted"])
+
+    def test_reminder_voids_an_earlier_question(self) -> None:
+        self.running()
+        self.now = DUE - 8
+        self.assert_asked(self.confirm(ref := self.ref()), EARLY, ref)
+        self.assertEqual(self.wait()["status"], "elapsed")
+        self.now += 3  # 离上次反问 11 秒，但中间提醒过：重新问
+        self.assert_asked(self.confirm(ref), AFTER, ref)
+        self.assertEqual((self.confirms(), self.backend.session.step), (0, 0))
+        self.now += 4
+        self.assertTrue(self.confirm(ref)["accepted"])
+        self.assertEqual(self.backend.session.step, 1)
 
     def test_only_fifteen_seconds_after_the_reminder(self) -> None:
         for wait, asked in ((14.5, True), (15, False)):
