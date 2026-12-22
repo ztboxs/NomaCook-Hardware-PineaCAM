@@ -327,6 +327,48 @@ class TouchTest(StatusCase):
         self.assertEqual(body["base_control_revision"], snapshot["control_revision"])
         self.assertEqual(body["payload"], {"focus_goal_id": "prepare", "stage_revision": 0})
 
+    def test_previous_goes_back_one_step_on_the_same_path(self) -> None:
+        self.assertEqual(self.status()["session"]["buttons"], ["pause", "confirm"])  # 第一步没有上一步
+        self.touch("confirm")
+        self.touch("confirm")
+        self.assertEqual(self.status()["session"]["buttons"], ["previous", "pause", "confirm"])
+        snapshot = self.backend.session.snapshot()
+        result = self.touch("previous")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["action"], "correct_stage")
+        self.assertEqual(self.backend.session.step, 1)
+        (body,) = self.actions("correct_stage")
+        self.assertEqual(body["confirmation"], "explicit")
+        self.assertTrue(body["input_turn_ref"].startswith("touch-"))
+        self.assertEqual(body["base_control_revision"], snapshot["control_revision"])
+        nodes = [node["goal_id"] for node in snapshot["goal_graph"]["nodes"]]
+        self.assertEqual(
+            body["payload"], {"focus_goal_id": nodes[2], "stage_revision": 2, "target_goal_id": nodes[1]}
+        )
+
+    def test_previous_is_refused_when_it_cannot_apply(self) -> None:
+        # 第一步：没有目标，不发给 Backend。
+        self.assertFalse(self.touch("previous")["ok"])
+        self.touch("confirm")
+        ref = self.status()["session"]["view_ref"]
+        self.assertEqual(self.actions("correct_stage"), [])
+        # 屏幕显示第 2 步，手机上已经到第 3 步：不会退错步。
+        self.backend.session.phone_confirm()
+        self.assertFalse(self.touch("previous", ref)["ok"])
+        self.assertEqual(self.backend.session.step, 2)
+        # 菜谱里排在前面、但还没做过的步骤不能当目标。
+        good = self.backend.session.snapshot
+        for state, shown in (("pending", False), ("active", True)):
+            self.backend.session.control += 1
+            snapshot = good()
+            snapshot["goal_graph"]["nodes"][1]["state"] = state
+            self.backend.session.snapshot = lambda value=snapshot: value  # type: ignore[method-assign]
+            self.assertIs("previous" in self.status()["session"]["buttons"], shown, state)
+        self.backend.session.snapshot = good  # type: ignore[method-assign]
+        # 暂停时只有继续。
+        self.backend.session.status = "paused"
+        self.assertEqual(self.status()["session"]["buttons"], ["resume"])
+
     def test_each_touch_gets_new_ids(self) -> None:
         self.touch("pause")
         self.touch("resume")

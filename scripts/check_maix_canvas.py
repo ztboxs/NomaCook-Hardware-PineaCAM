@@ -17,12 +17,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "cam_app"), str(ROOT / "scripts")]
 
-from nomacook_page.canvas import HEIGHT, SIZES, UNDER, WIDTH, Color, alpha_of, glass  # noqa: E402
+from nomacook_page.canvas import HEIGHT, SIZES, UNDER, WIDTH, Color  # noqa: E402
 from nomacook_page.maix_device import MaixCanvas, load_fonts  # noqa: E402
-from nomacook_page.screens import INK, WHITE, draw  # noqa: E402
+from nomacook_page.screens import BUTTON_H, CORAL, INK, WHITE, draw  # noqa: E402
 from render_cam_pages import NOW, samples  # noqa: E402
 
-ALPHAS = (1, 64, 110, 128, 140, 150, 168, 170, 176, 190, 205, 222, 230, 232, 240, 254, 255)
+ROUND_HEIGHTS = (3, 4, 5, 6, 7, 8, 26, 27, 38, 44, 45, BUTTON_H)
 
 
 class Shapes(MaixCanvas):
@@ -41,7 +41,7 @@ class Shapes(MaixCanvas):
 
 
 class Numbered(Shapes):
-    """同样的画法，每种颜色换成一个不透明的编号色：不透明时一定是直接替换，得到每个像素该是哪种颜色。"""
+    """同样的画法，每种颜色换成一个编号色，得到每个像素该是哪种颜色。"""
 
     def _color(self, color: Color):  # noqa: ANN202
         number = self.used.setdefault(color, len(self.used) + 1)
@@ -63,8 +63,8 @@ class Texts(MaixCanvas):
 
 def memory(color: Color) -> int:
     """这种颜色在 BGRA8888 图里的 32 位值。"""
-    r, g, b = color[:3]
-    return b | g << 8 | r << 16 | alpha_of(color) << 24
+    r, g, b = color
+    return b | g << 8 | r << 16 | 255 << 24
 
 
 def shown(value: int) -> str:
@@ -73,6 +73,31 @@ def shown(value: int) -> str:
 
 def split(value: int) -> tuple[int, int, int, int]:
     return value & 255, value >> 8 & 255, value >> 16 & 255, value >> 24
+
+
+def bulges(rows: list[list[bool]], x: int, y: int, w: int, h: int) -> str:
+    """rows 里画到的像素是不是正好一个 w×h 的圆角矩形（左上角在 x,y）：不超出、不缺边、两端圆滑。"""
+    spans = {i: [j for j, on in enumerate(row) if on] for i, row in enumerate(rows) if any(row)}
+    if not spans:
+        return "什么都没画出来"
+    top, bottom = min(spans), max(spans)
+    left, right = min(s[0] for s in spans.values()), max(s[-1] for s in spans.values())
+    if top < y or left < x or bottom > y + h - 1 or right > x + w - 1:
+        return f"超出 {w}×{h}：实际占 {right - left + 1}×{bottom - top + 1}"
+    if (left, top, right, bottom) != (x, y, x + w - 1, y + h - 1):
+        return f"不到 {w}×{h}：实际占 {right - left + 1}×{bottom - top + 1}"
+    insets = []
+    for i in range(y, y + h):
+        s = spans.get(i, [])
+        if not s or s[-1] - s[0] + 1 != len(s) or s[0] - x != x + w - 1 - s[-1]:
+            return f"第 {i - y} 行中间有缺口，或左右不对称"
+        insets.append(s[0] - x)
+    half = insets[: (h + 1) // 2]
+    if insets != insets[::-1] or half != sorted(half, reverse=True) or half[-1] != 0:
+        return "圆角不圆滑，或上下不对称"
+    if h >= 5 and insets.count(0) < 3:
+        return "两端正中凸出一个尖"
+    return ""
 
 
 class Check:
@@ -116,7 +141,7 @@ class Check:
         return values
 
     def texts(self, name: str, paint, bare: array) -> None:  # noqa: ANN001
-        """文字：只落在底板上（落在全透明处会有黑边），颜色和 alpha 都在底板和文字颜色之间，不打洞。"""
+        """文字：只落在底板上（落在全透明处会有黑边），颜色在底板和文字颜色之间；整屏只有全透明和不透明。"""
         canvas = self.canvas(Texts)
         paint(canvas)
         values = self.pixels(canvas)
@@ -126,7 +151,7 @@ class Check:
         for old, new in pairs:
             o, n = split(old), split(new)
             between = any(all(min(a, c) - 1 <= b <= max(a, c) + 1 for a, b, c in zip(o, n, ink)) for ink in inks)
-            if o[3] == 0 or n[3] < o[3] - 1 or not between:
+            if o[3] == 0 or n[3] != 255 or not between:
                 wrong.add((old, new))
         if wrong:
             i = next(i for i, pair in enumerate(zip(bare, values)) if pair in wrong)
@@ -153,19 +178,18 @@ class Check:
         )
 
     def panels(self) -> None:
-        """各种不透明度的圆角底板和带描边的按钮。"""
+        """叠在别的颜色上的圆角卡片和带描边的按钮。"""
 
         def paint(canvas) -> None:  # noqa: ANN001
-            for i, alpha in enumerate(ALPHAS):
-                x, y = 8 + i % 4 * 158, 8 + i // 4 * 94
-                canvas.round_rect(x, y, 70, 84, 18, glass(INK, alpha))
-                canvas.outline(x + 76, y, 76, 84, 38, glass(WHITE, alpha), glass(INK, 256 - alpha))
+            canvas.rect(0, 0, WIDTH, 200, CORAL)
+            canvas.round_rect(20, 150, 200, 100, 14, INK)
+            canvas.outline(240, 150, 200, 84, 42, WHITE, INK)
 
-        self.shapes("各种不透明度的底板", paint)
+        self.shapes("卡片和描边", paint)
 
     def edges(self) -> None:
         """矩形的边正好在该在的位置，越界的部分裁掉、不报错。"""
-        color = glass(INK, 176)
+        color = INK
         for x, y, w, h in ((10, 20, 30, 40), (5, 5, 1, 9), (600, 460, 100, 90), (-20, -10, 50, 30)):
             canvas = self.canvas()
             canvas.rect(x, y, w, h, color)
@@ -181,6 +205,17 @@ class Check:
                 if value != (want if inside else 0)
             ]
             self.differ(f"矩形 {x},{y},{w},{h}", values, wrong)
+
+    def rounds(self) -> None:
+        """圆角条和按钮的两端：不比条身高，不鼓、不缺。"""
+        for h in ROUND_HEIGHTS:
+            canvas = self.canvas()
+            canvas.round_rect(20, 30, 120, h, h, INK)
+            values = self.pixels(canvas)
+            rows = [[value != 0 for value in values[i * WIDTH : i * WIDTH + 160]] for i in range(h + 60)]
+            found = bulges(rows, 20, 30, 120, h)
+            if found:
+                self.problems.append(f"高 {h} 的圆角条：{found}")
 
     def strings(self) -> None:
         """string_size 量的宽度盖得住画出来的字；字顶离 y 多远只记下来，和电脑渲染的 PNG 对照。"""
@@ -216,7 +251,7 @@ class Check:
                 self.problems.append(f"单层：放大后的角 ({right},{bottom}) 应该是 {want}，实际 {tuple(data[i:i + 3])}")
 
     def run(self) -> list[str]:
-        for step in (self.edges, self.panels, self.pages, self.strings, self.single_layer):
+        for step in (self.edges, self.rounds, self.panels, self.pages, self.strings, self.single_layer):
             try:
                 step()
             except Exception as exc:
@@ -233,7 +268,7 @@ def main() -> int:
         print(note)
     for problem in problems:
         print("不一致：" + problem)
-    print(f"没通过，{len(problems)} 处不一致" if problems else "通过：每种底板、按钮和文字的像素都和设计一致")
+    print(f"没通过，{len(problems)} 处不一致" if problems else "通过：每块卡片、按钮和文字的像素都和设计一致，没有半透明，圆角不鼓")
     return 1 if problems else 0
 
 

@@ -197,10 +197,8 @@ MIN_SPEAK = 1.5
 MAX_SPEAK = 50.0  # 口播回合最多 200 字（app.rs truncate_chars）
 OPEN_SPEAK = 30.0
 MAX_LAG = 2.0  # trace 时间戳和本机读到的时间最多差这么多才拿来校正，超出就当刚到
-# 字幕：保留到下一句出现，或说完后 SUBTITLE_HOLD 秒没有新内容，再用 SUBTITLE_FADE 秒淡出。
+# 字幕：保留到下一句出现，或说完后 SUBTITLE_HOLD 秒没有新内容。
 SUBTITLE_HOLD = 20.0
-SUBTITLE_FADE = 2.0
-TOOL_TIMEOUT = 20.0
 
 
 def speaking_seconds(text: str) -> float:
@@ -219,7 +217,7 @@ def speaking_seconds(text: str) -> float:
 
 
 class Voice:
-    """Harness 的连接、在说/在听、字幕、正在调用的工具。"""
+    """Harness 的连接、在说/在听、字幕。"""
 
     def __init__(self) -> None:
         self.link = "starting"
@@ -230,9 +228,6 @@ class Voice:
         self.speaking_until = 0.0
         self.turn_start: float | None = None  # 这一轮开始出声的时间（播放通道就绪），不知道就是 None
         self.traced = False  # 见过 dl/flush trace：改用实际语音时长
-        self.tool = ""
-        self.tool_since = 0.0
-        self.finished_tools = 0
 
     def apply(self, event: Event, now: float, wall: float | None = None) -> None:
         """now 是本机单调时钟；wall 是读到这一行时的 unix 时间，用来按 trace 时间戳校正读取延迟。"""
@@ -271,17 +266,12 @@ class Voice:
             else:
                 self.speaking_until = min(self.speaking_until, at)
                 self.cut = True
-        elif kind == "tool_start":
-            self.tool, self.tool_since = event.text, now
-        elif kind == "tool_done":
-            self.tool = ""
-            self.finished_tools += 1
         elif kind == "link":
             self.link = event.text
             if event.text == "ready":
                 self.ever_ready = True
             if event.text in {"failed", "closed"}:
-                self.speaking_until, self.subtitle, self.tool, self.turn_start = 0.0, "", "", None
+                self.speaking_until, self.subtitle, self.turn_start = 0.0, "", None
 
     @staticmethod
     def _arrival(event: Event, now: float, wall: float | None) -> float:
@@ -293,19 +283,8 @@ class Voice:
     def speaking(self, now: float) -> bool:
         return now < self.speaking_until
 
-    def caption(self, now: float) -> tuple[str, float]:
-        """当前要显示的字幕和不透明度（1 为完全显示）。说完 SUBTITLE_HOLD 秒后淡出，淡完清掉。"""
-        if not self.subtitle:
-            return "", 0.0
-        fade_at = max(self.subtitle_at, self.speaking_until) + SUBTITLE_HOLD
-        if now < fade_at:
-            return self.subtitle, 1.0
-        if now < fade_at + SUBTITLE_FADE:
-            return self.subtitle, 1 - (now - fade_at) / SUBTITLE_FADE
-        self.subtitle = ""
-        return "", 0.0
-
-    def current_tool(self, now: float) -> str:
-        if self.tool and now - self.tool_since > TOOL_TIMEOUT:
-            self.tool = ""
-        return self.tool
+    def caption(self, now: float) -> str:
+        """当前要显示的字幕。说完 SUBTITLE_HOLD 秒后清掉。"""
+        if now >= max(self.subtitle_at, self.speaking_until) + SUBTITLE_HOLD:
+            self.subtitle = ""
+        return self.subtitle

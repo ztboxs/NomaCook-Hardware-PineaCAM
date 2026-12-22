@@ -11,9 +11,8 @@
 - 当前步骤的计时已到点 → 时间到屏（本机倒数到零就算，不等 Backend 标记）；计时进行中 → 计时屏；
   其余（含暂停）→ 做菜中屏。时间到只是提醒，步骤仍要用户确认。
 
-收起 / 展开：每次打开都是展开的。只有做菜中、计时、摆放确认三屏能收起；进入摆放确认、开始做菜、
-开始计时各自动展开一次（之后可以再收起），有触摸结果时也展开。时间到、断网、待机、做完和提示屏
-不管收没收起都整屏显示。
+收起 / 展开：每次打开都是展开的，之后只听用户的，不自动改。时间到、断网、语音停了、待机、做完和提示屏
+不管收没收起都整屏显示，过后回到用户选的样子。
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from __future__ import annotations
 from typing import Any
 
 from .logs import Voice
-from .screens import AMBER, CORAL, GREEN, MUTED, OFFLINE_TEXT, SAGE, Button, Line, Page
+from .screens import OFFLINE_TEXT, STEP_BUTTONS, Button, Page
 
 BRIDGE_GRACE = 3.0
 BACKEND_GRACE = 5.0
@@ -31,7 +30,6 @@ EXIT_CONFIRM = 3.0
 # 按下后一直没有结果时，按钮恢复可点（Bridge 每个动作最长 12 秒）。
 PENDING_LIMIT = 16.0
 UNKNOWN_TEXT = "没有等到结果，不确定有没有生效，请看手机上的步骤。"
-READ_TOOLS = {"get_cooking_context"}
 # 换步骤之前就到的字幕在新步骤里不再显示，不让上一步的话盖在新步骤上。
 # 留 2 秒余量：确认步骤的那句口播可能比屏幕读到新步骤早一点点到。
 STEP_GRACE = 2.0
@@ -81,10 +79,8 @@ class Controller:
         self.step_since = float("-inf")
         self.collapsed = False
         self.picture = False  # 取景画面在不在屏幕上，由主循环告诉
-        self._placing = False
         self._screen = ""
         self._timeup_since = 0.0
-        self._dismissed: object = None  # 点过「收起」的那条按钮结果：不再把页面顶开
 
     # 输入
 
@@ -100,10 +96,6 @@ class Controller:
             if self._step_key is not _UNSET:
                 self.step_since = fetched_at
             self._step_key = key
-        placing = session is not None and session.get("state") == "not_started"
-        if placing != self._placing:
-            self._placing = placing
-            self.collapsed = False  # 进入摆放、开始做菜：都从展开开始
 
     def harness_exited(self, code: int, clean: bool = True) -> None:
         self.harness_exit = code
@@ -161,65 +153,36 @@ class Controller:
         status = self.status or {}
         age = status.get("refresh_age_seconds")
         if status.get("backend_reachable") is False and (not wait or age is None or age >= BACKEND_GRACE):
-            return "网络断了", ""
+            return "网络断了", OFFLINE_TEXT
         if not wait and status.get("backend_reachable") is None:
             return "正在重新连接", "NomaCook Bridge 刚启动，正在读取最新步骤。也可以在手机上继续。"
         if self.voice.ever_ready and self.voice.link in {"connecting", "reconnecting"}:
-            return "网络断了", "先关小火。语音连接恢复后会回到这一步，\n也可以在手机上继续。"
+            return "网络断了", "先关小火。语音连接恢复后会回到这一步，也可以在手机上继续。"
         return None
 
-    def _line(self, now: float, session: dict[str, Any] | None) -> Line | None:
-        """触摸结果优先，其次是语音状态。"""
+    def _toast(self, now: float) -> str:
         if self.toast and now >= self.toast[2]:
             self.toast = None
-        if self.toast:
-            text, ok, _ = self.toast
-            return Line(text, SAGE if ok else CORAL, "toast")
-        return self._status(now, session)
-
-    def _status(self, now: float, session: dict[str, Any] | None) -> Line | None:
-        """在说、在听、正在调用工具、启动中、已暂停。字幕另外显示，不和这一行抢位置。"""
-        if self.voice.speaking(now):
-            return Line("在说", CORAL)
-        tool = self.voice.current_tool(now)
-        if tool:
-            return Line("正在读取步骤…" if tool in READ_TOOLS else "正在提交…", AMBER)
-        if not self.voice.ever_ready or self.voice.link != "ready":
-            return Line("语音启动中…", MUTED)
-        if session is None:
-            return None
-        if session.get("state") == "paused":
-            return Line("已暂停 · 说“继续”或点继续", MUTED)
-        step = session.get("step") or {}
-        if step.get("awaiting_confirmation"):
-            return Line("在听 · 说“好了”进入下一步", GREEN)
-        return Line("在听", GREEN)
+        return self.toast[0] if self.toast else ""
 
     def page(self, now: float) -> Page:
         page = self._page(now)
-        if page.screen == "timer" and self._screen != "timer":
-            self.collapsed = False  # 开始计时：收起着也弹出来
         if page.screen == "timeup":
             if self._screen != "timeup":
                 self._timeup_since = now
             shown = now - self._timeup_since
             page.flash = shown < FLASH_SECONDS and int(shown / FLASH_HALF) % 2 == 0
         self._screen = page.screen
-        page.collapsed = self.collapsed and not self._popped()  # 哪些屏能收起由 screens.draw 决定
+        page.collapsed = self.collapsed
         return page
-
-    def _popped(self) -> bool:
-        """按钮结果暂时把收起的页面顶开（不改收起状态，结果过后照旧收起）。"""
-        return self.toast is not None and self.toast is not self._dismissed
 
     def _page(self, now: float) -> Page:
         self._expire(now)
-        armed = now < self.exit_armed_until
         if self.notice is not None:
-            return Page("notice", heading=self.notice[0], detail=self.notice[1], exit_armed=armed)
+            return Page("notice", heading=self.notice[0], detail=self.notice[1])
         if self.harness_exit is not None:
             if not self.harness_clean:
-                detail = "后台还有语音程序没退出，不能重启。请退出 NomaCook，等一会儿再打开；还不行就重启设备。"
+                detail = "后台还有语音程序没退出，不能重启。请先退出，等一会儿再打开；还不行就重启设备。"
                 buttons = []
             elif self.restart_used:
                 detail = "已经重启过。请退出后重新打开 NomaCook，或在手机上继续。"
@@ -238,27 +201,20 @@ class Controller:
                 return self._blocked_timeup(heading, detail, buttons)
             return Page("notice", heading=heading, detail=detail, buttons=buttons, pending=self.pending)
         session = self._session()
-        line = self._line(now, session)
         base = self._base(session)
-        base.line, base.pending, base.exit_armed = line, self.pending, armed
-        base.status = line if line is None or line.kind != "toast" else self._status(now, session)
-        base.subtitle, base.subtitle_alpha = self.voice.caption(now)
-        if base.subtitle and self._stale_subtitle(now):
-            base.subtitle, base.subtitle_alpha = "", 0.0  # 上一步的话，不留在新步骤上
+        base.toast, base.pending = self._toast(now), self.pending
+        if not self._stale_subtitle(now):  # 上一步的话，不留在新步骤上
+            base.subtitle = self.voice.caption(now)
         base.speaking = self.voice.speaking(now)
         time_up = self._time_up(now)
         offline = self._offline(now, wait=not time_up)
         if offline is not None:
             if time_up:
-                detail = (offline[1] or OFFLINE_TEXT).replace("\n", "") + "恢复后再确认这一步。"
-                page = self._blocked_timeup(offline[0], detail, [])
-                page.exit_armed = armed
-                page.line = line if line is not None and line.kind == "toast" else None
+                page = self._blocked_timeup(offline[0], offline[1] + "恢复后再确认这一步。", [])
+                page.toast = base.toast
                 return page
             base.screen, base.heading, base.detail = "offline", offline[0], offline[1]
             base.buttons = []
-            if line is not None and line.kind == "hint":
-                base.line = None
             return base
         if session is None:
             ended = (self.status or {}).get("ended")
@@ -277,7 +233,7 @@ class Controller:
             return base
         state = session.get("state")
         if state == "not_started":
-            base.screen, base.picture = "placement", self.picture
+            base.screen = "placement"
             return base
         if state in {"completed", "stopped"}:
             base.screen, base.variant = "done", str(state)
@@ -331,7 +287,7 @@ class Controller:
         return now >= max(voice.subtitle_at, voice.speaking_until) + STEP_LINGER
 
     def _base(self, session: dict[str, Any] | None) -> Page:
-        page = Page("main")
+        page = Page("main", picture=self.picture)
         if session is None:
             return page
         step = session.get("step") or {}
@@ -339,9 +295,10 @@ class Controller:
         page.index = step.get("index") if isinstance(step.get("index"), int) else None
         page.count = step.get("count") if isinstance(step.get("count"), int) else None
         page.title = str(step.get("title") or "")
+        page.todo = "".join(str(text) for text in step.get("instructions") or [])
         page.prompt = str(step.get("completion_prompt") or "")
         page.paused = session.get("state") == "paused"
-        page.buttons = [name for name in session.get("buttons") or [] if name in {"pause", "resume", "confirm"}]
+        page.buttons = [name for name in session.get("buttons") or [] if name in STEP_BUTTONS]
         return page
 
     # 触摸
@@ -356,9 +313,7 @@ class Controller:
             if not button.hit(x, y):
                 continue
             if button.name == "fold":
-                # 按屏上的样子翻转：按钮结果把页面顶开时点「收起」也立刻收起，这条结果不再顶开。
-                self.collapsed = not (self.collapsed and not self._popped())
-                self._dismissed = self.toast
+                self.collapsed = not self.collapsed
                 return None
             if button.name == "exit":
                 return self._exit(now)

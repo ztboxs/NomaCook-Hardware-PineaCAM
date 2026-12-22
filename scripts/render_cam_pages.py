@@ -1,8 +1,9 @@
 """在电脑上把 CAM 页面渲染成 PNG，供审查布局。不需要 MaixPy。
 
 数据走和板上相同的路径：/status 样例 + Harness 日志样例 → Controller → 绘制。
-取景式的界面层叠在示意厨房图上（render_viewfinder_mockups.kitchen，Pillow 画的，不是照片）；
-名字带 -no-picture 的是没有取景画面时的样子（深色底）。
+画面是示意厨房（sample_kitchen.py，Pillow 画的，不是照片）；名字带 -no-picture 的是没有取景画面时的样子。
+light-counter、dark-counter、glare 三组是同一屏在浅色台面、深色台面、强光下收起和展开的样子，
+zoom- 开头的是按钮端部和进度条端部放大 4 倍。
 需要 Pillow 和思源黑体 SourceHanSansCN-Regular.otf（板上自带，电脑上用 --font 指定）。
 
     python scripts/render_cam_pages.py --font /path/SourceHanSansCN-Regular.otf --out docs/cam-page
@@ -40,7 +41,7 @@ SESSION = {
     "dish_id": "tomato_egg",
     "step": STEP,
     "timer": None,
-    "buttons": ["pause", "confirm"],
+    "buttons": ["previous", "pause", "confirm"],
     "view_ref": "view-sample",
 }
 STATUS = {
@@ -92,14 +93,13 @@ def controller(value: dict | None, log: list[str] = READY, **extra: object) -> C
         if event is not None:
             c.voice.apply(event, NOW - 0.5 - (stamps[-1] - stamp))
     c.update_status(value, NOW, None)
+    c.picture = True
     for key, item in extra.items():
         setattr(c, key, item)
     return c
 
 
 def collapse(c: Controller) -> Controller:
-    """先显示一次（开始计时的自动展开已经发生），再点「收起」。"""
-    c.page(NOW)
     c.collapsed = True
     return c
 
@@ -114,7 +114,7 @@ def samples() -> dict[str, Controller]:
     timer = {"status": "scheduled", "remaining_seconds": 150, "elapsed": False, "for_current_step": True}
     elapsed = {**timer, "remaining_seconds": 0, "elapsed": True}
     waiting = status(state="not_started", buttons=[], backend_status="ready")
-    third = {"index": 3, "title": "炒番茄", "completion_prompt": "看看番茄软了没有。"}
+    third = {"index": 3, "title": "炒番茄", "instructions": ["番茄下锅，中火炒到变软、出汁。"], "completion_prompt": "看看番茄软了没有。"}
     # 预装 Harness 的日志顺序：播放通道就绪（开始出声）→ 一句话收齐后才写口播回合。
     playback = ["10:00:05 INFO o5.audio_io: 播放通道就绪: 24000 Hz"]
     speaking = READY + playback + ["10:00:09 INFO o5.main: [口播回合] 好的，鸡蛋已经盛出来了。下一步炒番茄，先把番茄切块。"]
@@ -124,13 +124,16 @@ def samples() -> dict[str, Controller]:
     ]
     timer_turn = READY + ["10:00:09 INFO o5.main: [口播回合] 计时开始了，两分半。番茄炒软出汁就差不多了，这期间别让它粘锅。"]
     return {
-        "1-placement": controller(waiting, picture=True),
-        "1-placement-collapsed": collapse(controller(waiting, picture=True)),
-        "1-placement-no-picture": controller(waiting),
+        "1-placement": controller(waiting),
+        "1-placement-collapsed": collapse(controller(waiting)),
+        "1-placement-no-picture": controller(waiting, picture=False),
         "2-main": controller(status()),
         "2-main-speaking": controller(status(), speaking),
         "2-main-speaking-long": controller(status(), long_turn),
-        "2-main-no-picture": controller(status(), speaking),
+        "2-main-first-step": controller(status(buttons=["pause", "confirm"], step={"index": 1, "title": "准备食材", "instructions": ["鸡蛋打散，番茄切块。"]})),
+        "2-main-submitting": controller(status(), pending="confirm", pending_since=NOW),
+        "2-main-no-picture": controller(status(), speaking, picture=False),
+        "2-main-collapsed-no-picture": collapse(controller(status(), picture=False)),
         "2-main-collapsed": collapse(controller(status(), speaking)),
         "2-main-paused": controller(status(state="paused", buttons=["resume"], backend_status="paused")),
         "2-main-touch-failed": controller(
@@ -139,7 +142,6 @@ def samples() -> dict[str, Controller]:
         ),
         "3-timer": controller(status(timer=timer, step=third)),
         "3-timer-subtitle": controller(status(timer=timer, step=third), timer_turn),
-        "3-timer-collapsed": collapse(controller(status(timer=timer, step=third))),
         "4-timeup": settled(controller(status(timer=elapsed, step=third))),
         "4-timeup-flash": controller(status(timer=elapsed, step=third)),
         "4-timeup-paused": settled(controller(
@@ -199,15 +201,27 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(ROOT / "scripts"))
-    from render_viewfinder_mockups import kitchen
+    from sample_kitchen import kitchen
 
-    picture = kitchen()
-    for name, c in samples().items():
+    def save(name: str, c: Controller, picture) -> PillowCanvas:  # noqa: ANN001
         canvas = PillowCanvas(args.font)
         page = c.page(NOW)
         draw(canvas, page)
-        canvas.save(str(out / f"{name}.png"), None if name.endswith("-no-picture") else picture)
+        canvas.save(str(out / f"{name}.png"), picture)
         print(f"{name}.png  {page.screen}")
+        return canvas
+
+    picture = kitchen()
+    pages = samples()
+    for name, c in pages.items():
+        save(name, c, None if name.endswith("-no-picture") else picture)
+    for look in ("light-counter", "dark-counter", "glare"):
+        save(f"{look}-collapsed", pages["2-main-collapsed"], kitchen(look))
+        canvas = save(f"{look}-expanded", pages["3-timer"], kitchen(look))
+    whole = canvas.composite(picture)
+    for name, box in {"zoom-button-ends": (300, 380, 440, 472), "zoom-progress-ends": (24, 70, 164, 110)}.items():
+        part = whole.crop(box)
+        part.resize((part.width * 4, part.height * 4), 0).save(out / f"{name}.png", optimize=True)
     if args.icon:
         icon(args.font, Path(args.icon))
 

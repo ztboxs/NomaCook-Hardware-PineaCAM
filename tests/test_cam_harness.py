@@ -517,51 +517,19 @@ class RunnerTest(Fixture):
         app = App(device, self.paths, harness=Harness(self.paths), link=link, home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
         return app, link
 
-    def test_trace_lines_redraw_only_when_speaking_changes(self) -> None:
+    def test_trace_lines_do_not_redraw(self) -> None:
+        # 语音块每秒几十行，屏幕上没有随它变的内容：不触发重画，在说还是在听照样记着（字幕保留多久要用）。
         app, _ = self.app(FakeDevice())
-        clock = [100.0]
-        app.clock = lambda: clock[0]
+        app.clock = lambda: 100.0
         app.dirty = False
         dl = "12:00:07 INFO trace: [trace] 1 dl bytes=48000 rate=24000"  # 1 秒语音
-        app._apply([dl])
-        self.assertTrue(app.dirty)  # 从在听变在说
-        self.assertTrue(app.controller.voice.speaking(100.5))
-        app._draw(clock[0])  # 屏幕上现在是「在说」
         app._apply([dl, "12:00:07 INFO trace: [trace] 1 mic_unit rms=812", dl])
-        self.assertFalse(app.dirty)  # 仍在说：语音块不触发重画
+        self.assertTrue(app.controller.voice.speaking(100.5))
         app._apply(["12:00:08 INFO trace: [trace] 1 flush"])
-        self.assertTrue(app.dirty)
         self.assertFalse(app.controller.voice.speaking(100.0))
-
-    def test_small_trace_chunks_redraw_only_when_shown_state_changes(self) -> None:
-        # 每 30ms 到一块 30ms 的语音、读日志晚 5ms：读到时上一块刚放完，但屏幕上一直是「在说」，不该每帧重画。
-        device = FakeDevice()
-        app, _ = self.app(device)
-        clock = [100.0]
-        app.clock = lambda: clock[0]
-        app._draw(clock[0])
-        before = device.shown
-        for _ in range(100):
-            clock[0] += 0.03
-            ms = int((time.time() - 0.005) * 1000)
-            app._apply([f"12:00:07 INFO trace: [trace] {ms} dl bytes=1440 rate=24000"])
-            if app.dirty:
-                app._draw(clock[0])
-        self.assertLessEqual(device.shown - before, 2)
-        self.assertTrue(app.shown_speaking)
-        # 放完后不再有语音块：下一次读日志就重画成在听，不用等定时刷新。
-        clock[0] += 1.0
-        app._apply([])
+        self.assertFalse(app.dirty)
+        app._apply(["12:00:09 INFO o5.main: [口播回合] 好的。"])
         self.assertTrue(app.dirty)
-
-    def test_playback_ready_shows_speaking_without_trace(self) -> None:
-        app, _ = self.app(FakeDevice())
-        clock = [100.0]
-        app.clock = lambda: clock[0]
-        app.dirty = False
-        app._apply(["12:00:07 INFO o5.audio_io: 播放通道就绪: 24000 Hz"])
-        self.assertTrue(app.dirty)
-        self.assertTrue(app.controller.voice.speaking(110.0))
 
     def test_harness_starts_before_screen_and_everything_is_released(self) -> None:
         device = FakeDevice(frames=40)
@@ -605,7 +573,7 @@ class RunnerTest(Fixture):
         self.assertFalse((Path(self.paths.app_dir) / "started.json").exists())
 
     def test_touch_goes_to_bridge_with_shown_view(self) -> None:
-        device = FakeDevice(taps=[(100, 400)], frames=60)
+        device = FakeDevice(taps=[(270, 420)], frames=60)
         app, link = self.app(device)
         app.run()
         self.assertEqual(link.touched, [("pause", "view-9")])

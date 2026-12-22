@@ -686,7 +686,7 @@ class PreviewPageTest(Case):
 
         self.assertIn("没有摄像头画面", text())
         preview.write(self.paths.preview, preview.Frame(2, 1, 3, b"abcdef"))
-        self.assertIn("都要在画面里", text())
+        self.assertIn("都在画面里", text())
         now[0] += preview.STALE + 0.1
         app.next_frame = now[0] + 100  # 不靠定时刷新
         self.assertIn("没有摄像头画面", text())
@@ -717,11 +717,10 @@ class PreviewPageTest(Case):
         preview.write(self.paths.preview, preview.Frame(2, 1, 3, b"abcdef"))
         app.frame()
         self.assertIn("没有摄像头画面", device.canvases[-1].all_text())
-        self.assertEqual([b.name for b in app.controller.buttons], ["exit"])
         on_canvas[0] = True
         now[0] += 0.6
         app.frame()
-        self.assertIn("都要在画面里", device.canvases[-1].all_text())
+        self.assertIn("都在画面里", device.canvases[-1].all_text())
 
     def test_no_base_frames_once_exiting(self) -> None:
         now = [100.0]

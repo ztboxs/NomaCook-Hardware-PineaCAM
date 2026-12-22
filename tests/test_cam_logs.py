@@ -15,7 +15,6 @@ from nomacook_page.logs import (  # noqa: E402
     MAX_SPEAK,
     MIN_SPEAK,
     OPEN_SPEAK,
-    SUBTITLE_FADE,
     SUBTITLE_HOLD,
     Event,
     LogFollower,
@@ -262,7 +261,7 @@ class VoiceTest(unittest.TestCase):
         voice.apply(Event("speech", "好" * 40), 3.0)
         voice.apply(Event("interrupt"), 4.0)
         self.assertFalse(voice.speaking(4.0))
-        self.assertEqual(voice.caption(4.0), ("好" * 40, 1.0))
+        self.assertEqual(voice.caption(4.0), "好" * 40)
         # 打断后下一句开头 aplay 重建：重新开始在说。
         voice.apply(Event("playback"), 6.0)
         self.assertTrue(voice.speaking(6.0))
@@ -270,38 +269,24 @@ class VoiceTest(unittest.TestCase):
     def test_subtitle_kept_until_next_turn(self) -> None:
         voice = Voice()
         voice.apply(Event("speech", "第一句"), 0.0)
-        self.assertEqual(voice.caption(10.0), ("第一句", 1.0))
+        self.assertEqual(voice.caption(10.0), "第一句")
         voice.apply(Event("speech", "第二句"), 12.0)
-        self.assertEqual(voice.caption(12.0), ("第二句", 1.0))
+        self.assertEqual(voice.caption(12.0), "第二句")
 
-    def test_subtitle_fades_after_quiet(self) -> None:
+    def test_subtitle_goes_after_quiet(self) -> None:
         voice = Voice()
         voice.apply(Event("speech", "好" * 90), 0.0)  # 说到约 6.7 秒
         end = voice.speaking_until
-        self.assertEqual(voice.caption(end + SUBTITLE_HOLD - 0.1), ("好" * 90, 1.0))
-        text, alpha = voice.caption(end + SUBTITLE_HOLD + SUBTITLE_FADE / 2)
-        self.assertEqual(text, "好" * 90)
-        self.assertAlmostEqual(alpha, 0.5)
-        self.assertEqual(voice.caption(end + SUBTITLE_HOLD + SUBTITLE_FADE + 0.1), ("", 0.0))
-        self.assertEqual(voice.subtitle, "")
+        self.assertEqual(voice.caption(end + SUBTITLE_HOLD - 0.1), "好" * 90)
+        self.assertEqual(voice.caption(end + SUBTITLE_HOLD), "")
 
     def test_subtitle_held_while_still_speaking(self) -> None:
-        # 下一轮已经开始出声（还没收齐文字）：上一句字幕不淡出。
+        # 下一轮已经开始出声（还没收齐文字）：上一句字幕不消失。
         voice = Voice()
         voice.apply(Event("speech", "上一句"), 0.0)
         voice.apply(Event("playback"), 15.0)
-        self.assertEqual(voice.caption(40.0), ("上一句", 1.0))
+        self.assertEqual(voice.caption(40.0), "上一句")
 
-
-    def test_tools(self) -> None:
-        voice = Voice()
-        voice.apply(Event("tool_start", "pause_cooking"), 0.0)
-        self.assertEqual(voice.current_tool(1.0), "pause_cooking")
-        voice.apply(Event("tool_done", "pause_cooking", True), 2.0)
-        self.assertEqual(voice.current_tool(2.0), "")
-        self.assertEqual(voice.finished_tools, 1)
-        voice.apply(Event("tool_start", "get_cooking_context"), 3.0)
-        self.assertEqual(voice.current_tool(30.0), "")
 
     def test_link(self) -> None:
         voice = Voice()
@@ -311,7 +296,7 @@ class VoiceTest(unittest.TestCase):
         voice.apply(Event("speech", "好" * 20), 1.0)
         voice.apply(Event("link", "failed"), 2.0)
         self.assertFalse(voice.speaking(2.0))
-        self.assertEqual(voice.caption(2.0), ("", 0.0))
+        self.assertEqual(voice.caption(2.0), "")
         self.assertEqual(voice.link, "failed")
 
 

@@ -58,7 +58,6 @@ class App:
         self.next_frame = 0.0
         self.exit_requested = False
         self.unclean_shown = False  # 「后台还有语音程序没退出」的提示是否已经上过屏
-        self.shown_speaking = False  # 上一张上屏的画面是不是「在说」
         self.notice_until: float | None = None
         self.harness_started = False
         self.lock: int | None = None
@@ -143,12 +142,10 @@ class App:
                 continue
             voice.apply(event, now, wall)
             if event.kind in {"dl", "flush"}:
-                continue  # 语音块每秒几十行：整批处理完再和屏幕上显示的在说/在听比较
+                continue  # 语音块每秒几十行，屏幕上没有随它变的内容
             if event.kind == "tool_done":
                 # 语音动作之后马上刷新屏幕上的步骤。
                 self.link.refresh()
-            self.dirty = True
-        if voice.speaking(now) != self.shown_speaking:
             self.dirty = True
 
     # 循环
@@ -182,7 +179,7 @@ class App:
             self._restart(auto=True)  # 「正在自动重启」已经上屏
 
     def _show_picture(self) -> None:
-        """推取景画面。画面有没有真的上屏变了就重画界面：摆放页没有画面时要明说。"""
+        """推取景画面。画面有没有真的上屏变了就重画界面：没有画面时要明说。"""
         frame = self.preview.frame
         picture = self.device.show_base(frame) is not False and frame is not None
         if picture != self.controller.picture:
@@ -199,7 +196,6 @@ class App:
             return  # 画的途中收到退出信号：这一帧已失效，不上屏
         if self.device.show(canvas) is False:
             return  # 界面层出错，设备已退回单层：下一帧马上重画
-        self.shown_speaking = self.controller.voice.speaking(now)
         if not self.controller.harness_clean:
             self.unclean_shown = True
         self.dirty = False

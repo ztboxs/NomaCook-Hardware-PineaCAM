@@ -1,17 +1,16 @@
 """板上的屏幕和触摸。用到的 MaixPy 接口：
-image.load_font / set_default_font / string_size / from_bytes、Image.draw_edges / draw_rect / draw_circle / draw_string /
+image.load_font / set_default_font / string_size / from_bytes、Image.draw_rect / draw_string /
 resize、Color.from_rgb / from_rgba、display.Display().show(img, fit) / add_channel()、
 touchscreen.TouchScreen().read()、app.need_exit()。
 
 取景式用显示的两个硬件图层（MaixPy 官方例子 display_multi_channel.py 的做法）：
 - 底层：取景画面（feeder 写的内存文件，长宽各缩一半），show(fit=FIT_COVER) 由硬件放大到全屏；
   没有画面时是一张深色底。
-- 界面层：Display.add_channel() 开的 BGRA8888 叠加层，每个像素带 alpha，由显示硬件和底层混合；
-  界面只在有变化时重画，画面层单独推。
+- 界面层：Display.add_channel() 开的 BGRA8888 叠加层，没画到的地方全透明、露出底层，画到的地方
+  不透明；界面只在有变化时重画，画面层单独推。
 界面层上的颜色一律用 Color.from_rgba 明写 alpha（不透明就是 1.0），不依赖 RGB 转 BGRA 时怎么填 alpha。
-界面层用不了（打不开，或建图、取色、上屏任何一步出错）就关掉它、退回单层（近似）：画面并进界面
-那张图，随界面每 0.5 秒重画一次；半透明的底板换成盖在深色底上的不透明颜色（canvas.flat），画面只在
-底板之间露出来。
+界面层用不了（打不开，或建图、取色、上屏任何一步出错）就关掉它、退回单层：画面并进界面那张图，
+随界面每 0.5 秒重画一次。
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ from __future__ import annotations
 import contextlib
 import sys
 
-from .canvas import FONT, HEIGHT, SIZES, UNDER, WIDTH, Canvas, Color, alpha_of, flat
+from .canvas import FONT, HEIGHT, SIZES, UNDER, WIDTH, Canvas, Color, baseline
 
 
 def _report(text: str) -> None:
@@ -27,7 +26,7 @@ def _report(text: str) -> None:
 
 
 class MaixCanvas(Canvas):
-    """overlay：画在带 alpha 的界面层上；否则画在单层图上（base 是已放大的取景画面，没有就是深色底）。"""
+    """overlay：画在透明的界面层上；否则画在单层图上（base 是已放大的取景画面，没有就是深色底）。"""
 
     def __init__(self, image, fonts: dict[int, tuple[str, float]], overlay: bool = False, base=None) -> None:  # noqa: ANN001
         self.mod = image
@@ -43,14 +42,13 @@ class MaixCanvas(Canvas):
         self._colors: dict[Color, object] = {}
         self._font = ""
         self.failed: Exception | None = None  # 界面层上画图出错：这张作废，设备退回单层
+        if self.picture is False:
+            self.fill(UNDER)
 
     def _color(self, color: Color):  # noqa: ANN202
         value = self._colors.get(color)
         if value is None:
-            if self.overlay:
-                value = self.mod.Color.from_rgba(*color[:3], alpha_of(color) / 255)
-            else:
-                value = self.mod.Color.from_rgb(*flat(color)[:3])
+            value = self.mod.Color.from_rgba(*color, 1.0) if self.overlay else self.mod.Color.from_rgb(*color)
             self._colors[color] = value
         return value
 
@@ -65,10 +63,6 @@ class MaixCanvas(Canvas):
                 raise
             self.failed = exc
 
-    def _skip(self, color: Color) -> bool:
-        """全透明：界面层本来就是透明的，单层时保留下面的画面。"""
-        return alpha_of(color) == 0
-
     def _use(self, size: int) -> float:
         name, scale = self.fonts[size]
         if name != self._font:
@@ -76,40 +70,24 @@ class MaixCanvas(Canvas):
             self._font = name
         return scale
 
-    def _block(self, x: int, y: int, w: int, h: int, color: Color) -> None:
-        """实心矩形，直接替换像素，越界的部分裁掉。
-
-        不能用 draw_rect：BGRA 图上颜色带 alpha 时它和已有像素混合（MaixCDK maix_image.cpp），而
-        draw_circle 是替换，拼出来的圆角底板会深浅不一。draw_edges 的 fill=True 就是
-        cv::rectangle(左上, 右下)，和 draw_circle 一样是替换，也比混合快。
-        """
-        right, bottom = x + w - 1, y + h - 1
-        corners = [[x, y], [right, y], [right, bottom], [x, bottom]]
-        self.img.draw_edges(corners, self._color(color), fill=True)
-
     def fill(self, color: Color) -> None:
-        if self._skip(color):
-            if not self.overlay and not self.picture:
-                self._block(0, 0, WIDTH, HEIGHT, UNDER)
-            return
-        self._paint(lambda: self._block(0, 0, WIDTH, HEIGHT, color))
+        self.rect(0, 0, WIDTH, HEIGHT, color)
 
     def rect(self, x: int, y: int, w: int, h: int, color: Color) -> None:
-        if w > 0 and h > 0 and not self._skip(color):
-            self._paint(lambda: self._block(x, y, w, h, color))
-
-    def circle(self, cx: int, cy: int, r: int, color: Color) -> None:
-        if not self._skip(color):
-            self._paint(lambda: self.img.draw_circle(cx, cy, r, self._color(color), thickness=-1))
+        # 颜色必须不透明：BGRA 图上带 alpha 的 draw_rect 会和已有像素混合。
+        if w > 0 and h > 0:
+            self._paint(lambda: self.img.draw_rect(x, y, w, h, self._color(color), thickness=-1))
 
     def text(self, x: int, y: int, s: str, color: Color, size: int, bold: bool = False) -> None:
-        if not s or self._skip(color):
+        if not s:
             return
 
         def draw() -> None:
             scale = self._use(size)
+            # draw_string 的基线是 y 加这段文字最高字形的高度，每段不一样；换算成行顶算起的固定基线。
+            top = y + baseline(size) - int(self.mod.string_size(s, scale=scale).height())
             for dx in (0, 1) if bold else (0,):
-                self.img.draw_string(x + dx, y, s, self._color(color), scale=scale)
+                self.img.draw_string(x + dx, top, s, self._color(color), scale=scale)
 
         self._paint(draw)
 
@@ -178,7 +156,7 @@ class MaixDevice:
             with contextlib.suppress(Exception):
                 self.ui.close()
         self.ui = None
-        self._report_once(f"界面叠加层用不了（{type(exc).__name__}），退回单层：画面随界面每 0.5 秒刷新，底板不透明")
+        self._report_once(f"界面叠加层用不了（{type(exc).__name__}），退回单层：画面随界面每 0.5 秒刷新，操作照常")
 
     def close(self) -> None:
         # 先关界面层再关底层；退出前两层都已推过黑帧。

@@ -234,7 +234,7 @@ class StatusMonitor:
                 "awaiting_confirmation": guidance.get("awaiting_confirmation") is True,
             },
             "timer": None,
-            "buttons": BUTTONS.get(state, []),
+            "buttons": ["previous"] * (state == "in_progress" and bool(view.state.previous_goal_id)) + BUTTONS.get(state, []),
             "view_ref": view.ref,
         }
         timer = snapshot.get("wait_timer")

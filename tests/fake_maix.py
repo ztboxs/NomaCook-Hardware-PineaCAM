@@ -3,7 +3,6 @@
 
 - draw_rect：BGRA 图上 alpha 不是 1 时走 cv::addWeighted，和已有像素混合，alpha 通道也一起混，
   而且取 ROI，越界抛异常；其余情况是 cv::rectangle，直接替换像素，越界裁掉。
-- draw_edges(fill=True)：cv::rectangle(左上, 右下)，直接替换，两端都包含，越界裁掉。
 - draw_circle：cv::circle，直接替换。
 - draw_string：FreeType 灰度字形，每个通道（含 alpha）按覆盖率向文字颜色靠两次。
 - Image()：不给 bg 时内容是随机的。
@@ -84,10 +83,6 @@ class Pixels:
                 if old not in seen:
                     seen[old] = weighted(old, value, color[4])
                 self.data[i] = seen[old]
-
-    def draw_edges(self, corners: list, color: tuple, size: int = 0, thickness: int = 1, fill: bool = False) -> None:
-        assert len(corners) >= 4 and fill
-        self.rectangle(*corners[0], *corners[2], color)
 
     def draw_circle(self, cx: int, cy: int, r: int, color: tuple, thickness: int = 1) -> None:
         """OpenCV drawing.cpp 的 Circle()。"""
