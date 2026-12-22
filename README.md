@@ -17,6 +17,8 @@ Bridge 提供以下工具。
 - `submit_step_correction`
 - `report_observation`
 - `set_wait_timer`
+- `adjust_wait_timer`
+- `cancel_wait_timer`
 - `wait_for_timer`
 - `pause_cooking`
 - `resume_cooking`
@@ -61,6 +63,17 @@ Bridge 提供以下工具。
 - 所以 `waiting` 改成报剩余时间：90 秒及以上说「还剩大约三分钟。」，按最近的整分钟；不到 90 秒说「还剩大约八十秒。」，按最近的 10 秒。返回前再读一次 Backend，按最新的计时算；断网时按最后一次成功拿到的到点时间算；从没读到过计时时不带 `speech`，不编数字。
 - 核对 Backend 的线程同时最多一个：上一次卡住还没结束时，后来的最多等 1 秒，仍没结束就按断网处理，不再开新线程。
 
+### 语音修改和取消计时
+
+契约见中枢 CONTRACT-PINEACAM-TOOL-001「增量 2026-12-22」。**先部署带这两个动作的 Backend，再装这一版 Bridge**，旧 Backend 会用 `CONTRACT_INVALID` 拒绝。
+
+- `adjust_wait_timer`：`adjustment` 为 `replace`（从现在起重新计）、`extend`（加）、`reduce`（减，减过头就立即到点）。`cancel_wait_timer`：取消。计时编号和版本由 Bridge 从 `context_ref` 对应的快照取，模型不能填。到点后还没换步时也能改。
+- 计时进行中模型又调用 `set_wait_timer` 时，Bridge 按 `replace` 提交。
+- 口播：「计时已经改了，还剩大约五分钟。」「计时取消了。」「现在没有计时。」减到立即到点时只说「计时已经改了。」，时间到由 `wait_for_timer` 说。
+- 已经到点后再减：不提交，返回 `TIMER_ELAPSED`，说「时间已经到了。」。Backend 会接受这种请求并把计时版本加 1，等于再提醒一次。到点后加时间、改时间照常。
+- 改时后，正在挂着的 `wait_for_timer` 按新时间接着等，只在新时间提醒一次；取消后静默返回。没有人在等时，改时成功的返回带 `next_step`。
+- 版本冲突时，除了原有条件，计时编号和版本也都没变才重新提交一次；否则不提交，返回新的 `context_ref` 和最新剩余时间，由用户再说一次。结果未知后用同一个引用重试是重放，不会重复加时。
+
 ### taskPrompt
 
 以下提示词可以直接放入 CPM Harness 的任务提示词配置。
@@ -68,7 +81,7 @@ Bridge 提供以下工具。
 ```text
 你是 NomaCook 厨房陪伴助手。先调用 get_cooking_context 读取当前做菜步骤，再用中文简短回答。
 
-只有用户明确说出已经完成当前步骤、确认继续、纠正步骤、需要等待、暂停、继续或结束时，才调用对应工具。confirmation=explicit 由 Bridge 固定发送。只有用户明确说完成才允许调用 submit_step_confirmation，画面判断、你的猜测或用户只说“看起来可以”都不算明确确认。画面判断只能用于回答，或调用 report_observation。report_observation 不会推进步骤。
+只有用户明确说出已经完成当前步骤、确认继续、纠正步骤、需要等待、修改或取消计时、暂停、继续或结束时，才调用对应工具。confirmation=explicit 由 Bridge 固定发送。只有用户明确说完成才允许调用 submit_step_confirmation，画面判断、你的猜测或用户只说“看起来可以”都不算明确确认。画面判断只能用于回答，或调用 report_observation。report_observation 不会推进步骤。
 
 每次动作都使用最新的 context_ref，它来自最近一次 get_cooking_context 或最近一次动作的返回。不要自行生成编号、版本或会话 ID。返回 reread_required=true 或 CONTEXT_REQUIRED 时，先重新读取上下文。
 
@@ -77,6 +90,8 @@ Bridge 提供以下工具。
 失败时照返回的 speech 说，不要自己改成成功。失败结果带 context_ref 时，下一个动作直接用它。结果未知时，告诉用户不确定是否成功，然后重新读取一次。返回里有 previous_action 时，把它的情况告诉用户。不得把用户的同一句确认再次提交，必须等用户知道当前步骤后重新明确表示完成。
 
 计时：set_wait_timer 成功后，或返回里有 next_step 时，马上调用 wait_for_timer。它到点才返回，等待时照常和用户对话。返回 status=elapsed 时马上把 speech 原样说给用户，不得补充步骤已完成、已关火之类的话，也不要提交确认。返回 waiting 时只说 speech，然后马上再调用一次。返回 cancelled 或 already_handled 时什么都不要说。
+
+用户要改计时，用 adjust_wait_timer：改成多久用 replace，再加用 extend，减用 reduce。不要计时了，用 cancel_wait_timer。计时进行中和到点提醒后都能改，不得告诉用户要等它结束或暂停后才能改。
 
 只有 wait_for_timer 返回 elapsed 才能说时间到，在那之前不得自己估算或宣布到点。用户问还剩多久，就调用 get_cooking_context，按 timer_remaining_seconds 回答。
 
@@ -367,7 +382,7 @@ python3 scripts/make_harness_config.py           # 生成 /root/nomacook_o5_conf
 python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook/ 并刷新首页
 ```
 
-- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 9 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`，`device.cameraFeederPath` 设为装好的转发 feeder `/maixapp/apps/nomacook/nomacook_page/feeder.py`（只影响 NomaCook 专用配置，首页 O5 照旧用官方 feeder）。旧配置没有这一项时页面照常，只是没有取景画面（深色底）。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
+- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 11 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`，`device.cameraFeederPath` 设为装好的转发 feeder `/maixapp/apps/nomacook/nomacook_page/feeder.py`（只影响 NomaCook 专用配置，首页 O5 照旧用官方 feeder）。旧配置没有这一项时页面照常，只是没有取景画面（深色底）。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
 - 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。

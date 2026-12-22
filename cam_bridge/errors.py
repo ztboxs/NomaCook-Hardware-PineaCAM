@@ -16,6 +16,7 @@ _SPEECH = {
     "SESSION_NOT_ACTIVE": "当前状态下不能执行这个操作。",
     "MEDIA_NOT_ALLOWED": "当前会话不允许此设备操作。",
     "TIMER_ALREADY_ACTIVE": "当前已经有等待计时。",
+    "TIMER_REVISION_CONFLICT": "计时已经变了。",
     "MEDIA_UNAVAILABLE": "做菜服务暂时不可用。",
     "ACTION_RESULT_UNKNOWN": "操作结果暂不确定，需要先读取当前步骤，确认有没有生效。",
     "CONTEXT_REQUIRED": "请先读取当前做菜步骤。",

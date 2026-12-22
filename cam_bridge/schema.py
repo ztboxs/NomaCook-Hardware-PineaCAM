@@ -29,6 +29,15 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         properties={**_CONTEXT, "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}},
         required=["context_ref", "duration_seconds"],
     ),
+    "adjust_wait_timer": _schema(
+        properties={
+            **_CONTEXT,
+            "adjustment": {"type": "string", "enum": ["replace", "extend", "reduce"]},
+            "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+        },
+        required=["context_ref", "adjustment", "duration_seconds"],
+    ),
+    "cancel_wait_timer": _schema(properties=_CONTEXT, required=["context_ref"]),
     "wait_for_timer": _schema(),
     "pause_cooking": _schema(properties=_CONTEXT, required=["context_ref"]),
     "resume_cooking": _schema(properties=_CONTEXT, required=["context_ref"]),
@@ -87,5 +96,7 @@ def validate_tool_input(tool: str, value: Any) -> list[str]:
         elif kind == "object" and not isinstance(item, dict):
             errors.append(f"invalid field: {name}")
         if "const" in rule and item != rule["const"]:
+            errors.append(f"invalid field: {name}")
+        if "enum" in rule and item not in rule["enum"]:
             errors.append(f"invalid field: {name}")
     return errors

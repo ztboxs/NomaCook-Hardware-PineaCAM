@@ -24,6 +24,8 @@ MESSAGES = {
     "correct_stage": "已按纠正回到指定步骤",
     "report_observation": "已记录观察",
     "set_wait_timer": "已设置等待计时",
+    "adjust_wait_timer": "已修改等待计时",
+    "cancel_wait_timer": "已取消等待计时",
     "pause": "已暂停做菜",
     "resume": "已继续做菜",
     "finish": "已结束做菜",
@@ -37,6 +39,7 @@ SUGGESTIONS = {
     "IDEMPOTENCY_CONFLICT": "请保留原 request_id 或生成新的 request_id",
     "SESSION_NOT_ACTIVE": "请先确认做菜会话仍处于可控状态",
     "TIMER_ALREADY_ACTIVE": "请重新读取当前计时状态后再操作",
+    "TIMER_REVISION_CONFLICT": "请重新读取当前计时状态后再操作",
     "CONTRACT_INVALID": "请按 nomacook.cam-tools.v1 契约修正请求",
 }
 
@@ -59,6 +62,7 @@ class Session:
         self.timer = None
         # 下一次设计时的到点时间，不填就用样例里的。
         self.next_due = FIXTURE["wait_timer"]["due_at"]
+        self.clock = time.time  # 改计时用的现在时刻
         self.receipts: dict[str, tuple[str, dict]] = {}
         self.turns: set[str] = set()
         self.cursors: dict[tuple[int, str], int] = {}
@@ -151,9 +155,31 @@ class Session:
         self.control += 1
 
     def cancel_timer(self) -> None:
-        """Backend StopWait：没到点的标 cancelled；已到点的保留 elapsed，只把 reminder_active 置 false。"""
+        """Backend StopWait：没到点的标 cancelled；已到点的保留 elapsed，只把 reminder_active 置 false。计时版本加 1。"""
         status = "cancelled" if self.timer["status"] == "scheduled" else self.timer["status"]
-        self.timer = {**self.timer, "status": status, "reminder_active": False, "cancellation_reason": "user_cancelled"}
+        self.timer = {
+            **self.timer,
+            "status": status,
+            "reminder_active": False,
+            "cancellation_reason": "user_cancelled",
+            "timer_revision": self.timer["timer_revision"] + 1,
+        }
+        self.control += 1
+
+    def adjust_timer(self, adjustment: str, seconds: float) -> None:
+        """Backend ApplyTimerOperation 的 adjust：编号不变，计时版本加 1，减到不晚于现在时立即到点。"""
+        now, due = self.clock(), datetime.fromisoformat(self.timer["due_at"].replace("Z", "+00:00")).timestamp()
+        due = {"replace": now + seconds, "extend": max(due, now) + seconds, "reduce": due - seconds}[adjustment]
+        moment = go_time(datetime.fromtimestamp(now, timezone.utc))
+        self.timer = {
+            **self.timer,
+            "due_at": go_time(datetime.fromtimestamp(due, timezone.utc)),
+            "timer_revision": self.timer["timer_revision"] + 1,
+            "status": "scheduled" if due > now else "elapsed",
+            "elapsed_at": None if due > now else moment,
+            "reminder_active": True,
+            "cancellation_reason": None,
+        }
         self.control += 1
 
     def phone_pause_resume(self) -> None:
@@ -207,6 +233,31 @@ class Session:
         }
         self.status = "waiting_conversation"
         self.control += 1
+
+    def _check_timer(self, payload: dict, *extra: str) -> None:
+        """契约增量 2026-12-22：字段不多不少，只能改当前步骤、仍需提醒的计时，编号和版本都要对上。"""
+        if set(payload) != {"focus_goal_id", "timer_id", "expected_timer_revision", *extra}:
+            raise Reject(400, "CONTRACT_INVALID")
+        if payload["focus_goal_id"] != STEPS[min(self.step, 2)]:
+            raise Reject(409, "REVISION_CONFLICT")
+        timer = self.timer
+        if (
+            timer is None
+            or not timer["reminder_active"]
+            or (payload["timer_id"], payload["expected_timer_revision"])
+            != (timer["timer_id"], timer["timer_revision"])
+        ):
+            raise Reject(409, "TIMER_REVISION_CONFLICT")
+
+    def _adjust_wait_timer(self, payload: dict) -> None:
+        self._check_timer(payload, "adjustment", "duration_seconds")
+        if payload["adjustment"] not in {"replace", "extend", "reduce"}:
+            raise Reject(400, "CONTRACT_INVALID")
+        self.adjust_timer(payload["adjustment"], payload["duration_seconds"])
+
+    def _cancel_wait_timer(self, payload: dict) -> None:
+        self._check_timer(payload)
+        self.cancel_timer()
 
     def _pause(self, _payload: dict) -> None:
         self.status = "paused"
@@ -444,7 +495,11 @@ class _Handler(BaseHTTPRequestHandler):
                 "suggestion": SUGGESTIONS.get(exc.code, "请稍后重试并重新读取当前会话状态"),
                 **backend.rejection_override,
             }
-            if backend.conflict_snapshot and exc.code in {"REVISION_CONFLICT", "GENERATION_STALE"}:
+            if backend.conflict_snapshot and exc.code in {
+                "REVISION_CONFLICT",
+                "GENERATION_STALE",
+                "TIMER_REVISION_CONFLICT",
+            }:
                 data["session_snapshot"] = session.snapshot()
             self._json(exc.status, {"data": data, "error": {"code": exc.code, "message": ""}})
             return
