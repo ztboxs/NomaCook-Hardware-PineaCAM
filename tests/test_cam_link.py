@@ -118,9 +118,9 @@ class LinkTest(BridgeCase):
         self.wait(lambda: self.frame()[0] == "timeup")
         self.assertLess(self.link.snapshot()[0]["refresh_age_seconds"], 5)  # 还在断网页的宽限期内
         self.assertIn("还没同步", self.frame()[1])
-        self.assertEqual([b.name for b in self.controller.buttons], ["exit"])
+        self.assertEqual([b.name for b in self.controller.buttons], ["close", "exit"])
         self.backend.snapshot_status = 200
-        self.wait(lambda: self.frame()[0] == "timeup" and len(self.controller.buttons) == 3)
+        self.wait(lambda: self.frame()[0] == "timeup" and len(self.controller.buttons) == 4)
         # 普通「时间到」在屏上时再失败一次：第一个轮询周期里点原来的「这一步好了」。
         (old,) = [b for b in self.controller.buttons if b.name == "confirm"]
         self.backend.snapshot_status = 503
@@ -139,7 +139,7 @@ class LinkTest(BridgeCase):
         self.wait(lambda: self.frame()[0] == "timeup", timeout=8)
         self.assertIn("网络断了", self.frame()[1])
         self.assertIn("还没同步", self.frame()[1])
-        self.assertEqual([b.name for b in self.controller.buttons], ["exit"])
+        self.assertEqual([b.name for b in self.controller.buttons], ["close", "exit"])
         self.assertEqual(self.backend.session.step, 0)
 
     def test_countdown_reaches_zero_before_backend_marks_it(self) -> None:
@@ -162,6 +162,19 @@ class LinkTest(BridgeCase):
         self.wait(lambda: self.frame()[0] == "timeup")
         self.tap("confirm")
         self.wait(lambda: self.backend.session.step == 1)
+
+    def test_tapping_the_time_up_card_changes_nothing_but_the_screen(self) -> None:
+        self.start_timer(600)
+        self.wait(lambda: self.frame()[0] == "timer")
+        self.backend.session.elapse_timer()
+        self.wait(lambda: self.frame()[0] == "timeup")
+        posts, timer = len(self.backend.posts), dict(self.backend.session.timer)
+        self.assertIsNone(self.controller.tap(320, 240, time.monotonic()))
+        self.assertEqual(self.frame()[0], "main")
+        fetched = self.link.snapshot()[1]
+        self.wait(lambda: self.link.snapshot()[1] > fetched)
+        self.assertEqual(self.frame()[0], "main")  # 又读到一次，还是到点的那个计时：不再弹
+        self.assertEqual((len(self.backend.posts), self.backend.session.timer, self.backend.session.step), (posts, timer, 0))
 
     def test_backend_down_shows_offline(self) -> None:
         self.wait(lambda: self.frame()[0] == "main")

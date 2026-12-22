@@ -8,7 +8,7 @@
 
 ## CPM Harness 工具清单
 
-`schemas/cpm-tools.json` 是可以直接合并到 `/root/o5_config.json` 的配置片段，结构为 `tools.custom.http`。每项已经包含 `name`、`description`、`url`、`parameters`、`foreground: true`、`background: false`、`timeoutSeconds` 和 `maxResultChars`。工具 URL 默认指向 `127.0.0.1:8765`。
+`schemas/cpm-tools.json` 是可以直接合并到 `/root/o5_config.json` 的配置片段，结构为 `tools.custom.http`。每项已经包含 `name`、`description`、`url`、`parameters`、`foreground: true`、`background: false`、`timeoutSeconds` 和 `maxResultChars`。预装 Harness 1.1.13 板上实测，`timeoutSeconds` 最大 120：从 121 起整个工具被跳过，模型看不到它，日志里只有一行「跳过 tools.custom」。工具 URL 默认指向 `127.0.0.1:8765`。
 
 Bridge 提供以下工具。
 
@@ -17,6 +17,7 @@ Bridge 提供以下工具。
 - `submit_step_correction`
 - `report_observation`
 - `set_wait_timer`
+- `wait_for_timer`
 - `pause_cooking`
 - `resume_cooking`
 - `finish_cooking`
@@ -34,6 +35,32 @@ Bridge 提供以下工具。
 - 会话代数变了（Backend 在手机上开始或继续做菜时加 1）时不重新提交：不论返回 `GENERATION_STALE` 还是 `REVISION_CONFLICT`，都同样返回新的 `context_ref`、`context`，口播说明“做菜刚刚继续过”（或“刚刚开始”）和现在是第几步。
 - 会话还没在手机上开始（`ready`）时，读取和动作的口播都会提示先在手机上点开始。
 
+### 计时到点由 CAM 开口提醒
+
+预装 Harness 没有「主动说话」的接口，所以用一个会长时间挂着的工具：模型设完计时后调用 `wait_for_timer`，Bridge 到点才返回，模型拿到结果后开口。它只读，不向 Backend 提交任何动作，也不推进步骤。
+
+| `status` | 什么时候 | 模型该做什么 |
+|---|---|---|
+| `elapsed` | 到点并核对过，不等 Backend 每 5 秒一次的扫描 | 马上原样说 `speech`，不得补充步骤已完成、已关火之类的话。只有两句固定的话：联网时「时间到了，请看一下锅里。」，断网时「时间到了，请去看一下。」 |
+| `cancelled` | 没有计时、计时被取消、换步、会话结束或换了会话 | 不说话 |
+| `already_handled` | 有更新的等待请求接手了，或这个计时已经提醒过 | 不说话，不再调用 |
+| `waiting` | 等了 110 秒还没到点（工具的 `timeoutSeconds` 是 120，预装 Harness 的上限）。从调用算起 115 秒内能到点的一次等到底，不返回这个 | 只说 `speech`（剩余时间），然后马上再调用一次 |
+
+- 等待按 Bridge 最后一次成功拿到的状态计时：后台拉取、`get_cooking_context` 和动作成功的返回都算，读取失败不影响它，所以设完计时马上断网也能按时提醒。
+- 到点时再读一次 Backend，核对会话、步骤和计时（含版本），总共最多等 1 秒：已取消、换步、结束或换了会话就不说话，已延长就继续等，读不到才按断网提醒。
+- 主动说的话里不出现「好了」「完成」「确认」：从喇叭回到麦克风，可能被当成用户确认（推测，未证实）。
+- **语音确认先反问**：2026-12-22 板上见过模型在没人说话时自己调用 `submit_step_confirmation`。当前步骤的计时还在走，或到点提醒返回后 15 秒内，第一次语音确认不提交，返回 `CONFIRMATION_REQUIRED` 和反问（「计时还没到，这一步确定已经做完了吗？」或「请问这一步做完了吗？」），`context_ref` 仍可用。反问后满 4 秒、60 秒之内再来的照常提交；4 秒之内再来的仍然拦下，每拦一次都重新计时；过了 60 秒重新反问。到点提醒返回后，之前的反问作废，要重新反问。换步、换会话、改时或新计时也都重新算。
+- 反问的那次没有发给 Backend，不占用引用，不算提交过；已经发出过的同一请求重试时不反问，照旧重放。屏幕按钮不反问，纠正、暂停、结束也不反问。
+- `get_cooking_context` 在当前步骤的计时进行中带 `timer_remaining_seconds`（剩余秒数，不满一秒算一秒）。
+- 不念菜谱的 `completion_prompt`：里面有「热源关闭已由你明确确认」这样的检查条件，用户还没确认。
+- 延长或重设后按最新的计时继续等；到点后又延长的，到新的时间再提醒一次。暂停时 Backend 的计时照走，到点照样提醒。到点判断和 `/status` 的 `timer` 是同一个函数。
+- 模型可能忘了调用：`set_wait_timer` 成功的返回，以及 `get_cooking_context` 发现有计时没人等、也没提醒过时，都带 `next_step`，要求现在就调用 `wait_for_timer`。语音重启后靠它接上，重启期间刚好到点的也会补提醒。
+- Harness 断开后，等待的线程在 1 秒内退出。日志只记开始等、到点返回和取消。
+- 模型会重叠调用，只留最新的那个请求：旧的在下一次检查时（最多半秒；正在到点核对时最多 1 秒）静默返回，不会两个都报到点。
+- 2026-12-22 板上用预装 1.1.13、假服务和合成语音试过：时限改成 120 后，设完计时 3 次都自动去等，到点 3 次都完整说出提醒，等待中能正常问答，单次挂 115 秒没有断开。返回 `waiting` 时会续上，但试了三种写法，模型每次都会插一句，做不到不说话。
+- 所以 `waiting` 改成报剩余时间：90 秒及以上说「还剩大约三分钟。」，按最近的整分钟；不到 90 秒说「还剩大约八十秒。」，按最近的 10 秒。返回前再读一次 Backend，按最新的计时算；断网时按最后一次成功拿到的到点时间算；从没读到过计时时不带 `speech`，不编数字。
+- 核对 Backend 的线程同时最多一个：上一次卡住还没结束时，后来的最多等 1 秒，仍没结束就按断网处理，不再开新线程。
+
 ### taskPrompt
 
 以下提示词可以直接放入 CPM Harness 的任务提示词配置。
@@ -48,6 +75,12 @@ Bridge 提供以下工具。
 确认、纠正、计时、暂停、继续和结束：调用前最多说“好的，稍等”，不要先说“已暂停”“已确认”这类结果。只有返回 accepted=true 且 replayed=false 后才能说成功。replayed=true 表示这个操作之前已经提交过，要重新读取后再说当前步骤。
 
 失败时照返回的 speech 说，不要自己改成成功。失败结果带 context_ref 时，下一个动作直接用它。结果未知时，告诉用户不确定是否成功，然后重新读取一次。返回里有 previous_action 时，把它的情况告诉用户。不得把用户的同一句确认再次提交，必须等用户知道当前步骤后重新明确表示完成。
+
+计时：set_wait_timer 成功后，或返回里有 next_step 时，马上调用 wait_for_timer。它到点才返回，等待时照常和用户对话。返回 status=elapsed 时马上把 speech 原样说给用户，不得补充步骤已完成、已关火之类的话，也不要提交确认。返回 waiting 时只说 speech，然后马上再调用一次。返回 cancelled 或 already_handled 时什么都不要说。
+
+只有 wait_for_timer 返回 elapsed 才能说时间到，在那之前不得自己估算或宣布到点。用户问还剩多久，就调用 get_cooking_context，按 timer_remaining_seconds 回答。
+
+提醒或反问之后，必须等用户开口。你自己说过的话不算用户确认。
 
 只有看清楚画面时才调用 report_observation，看不清就直接告诉用户，不要调用。纠正步骤时，target_goal_id 只能取 correctable_goals 里的值。
 ```
@@ -184,7 +217,7 @@ Bridge 启动后立即上报一次，之后每 15 秒一次。日志只在状态
 - `POST /api/hardware/v1/devices/{device_id}/claim-sessions`
 - `PUT /api/hardware/v1/devices/{device_id}/health`
 
-每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。这个时限不覆盖 DNS 解析和响应头逐字节缓慢到达。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不使用系统代理，也不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
+除 `wait_for_timer` 外，每个工具的总时限是 10 秒，包含等待和读取响应，最多可配置到 12 秒，小于 Harness 的 15 秒。这个时限不覆盖 DNS 解析和响应头逐字节缓慢到达。动作发出后，只要没有收到可信结果，就返回 `ACTION_RESULT_UNKNOWN`，不会自动重试，也不会标记可重试。Bridge 不使用系统代理，也不跟随 HTTP 跳转，不会把设备令牌发送到另一个主机。
 
 Bridge 不调用 `/api/ai/v1`、MAP 图像 API 或 NomaCook LiveKit，不启动 AI Worker，也不复制 Backend 状态机。`report_observation` 固定使用 `source_type=vision` 和 `availability=available`，每个会话和生成号使用独立的 `stream_id`，序号从 1 开始，在 Backend 接受后递增。结果未知时换新的 `stream_id`，不重试旧观察。
 
@@ -249,9 +282,10 @@ cd /maixapp/modelbest/current/apps/map_omni_cam2
 
 **取景画面**：摄像头一直归 Harness，页面不开摄像头。NomaCook 专用配置把 `device.cameraFeederPath` 设成 `/maixapp/apps/nomacook/nomacook_page/feeder.py`（转发 feeder），Harness 照常以 `nice -n 5 python3 <feeder> [宽 高] [--fps N] [--hmirror] [--vflip]` 启动它：
 
+- 启动官方 feeder 之前先整理一次内存（见「排障」），首次打开和语音重启都会经过这里。
 - 它经 `launch.py` 启动官方 `/maixapp/modelbest/current/apps/map_omni_cam2/feeder_camera.py`，参数原样透传；官方 feeder 的帧流（`[u32 LE 长度][RGB888 宽×高×3]`）逐字节原样转发给 Harness，长度不符的帧也照转（Harness 自己跳过）。
 - 每 3 帧取一帧（默认 30 fps 时约 10 fps），长宽各缩一半（默认 256×192），先写同目录临时文件再改名，原子写到 `/dev/shm/nomacook_preview.rgb`（内存文件系统，不写闪存；临时文件先删再排他新建，权限 600，同名的文件或链接不会被沿用）。画面不打印、不落盘、不上传。
-- 提示：Harness 的 stderr 指向 `/dev/null`。页面启动 Harness 时经环境变量 `NOMACOOK_FEEDER_STDERR` 交给它一个指向页面 stderr 的描述符，Harness 启动 feeder 时不关描述符，转发 feeder 的提示（启动时一行「转发 宽x高」，画面写不进去时提示一次）就写到 `last_run.log`。只有文字，没有画面。
+- 提示：Harness 的 stderr 指向 `/dev/null`。页面启动 Harness 时经环境变量 `NOMACOOK_FEEDER_STDERR` 交给它一个指向页面 stderr 的描述符，Harness 启动 feeder 时不关描述符，转发 feeder 的提示（启动时一行「转发 宽x高」、一行「整理内存」，画面写不进去时提示一次）就写到 `last_run.log`。只有文字，没有画面。
 - 退出：官方 feeder 退出 → 转发 feeder 跟着退出，退出码随它；Harness 关管道、发 SIGTERM/SIGINT/SIGHUP、或 Harness 自己没了（管道读端随它关掉，下一次写出错）→ 先 SIGTERM 官方 feeder，2 秒后仍在再 SIGKILL，回收后退出。两种情况都删掉画面文件。Harness 停 feeder 用的是 SIGKILL，这时转发 feeder 来不及收尾：官方 feeder 由父进程死亡信号跟着退出，画面文件由页面在退出收尾时删，被强杀后则由下次打开时（启动恢复之前，恢复提示「请重启」时也删）删。转发 feeder 自己不设父进程死亡信号：Linux 的这个信号绑在创建它的线程上，Harness 换个线程建相机，那个线程一退出就会误杀它。
 - 两个 feeder 都是 Harness 的子孙、在它的进程组里，照上面的「进程归属」跟踪、记录、清理和启动恢复。`nice`、`launch.py` 都会 `exec` 成别的程序（进程号和启动时间不变），所以跟踪时命令行变了也会更新记录，恢复时按命令行核实才对得上。
 
@@ -287,7 +321,7 @@ NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首�
 | 没有会话 | 5 待机。三个状态点：联网（Backend 可达）、扫码绑定、语音就绪 |
 | 会话还没在手机上开始 | 1 摆放确认（取景器）。四角角标标出实际拍摄范围 |
 | 会话做完或被结束 | 6 做完 |
-| 当前步骤的计时已到点（Backend 标了 `elapsed`，或本机倒数到零） | 4 时间到。断网、语音停了时也会到这一屏（优先于上面两行），写明原因，不能提交 |
+| 当前步骤的计时已到点（Backend 标了 `elapsed`，或本机倒数到零） | 4 时间到。断网、语音停了时也会到这一屏（优先于上面两行），写明原因，不能提交。显示 15 秒或点一下卡片就关掉，同一个计时不再弹，回到其他行对应的那一屏 |
 | 当前步骤的计时进行中 | 3 计时中，倒计时在两次拉取之间按本机时钟走 |
 | 其他（含暂停） | 2 做菜中。暂停时只有「继续」能点 |
 
@@ -309,7 +343,7 @@ NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首�
 
 屏幕四角就是 AI 收到的画面四角，依据是逐段核对过的代码：官方 feeder 输出整帧（默认 512×384，配置里也可能是 640×480，都是 4:3），镜像、翻转参数由它在出帧前处理，所以两边一致；转发 feeder 原样转发给 Harness，取景画面隔行隔列取点，不裁边、不翻转；Harness 开源代码把整帧直接编成 JPEG 上传；MaixCDK 的 `FIT_COVER` 对 256×192、320×240 算出的裁剪量是 0（与屏幕同为 4:3，宽是 16 的倍数）；单层时 `resize` 到 640×480 也是等比。预装 1.1.13 实际上传的范围、屏幕边框有没有遮住边缘，要上板核对。
 
-**时间到**：本机倒数到零就换到这一屏，不等 Backend 标记（Backend 每 5 秒扫一次到点，加上 Bridge 2 秒、页面 0.7 秒的拉取间隔，以前会停在「计时中 00:00」好几秒）。收起着也自动弹出：屏幕正中一张大卡，头 10 秒在珊瑚底白字和白底珊瑚字之间每半秒换一次，之后停在珊瑚底，一直留到有人处理；整屏不闪。只是提醒，不提交任何动作：点「下一步」或口头确认后才换步。换步、计时取消、延长计时、做完或结束后离开这一屏。暂停时到点，只有「继续」能点。断网（Bridge 连不上 Backend、屏幕连不上 Bridge、语音在重连）或语音停了等重启时，按最近一次读到的当前步骤计时继续倒数，到零同样提醒：保留断网或语音停了的说明，步骤状态没同步时写明「步骤状态还没同步」，没有暂停、继续和确认按钮，只有「退出」和（允许时）「重新启动语音」。到点时只要最近一次读取失败就这样显示，不等断网页的 3 秒、5 秒；Bridge 刚重启、还没读到状态时也一样。恢复后以最新状态为准，已取消、延长或换步的不再提醒。倒计时按板上时间算，板上时间不准时会提前或推迟提醒。没有提示音：Harness 用 `plughw:0,1` 独占喇叭（开源代码 `o5-audio/src/device.rs`，没有混音），会话期间声卡一直是 RUNNING，没有依据说明能同时播放，待上板确认。
+**时间到**：本机倒数到零就换到这一屏，不等 Backend 标记（Backend 每 5 秒扫一次到点，加上 Bridge 2 秒、页面 0.7 秒的拉取间隔，以前会停在「计时中 00:00」好几秒）。收起着也自动弹出：屏幕正中一张大卡，头 10 秒在珊瑚底白字和白底珊瑚字之间每半秒换一次，之后停在珊瑚底；整屏不闪。从本页第一次显示这个计时算起 15 秒后自己关掉，点一下大卡立即关掉，回到这时该显示的那一屏（做菜中、断网或重启提示），收起着的回到收起。关掉只动屏幕：不提交动作、不推进步骤、不取消 Backend 的计时。关掉后同一个计时不再弹，语音重启后也不再弹；重设或延长后新的到点照常弹（按 Backend 的 `due_at` 认是不是同一个）。只是提醒，不提交任何动作：点「下一步」或口头确认后才换步。15 秒内换步、计时取消、延长计时、做完或结束，也马上离开这一屏。暂停时到点，只有「继续」能点。断网（Bridge 连不上 Backend、屏幕连不上 Bridge、语音在重连）或语音停了等重启时，按最近一次读到的当前步骤计时继续倒数，到零同样提醒：保留断网或语音停了的说明，步骤状态没同步时写明「步骤状态还没同步」，没有暂停、继续和确认按钮，只有「退出」和（允许时）「重新启动语音」。到点时只要最近一次读取失败就这样显示，不等断网页的 3 秒、5 秒；Bridge 刚重启、还没读到状态时也一样。恢复后以最新状态为准，已取消、延长或换步的不再提醒。倒计时按板上时间算，板上时间不准时会提前或推迟提醒。没有提示音：Harness 用 `plughw:0,1` 独占喇叭（开源代码 `o5-audio/src/device.rs`，没有混音），会话期间声卡一直是 RUNNING，没有依据说明能同时播放，待上板确认。
 
 **字幕**：只在做菜中、摆放确认、待机和做完屏显示，做菜中最多 3 行，长句保留开头、末行截断加省略号，行首不放标点。CAM 最近说的那句一直保留，直到下一句出现，或说完后 20 秒没有新内容，换回「在听」；打断不清字幕。换了步骤之后，换步骤前 2 秒以前说的话不再显示（留 2 秒是因为确认步骤的那句可能比屏幕读到新步骤早一点到；这 2 秒里到的，换步前已被打断的立刻让开，没被打断的说完再留 3 秒）。按钮结果提示（成功 4 秒，失败 7 秒）占用同一块底板，结束后字幕回来。断网或步骤没同步时，原因一直在，结果提示另起一行。
 
@@ -333,10 +367,17 @@ python3 scripts/make_harness_config.py           # 生成 /root/nomacook_o5_conf
 python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook/ 并刷新首页
 ```
 
-- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 8 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`，`device.cameraFeederPath` 设为装好的转发 feeder `/maixapp/apps/nomacook/nomacook_page/feeder.py`（只影响 NomaCook 专用配置，首页 O5 照旧用官方 feeder）。旧配置没有这一项时页面照常，只是没有取景画面（深色底）。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
+- 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 9 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`，`device.cameraFeederPath` 设为装好的转发 feeder `/maixapp/apps/nomacook/nomacook_page/feeder.py`（只影响 NomaCook 专用配置，首页 O5 照旧用官方 feeder）。旧配置没有这一项时页面照常，只是没有取景画面（深色底）。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
 - 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。
+
+- 装完打开一次 NomaCook，**必须确认启动日志里没有「跳过 tools.custom」**：`last_run.log` 里不能有「有工具没有加载」这一行（页面看到 Harness 日志里的「跳过 tools.custom」就会记下来，带原因，屏幕上不提示）。有就说明模型少了工具，先别用。生成配置时也会检查每个工具的 `timeoutSeconds` 是 1–120 的整数，超出就报错，不生成。
+
+### 排障
+
+- **症状**：打开 NomaCook（或语音重启）十几秒内，板子自己整机重启。2026-12-22 的一次记录是：摄像头驱动初始化时要不到 64 KiB 的连续内存，随后驱动非法访问，内核崩溃；两者的因果是推测。
+- **缓解办法，不是根治**：转发 feeder 在启动官方 feeder 之前写一次 `compact_memory`，把零碎的空闲内存拼成大块；64 KiB 以上的空闲块折合仍少于 128 个（经验值）时，再丢一次干净的页面缓存、重新整理。`last_run.log` 里有一行「整理内存」，写着前后的块数、是否丢了缓存和耗时。驱动没有改，内存之后还会变碎，仍有可能重启。
 
 ### 板上自检画法
 

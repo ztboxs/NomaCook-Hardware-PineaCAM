@@ -49,6 +49,6 @@ class BridgeError(Exception):
             **self.extra,
         }
         # 动作失败时给模型的说明和口播一致，不带 Backend 的“再提交”建议。
-        if "speech" in self.extra:
+        if "speech" in self.extra and "message" not in self.extra:
             result["message"] = result["speech"]
         return result

@@ -57,6 +57,8 @@ class Session:
         self.step = 0
         self.status = "cooking"
         self.timer = None
+        # 下一次设计时的到点时间，不填就用样例里的。
+        self.next_due = FIXTURE["wait_timer"]["due_at"]
         self.receipts: dict[str, tuple[str, dict]] = {}
         self.turns: set[str] = set()
         self.cursors: dict[tuple[int, str], int] = {}
@@ -197,7 +199,12 @@ class Session:
         # 与 Backend ApplyTimerOperation 一致：只有计时还在进行时才拒绝。
         if self.timer is not None and self.timer.get("status") == "scheduled":
             raise Reject(409, "TIMER_ALREADY_ACTIVE")
-        self.timer = {**FIXTURE["wait_timer"], "step_ref": payload["focus_goal_id"]}
+        self.timer = {
+            **FIXTURE["wait_timer"],
+            "timer_id": str(uuid.uuid4()),  # Backend 每次新设都换编号
+            "step_ref": payload["focus_goal_id"],
+            "due_at": self.next_due,
+        }
         self.status = "waiting_conversation"
         self.control += 1
 

@@ -29,6 +29,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         properties={**_CONTEXT, "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 86400}},
         required=["context_ref", "duration_seconds"],
     ),
+    "wait_for_timer": _schema(),
     "pause_cooking": _schema(properties=_CONTEXT, required=["context_ref"]),
     "resume_cooking": _schema(properties=_CONTEXT, required=["context_ref"]),
     "finish_cooking": _schema(properties=_CONTEXT, required=["context_ref"]),

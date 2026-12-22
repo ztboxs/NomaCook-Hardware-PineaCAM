@@ -524,6 +524,18 @@ class OwnershipTest(Case):
         self.assertEqual(Path(self.paths.owner).read_text(), before)
 
 
+class SkippedToolTest(Case):
+    def test_tool_the_harness_skipped_is_written_to_last_run_log(self) -> None:
+        for mode, times in (("skipped", 1), ("normal", 0)):
+            with self.subTest(mode):
+                self.mode(mode)
+                device, err = self.run_quietly(FakeDevice(frames=20_000))
+                self.assertEqual(err.count("有工具没有加载"), times)
+                self.assertEqual(err.count("tools.custom.http[5]: timeoutSeconds 或 maxResultChars 超出范围"), times)
+                self.assertTrue(device.opened)
+                self.assertNotIn("没有加载", self.texts(device))
+
+
 class OccupiedTest(Case):
     """别的应用占着设备而拒绝启动：不开屏（屏幕可能正被它用着），只往 stderr 写一行，正常退出。"""
 
@@ -847,12 +859,12 @@ class RedrawTest(Case):
             ("摆放", {"state": "not_started", "buttons": []}, {}),
             ("断网", {}, {"backend_reachable": False, "refresh_age_seconds": 30}),
             ("待机", {}, idle),
-            ("时间到，闪完以后", {"timer": {**self.TIMER, "elapsed": True}}, {}),
+            ("时间到，关掉以后", {"timer": {**self.TIMER, "elapsed": True}}, {}),
         ):
             for collapsed in (False, True):
                 with self.subTest(name, collapsed=collapsed):
                     self.session, self.status, self.app.controller.collapsed = session, status, collapsed
-                    self.play(12)
+                    self.play(16)
                     made, shown, bases = self.play(10)
                     self.assertEqual((made, shown), (0, 0))
                     self.assertGreater(bases, 100)  # 取景画面一张不少
@@ -890,6 +902,23 @@ class RedrawTest(Case):
         made, shown, _ = self.play(5)
         self.assertEqual(made, 0)
         self.assertIn(shown, (9, 10, 11))  # 每半秒换一次颜色
+        self.play(4.5)
+        self.assertEqual(self.play(4)[1], 0)  # 闪完静止
+        self.assertEqual(self.play(1)[1], 1)  # 到 15 秒关掉，换成做菜屏
+        self.assertIn("在听", self.text())
+
+    def test_tap_on_the_time_up_card_closes_it_on_screen(self) -> None:
+        for collapsed, word in ((False, "下一步"), (True, "展开")):
+            with self.subTest(collapsed=collapsed):
+                self.session = {"timer": {**self.TIMER, "elapsed": True, "due_at": f"2026-01-01T00:0{int(collapsed)}:00Z"}}
+                self.app.controller.collapsed = collapsed
+                self.play(1)
+                self.assertIn("时间到", self.text())
+                self.app._tap(320, 240, self.now[0])
+                self.assertEqual(self.play(3)[1], 1)
+                self.assertNotIn("时间到", self.text())
+                self.assertIn(word, self.text())
+                self.assertEqual(self.app.link.touched, [])
 
     def test_visible_changes_are_drawn_once(self) -> None:
         controller = self.app.controller
@@ -964,8 +993,8 @@ class RedrawTest(Case):
         self.device.show = show  # type: ignore[method-assign]
         page, looks = self.app.controller.page, []
         self.app.controller.page = lambda now: (looks.append(now), page(now))[1]  # type: ignore[method-assign]
-        self.play(55)
-        self.assertLess(len(looks), 55 * 5)  # 只在该看的时候看，不是每 30 毫秒一圈都看
+        self.play(54)
+        self.assertLess(len(looks), 54 * 5)  # 只在该看的时候看，不是每 30 毫秒一圈都看
         numbers = [item for item in seen if item[1] != "时间到"]
         self.assertEqual([word for _, word, _ in numbers][-30:], [f"00:{n:02}" for n in range(30, 0, -1)])
         flashes = [item for item in seen if item[1] == "时间到"]

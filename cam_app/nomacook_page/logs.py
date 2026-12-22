@@ -12,6 +12,7 @@
 - 调试开关 PAXUEJI_TRACE=1 时的 `[trace] <unix 毫秒> dl bytes=<n> rate=<hz>`（每收到一块语音，16 位单声道）
   和 `[trace] <unix 毫秒> flush`（打断清播放缓冲），见 o5-perf trace_ev、o5-session session.rs、audio_io.rs。
   预装 1.1.13 里查不到这个开关，所以它只是附加信号：没有 trace 行时按上面几种日志估算。其余 trace 行（mic_unit 等）忽略。
+- `o5.custom: 跳过 tools.custom.http[<序号>]: <原因>`（预装 1.1.13 板上原文）：配置里的工具不合格，没有加载。
 预装 1.1.13 的写法可能略有不同（例如 `前台工具 <名> ok=true`、`main.网络恢复检查`），这里都接受。
 
 字幕只放在内存里给屏幕显示，不写文件、不打印、不进日志。
@@ -35,6 +36,7 @@ STATE = re.compile(r"state\s*->\s*(Ready|Failed|Closed)\b")
 TRACE = re.compile(r"^\[trace\]\s+(?P<ms>\d{1,16})\s+(?P<ev>dl|flush)(?:\s|$)(?P<rest>.*)$")
 TRACE_FIELD = re.compile(r"\b(bytes|rate)=(\d{1,9})\b")
 PLAYBACK = "播放通道就绪"
+SKIPPED = "跳过 tools.custom"
 SPEECH = "[口播回合]"
 SPEECH_MODULE = "o5.main"
 IGNORED_PREFIXES = ("[ASR", "[测试]")
@@ -44,7 +46,7 @@ MAX_READ = 256 * 1024
 
 @dataclass(frozen=True)
 class Event:
-    kind: str  # speech / interrupt / playback / dl / flush / tool_start / tool_done / link
+    kind: str  # speech / interrupt / playback / dl / flush / tool_start / tool_done / link / skipped
     text: str = ""
     ok: bool | None = None
     at_ms: int | None = None  # trace 行自带的 unix 毫秒
@@ -81,6 +83,8 @@ def parse_line(line: str) -> Event | None:
             return None
         text = " ".join(msg[len(SPEECH) :].split())
         return Event("speech", text) if text else None
+    if msg.startswith(SKIPPED):
+        return Event("skipped", msg)
     if msg.startswith("[打断]") or msg.startswith("打断：") or "打断清缓冲" in msg:
         return Event("interrupt")
     if msg.startswith(PLAYBACK):
@@ -200,6 +204,7 @@ MAX_LAG = 2.0  # trace 时间戳和本机读到的时间最多差这么多才拿
 # 字幕：保留到下一句出现，或说完后 SUBTITLE_HOLD 秒没有新内容。
 SUBTITLE_HOLD = 20.0
 TOOL_TIMEOUT = 20.0
+WAIT_TOOL = "wait_for_timer"  # 一直挂到计时到点，不是在提交，不显示
 
 
 def speaking_seconds(text: str) -> float:
@@ -235,6 +240,8 @@ class Voice:
     def apply(self, event: Event, now: float, wall: float | None = None) -> None:
         """now 是本机单调时钟；wall 是读到这一行时的 unix 时间，用来按 trace 时间戳校正读取延迟。"""
         kind = event.kind
+        if event.text == WAIT_TOOL and kind in {"tool_start", "tool_done"}:
+            return
         if kind == "speech":
             # 新一句：字幕换成这一句，保留时间重新算。
             self.subtitle, self.subtitle_at, self.cut = event.text, now, False

@@ -4,7 +4,7 @@
       "http": [
         {
           "name": "get_cooking_context",
-          "description": "读取当前做菜步骤、说明、可纠正的目标和计时，返回提交动作要用的 context_ref。",
+          "description": "读取当前做菜步骤、说明、可纠正的目标和计时，返回提交动作要用的 context_ref。用户问计时还剩多久时也调用，按 timer_remaining_seconds 回答。",
           "url": "http://127.0.0.1:8765/tools/get_cooking_context",
           "parameters": {
             "type": "object",
@@ -19,7 +19,7 @@
         },
         {
           "name": "submit_step_confirmation",
-          "description": "仅在用户明确说已经完成当前步骤后提交确认。画面判断不能触发此工具。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已确认，否则照返回的 speech 说。",
+          "description": "仅在用户明确说已经完成当前步骤后提交确认。画面判断、计时到点和你自己说过的话都不能触发此工具。返回 CONFIRMATION_REQUIRED 时只问 speech，等用户重新说一遍做完了才能再调用。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已确认，否则照返回的 speech 说。",
           "url": "http://127.0.0.1:8765/tools/submit_step_confirmation",
           "parameters": {
             "type": "object",
@@ -109,7 +109,7 @@
         },
         {
           "name": "set_wait_timer",
-          "description": "在用户明确要求等待后设置等待计时。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已设置计时，否则照返回的 speech 说。",
+          "description": "在用户明确要求等待后设置等待计时。调用前最多说“好的，稍等”；返回 accepted=true 且 replayed=false 后才能说已设置计时，否则照返回的 speech 说。成功后马上调用 wait_for_timer。",
           "url": "http://127.0.0.1:8765/tools/set_wait_timer",
           "parameters": {
             "type": "object",
@@ -134,6 +134,21 @@
           "foreground": true,
           "background": false,
           "timeoutSeconds": 15,
+          "maxResultChars": 3800
+        },
+        {
+          "name": "wait_for_timer",
+          "description": "等当前计时到点。set_wait_timer 成功后，或返回里有 next_step 时马上调用。到点才返回，等待时照常和用户对话。只有它返回 elapsed 才能说时间到，不得自己估算。返回 elapsed 就马上原样说出 speech，不得补充步骤已完成、已关火之类的话；返回 waiting 时只说 speech，然后马上再调用一次；其他结果不要说话。",
+          "url": "http://127.0.0.1:8765/tools/wait_for_timer",
+          "parameters": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {},
+            "required": []
+          },
+          "foreground": true,
+          "background": false,
+          "timeoutSeconds": 120,
           "maxResultChars": 3800
         },
         {

@@ -11,7 +11,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from . import __version__
 from .config import Config
@@ -37,6 +37,8 @@ SAME_STEP_FIELDS = (
     "stage_revision",
     "status",
 )
+# 模型可能忘了去等计时，在返回里明确写出下一步。
+WAIT_NEXT = "现在就调用 wait_for_timer，到点后由它提醒用户。"
 # 动作接口会用 5xx 返回的明确拒绝。其余 5xx 都无法确定动作是否已经生效。
 REJECTED_5XX = {"DEVICE_OFFLINE"}
 
@@ -91,6 +93,15 @@ class ContextState:
         )
 
 
+@dataclass(frozen=True)
+class Known:
+    """最后一次成功拿到的状态，读取和动作的返回都算；读取失败不影响它。state 为空表示没有会话。"""
+
+    seq: int = 0
+    state: ContextState | None = None
+    snapshot: dict[str, Any] = field(default_factory=dict)
+
+
 @dataclass
 class UnknownAction:
     state: ContextState
@@ -130,6 +141,7 @@ class BackendClient:
         self._latest_key: tuple[str, int] | None = None
         self._latest_seq = 0
         self._seq = 0
+        self._known = Known()
         self._unknown_action: UnknownAction | None = None
         self._flights: dict[str, Flight] = {}
         self._observation_lock = threading.Lock()
@@ -393,6 +405,20 @@ class BackendClient:
         with self._lock:
             self._note(state.session_key, seq)
 
+    def record(self, seq: int, state: ContextState | None, snapshot: dict[str, Any] | None) -> None:
+        """登记一次成功拿到的状态。同一会话的控制版本只增不减，按它排先后；其余按开始读取的先后。"""
+        with self._lock:
+            old = self._known
+            order, latest = (seq,), (old.seq,)
+            if state is not None and old.state is not None and state.session_id == old.state.session_id:
+                order, latest = (state.control_revision, seq), (old.state.control_revision, old.seq)
+            if order >= latest:
+                self._known = Known(seq, state, snapshot or {})
+
+    def known(self) -> Known:
+        with self._lock:
+            return self._known
+
     def _note(self, key: tuple[str, int], seq: int) -> bool:
         """登记读到的 (会话, 代数)。比已知的旧（同会话代数更小，或换会话但读得更早）时返回 False。调用方持锁。"""
         latest = self._latest_key
@@ -435,6 +461,12 @@ class BackendClient:
                 state.used_by = request_id
             return state, newly_claimed
 
+    def unused(self, context_ref: str) -> ContextState | None:
+        """还没被任何请求用过的引用。只看不登记。"""
+        with self._lock:
+            state = self._contexts.get(context_ref)
+            return state if state is not None and not state.used_by else None
+
     # 工具
 
     def read_session(self, deadline: float) -> tuple[str, dict[str, Any]] | None:
@@ -459,13 +491,17 @@ class BackendClient:
     def state_of(self, snapshot: dict[str, Any], session_id: str) -> ContextState:
         return self._state(snapshot, session_id)
 
-    def context(self) -> dict[str, Any]:
+    def context(
+        self, hints: Callable[[ContextState, dict[str, Any]], dict[str, Any]] = lambda _state, _snapshot: {}
+    ) -> dict[str, Any]:
+        """hints 按这份快照给出计时的剩余秒数，和要不要现在去等。"""
         deadline = time.monotonic() + self.config.timeout_seconds
         seq = self.next_read()
         found = self.read_session(deadline)
         with self._lock:
             unknown = self._unknown_action
         if found is None:
+            self.record(seq, None, None)
             with self._lock:
                 # 比已知的读数旧（读完前别的线程已读到新会话）就不清，免得清掉更新的引用。
                 if self._note(NO_SESSION, seq):
@@ -476,6 +512,7 @@ class BackendClient:
         else:
             session_id, snapshot = found
             state = self._state(snapshot, session_id)
+            self.record(seq, state, snapshot)
             context = self._project(snapshot)
             result = {
                 "ok": True,
@@ -484,6 +521,7 @@ class BackendClient:
                 "context": context,
                 "speech": self._step_speech(context),
             }
+            result.update(hints(state, snapshot))
             short = {"speech": self._step_speech(context, full=False)}
             self._add_previous_action(short, unknown, state)
             self._add_previous_action(result, unknown, state)
@@ -639,7 +677,7 @@ class BackendClient:
                 raise
             if exc.code == STALE:
                 # 会话代数变了（手机上开始或继续过），不重新提交，只返回最新状态。
-                raise self._failed(exc, label, state, self._latest(state, exc, deadline), seq) from exc
+                raise self._failed(exc, label, state, self._latest(state, exc, deadline, seq), seq) from exc
             if exc.code != CONFLICT:
                 raise self._rejected(state, label, exc, deadline, seq) from exc
             # 重新提交的话轮沿用来源前缀：语音是 turn-，屏幕是 touch-。
@@ -669,7 +707,7 @@ class BackendClient:
         seq: int | None = None,
     ) -> dict[str, Any]:
         """版本冲突后读取最新状态。只有控制版本变了时，用新版本重新提交一次。"""
-        latest = self._latest(state, conflict, deadline)
+        latest = self._latest(state, conflict, deadline, seq)
         if latest is None or not self._only_control_changed(state, latest[0]):
             raise self._failed(conflict, label, state, latest, seq)
         fresh = latest[0]
@@ -685,7 +723,7 @@ class BackendClient:
                     self._unknown_action = UnknownAction(fresh, retry_id, action, label)
                 raise
             # 重新提交被明确拒绝：不再提交。旧引用已经作废，返回最新状态和新引用。
-            latest = self._latest(fresh, exc, deadline)
+            latest = self._latest(fresh, exc, deadline, seq)
             raise self._failed(exc, label, fresh, latest, seq) from exc
         self._forget_unknown(request_id, retry_id)
         return self._action_result(fresh, action, result, result["replayed"], seq)
@@ -697,7 +735,7 @@ class BackendClient:
         )
 
     def _latest(
-        self, state: ContextState, error: BridgeError, deadline: float
+        self, state: ContextState, error: BridgeError, deadline: float, seq: int | None = None
     ) -> tuple[ContextState, dict[str, Any]] | None:
         """优先用拒绝响应里的快照，没有时读一次 control-snapshot。读不到返回 None。"""
         path = f"/api/hardware/v1/cooking-sessions/{state.session_id}/control-snapshot"
@@ -705,7 +743,9 @@ class BackendClient:
             snapshot = error.snapshot
             if not isinstance(snapshot, dict):
                 snapshot = self._data(self._request("GET", path, deadline)[1])
-            return self._state(snapshot, state.session_id), self._project(snapshot)
+            fresh = self._state(snapshot, state.session_id)
+            self.record(seq or 0, fresh, snapshot)
+            return fresh, self._project(snapshot)
         except (BridgeError, AttributeError, KeyError, TypeError) as exc:
             LOG.warning("latest snapshot unavailable: %s", type(exc).__name__)
             return None
@@ -718,7 +758,7 @@ class BackendClient:
             error.extra.setdefault("speech", f"这次{label}没有提交，{error.speech}")
             return error
         # 会话不在可操作状态：读取一次状态，按状态说明原因。
-        latest = self._latest(state, error, deadline)
+        latest = self._latest(state, error, deadline, seq)
         return self._failed(error, label, state, latest, seq)
 
     def _failed(
@@ -777,10 +817,13 @@ class BackendClient:
         if replayed:
             text = "这个操作之前已经提交过，需要先重新读取当前步骤。"
             return {**common, "reread_required": True, "message": text, "speech": text}
+        if action == "set_wait_timer":
+            common["next_step"] = WAIT_NEXT
         message = str(result.get("message") or "操作已完成")[:200].rstrip("。") + "。"
         try:
             snapshot = result["session_snapshot"]
             new_state = self._state(snapshot, state.session_id)
+            self.record(seq or 0, new_state, snapshot)
             context = self._project(snapshot)
             speech = message
             if action in {"confirm_stage", "correct_stage"}:

@@ -64,7 +64,7 @@ class ConfigTest(unittest.TestCase):
         http = config["tools"]["custom"]["http"]
         self.assertEqual(http[0]["name"], "set_servo")
         self.assertEqual(http[1:], tools)
-        self.assertEqual(len(http[1:]), 8)
+        self.assertEqual(len(http[1:]), 9)
         self.assertEqual(config["log"], {"level": "info"})
 
     def test_camera_feeder_points_at_installed_nomacook_feeder(self) -> None:
@@ -117,6 +117,26 @@ class ConfigTest(unittest.TestCase):
             with self.subTest(out=out), self.assertRaises(SystemExit):
                 make_harness_config.generate(ROOT, self.example, Path(out))
 
+    def test_refuses_timeout_the_harness_would_skip(self) -> None:
+        source = self.root / "src"
+        (source / "schemas").mkdir(parents=True)
+        (source / "README.md").write_text((ROOT / "README.md").read_text(encoding="utf-8"), encoding="utf-8")
+        tools = json.loads((ROOT / "schemas" / "cpm-tools.json").read_text(encoding="utf-8"))
+        tool = tools["tools"]["custom"]["http"][5]
+        for value, allowed in ((1, True), (120, True), (0, False), (121, False), (3600, False), (15.0, False), ("15", False), (True, False), (None, False)):
+            with self.subTest(value=value):
+                tool["timeoutSeconds"] = value
+                (source / "schemas" / "cpm-tools.json").write_text(json.dumps(tools), encoding="utf-8")
+                self.out.unlink(missing_ok=True)
+                if allowed:
+                    make_harness_config.generate(source, self.example, self.out)
+                    continue
+                with self.assertRaises(SystemExit) as caught:
+                    make_harness_config.generate(source, self.example, self.out)
+                for words in (tool["name"], "1–120", "1.1.13"):
+                    self.assertIn(words, str(caught.exception))
+                self.assertFalse(self.out.exists())
+
     def test_default_paths(self) -> None:
         self.assertEqual(make_harness_config.OUT, "/root/nomacook_o5_config.json")
         self.assertTrue(make_harness_config.EXAMPLE.endswith("map_omni_cam2/config.example.json"))
@@ -127,7 +147,7 @@ class ConfigTest(unittest.TestCase):
              "--example", str(self.example), "--out", str(self.out)],
             capture_output=True, text=True, check=True,
         )
-        self.assertIn("工具 9 个", done.stdout)
+        self.assertIn("工具 10 个", done.stdout)
         self.assertNotIn("NomaCook 厨房陪伴助手", done.stdout)
 
 

@@ -9,7 +9,8 @@
 - 断网、或语音停了等重启时，最近一次读到的当前步骤计时在本机倒数到零 → 也是时间到屏，写明断网或
   语音停了的原因，状态没同步时写明，没有提交按钮；恢复后以最新状态为准；
 - 当前步骤的计时已到点 → 时间到屏（本机倒数到零就算，不等 Backend 标记）；计时进行中 → 计时屏；
-  其余（含暂停）→ 做菜中屏。时间到只是提醒，步骤仍要用户确认。
+  其余（含暂停）→ 做菜中屏。时间到只是提醒，步骤仍要用户确认；
+- 时间到屏显示 15 秒或点一下中间的卡片就关掉，同一个计时不再弹，回到这时本来该显示的那一屏。
 
 收起 / 展开：每次打开都是展开的，之后只听用户的，不自动改。时间到、断网、语音停了、待机、做完和提示屏
 不管收没收起都整屏显示，过后回到用户选的样子。
@@ -40,6 +41,8 @@ STEP_LINGER = 3.0
 # 刚到点时「时间到」大卡闪这么久，之后静止。
 FLASH_SECONDS = 10.0
 FLASH_HALF = 0.5
+# 「时间到」从本页第一次显示这个计时算起，过这么久自己关掉。
+TIMEUP_SECONDS = 15.0
 _UNSET = object()
 
 
@@ -84,7 +87,9 @@ class Controller:
         self.collapsed = False
         self.picture = False  # 取景画面在不在屏幕上，由主循环告诉
         self._screen = ""
-        self._timeup_since = 0.0
+        # 最近弹出过「时间到」的计时（Backend 的 due_at，重设、延长都会变）和第一次显示的时刻；点掉的记负无穷。
+        self._alert: tuple[object, float] | None = None
+        self._cut = False  # 断网时弹过「时间到」，还没恢复
 
     # 输入
 
@@ -126,7 +131,6 @@ class Controller:
         else:
             self.restart_used = True
         self.voice = Voice()
-        self._screen = ""  # 重启时关过屏：重新开屏后，时间到要再闪一遍
 
     def _can_auto_restart(self) -> bool:
         return self.harness_exit is not None and self.harness_clean and not (self.auto_restart_used or self.restart_used)
@@ -204,9 +208,10 @@ class Controller:
     def page(self, now: float) -> Page:
         page = self._page(now)
         if page.screen == "timeup":
-            if self._screen != "timeup":
-                self._timeup_since = now
-            shown = now - self._timeup_since
+            key = self._timer_key()
+            if self._alert is None or self._alert[0] != key:
+                self._alert = key, now
+            shown = now - self._alert[1]
             page.flash = shown < FLASH_SECONDS and int(shown / FLASH_HALF) % 2 == 1
         self._screen = page.screen
         if self.collapsed and page.screen in FOLDABLE:
@@ -215,10 +220,11 @@ class Controller:
         return page
 
     def next_change(self, now: float) -> float:
-        """倒计时的数字下次变、或「时间到」下次换颜色的时刻；没有就是无穷大。"""
-        if self._screen == "timeup":
-            shown = now - self._timeup_since
-            return now - shown + (int(shown / FLASH_HALF) + 1) * FLASH_HALF if shown < FLASH_SECONDS else math.inf
+        """倒计时的数字下次变、或「时间到」下次换颜色、关掉的时刻；没有就是无穷大。"""
+        if self._screen == "timeup" and self._alert:
+            since = self._alert[1]
+            shown = now - since
+            return since + ((int(shown / FLASH_HALF) + 1) * FLASH_HALF if shown < FLASH_SECONDS else TIMEUP_SECONDS)
         left = self._time_left(self._known, self._known_at, now) if self._known else None
         return now + left - math.ceil(left) + 1 if left is not None and left > 0 else math.inf
 
@@ -251,7 +257,10 @@ class Controller:
         toast = self._toast(now)
         base.line, base.pending = toast or self._speech(now), self.pending
         time_up = self._time_up(now)
-        offline = self._offline(now, wait=not time_up)
+        # 断网时的「时间到」关掉后直接是断网页，不再等宽限期，免得先闪一下做菜屏。
+        cut = time_up or self._cut and self._overdue(now)
+        offline = self._offline(now, wait=not cut)
+        self._cut = cut and offline is not None
         if offline is not None:
             if time_up:
                 page = self._blocked_timeup(offline[0], offline[1] + "恢复后再确认这一步。", [])
@@ -286,7 +295,7 @@ class Controller:
         if left is None:
             base.screen = "main"
         elif left <= 0:
-            base.screen = "timeup"
+            base.screen = "timeup" if time_up else "main"
         else:
             base.screen, base.timer = "timer", clock_text(math.ceil(left))
         if base.screen != "main":
@@ -311,12 +320,20 @@ class Controller:
         return remaining - (now - fetched_at) if isinstance(remaining, int) else None
 
     def _time_up(self, now: float) -> bool:
-        """最近一次有效状态里，当前步骤的计时到点没有。断网、等重启时用。"""
+        """当前步骤的计时到点了，「时间到」还没关掉。"""
+        closed = self._alert and self._alert[0] == self._timer_key() and now - self._alert[1] >= TIMEUP_SECONDS
+        return self._overdue(now) and not closed
+
+    def _overdue(self, now: float) -> bool:
+        """最近一次有效状态里，当前步骤的计时到点没有。断网、等重启时也按它。"""
         session = self._known
         if session is None or session.get("state") not in {"in_progress", "paused"}:
             return False
         left = self._time_left(session, self._known_at, now)
         return left is not None and left <= 0
+
+    def _timer_key(self) -> object:
+        return ((self._known or {}).get("timer") or {}).get("due_at")
 
     def _blocked_timeup(self, heading: str, detail: str, buttons: list[str]) -> Page:
         """断网或语音停了时的时间到：保留原因，没有暂停、继续和确认按钮。"""
@@ -361,6 +378,10 @@ class Controller:
                 continue
             if button.name == "fold":
                 self.collapsed = not self.collapsed
+                return None
+            if button.name == "close":
+                # 只关屏上这个计时的「时间到」，不提交任何动作。
+                self._alert = self._alert and (self._alert[0], -math.inf)
                 return None
             if button.name == "exit":
                 return self._exit(now)

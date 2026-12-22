@@ -15,6 +15,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CAM = ROOT / "cam_app"
@@ -50,7 +51,7 @@ FAKE = textwrap.dedent(
 
 RUN = (
     "import os, sys; sys.path.insert(0, os.environ['CAM']); from nomacook_page import feeder; "
-    "sys.exit(feeder.main(sys.argv[1:], official=os.environ['FAKE_OFFICIAL'], path=os.environ['FAKE_PREVIEW']))"
+    "sys.exit(feeder.main(sys.argv[1:], official=os.environ['FAKE_OFFICIAL'], path=os.environ['FAKE_PREVIEW'], proc=os.environ['FAKE_PROC']))"
 )
 
 
@@ -89,6 +90,7 @@ class FeederProcessTest(unittest.TestCase):
             "FAKE_PREVIEW": self.preview,
             "FAKE_ARGS": str(self.args),
             "FAKE_SIZE": str(SIZE),
+            "FAKE_PROC": str(base / "proc"),  # 默认不存在：整理不了也照常转发
         }
 
     def start(self, mode: str, *argv: str, **env: str) -> subprocess.Popen:
@@ -240,6 +242,108 @@ class FeederProcessTest(unittest.TestCase):
         self.assertEqual(process.stdout, b"")
         self.assertEqual(process.returncode, 1)
         self.assertNotIn(b"ImportError", process.stderr)
+
+
+    def test_memory_is_compacted_before_official_feeder_starts(self) -> None:
+        proc = fake_proc(Path(self.dir.name) / "proc", 200)
+        (Path(self.dir.name) / "fake_feeder_camera.py").write_text(
+            "import os\nassert open(os.environ['FAKE_PROC'] + '/sys/vm/compact_memory').read() == '1\\n'\n" + FAKE
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", RUN, str(W), str(H)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**self.env, "FAKE_MODE": "exit", "FAKE_PROC": str(proc)},
+        )
+        out, err = process.communicate(timeout=20)
+        self.assertEqual((out, process.returncode), (expected_stream(), 0))  # 日志不混进帧流
+        self.assertEqual(err.decode().count("整理内存"), 1)
+
+
+def buddy(blocks: int) -> str:
+    """blocks 个 64 KiB 的空闲块；另一个区没有。小块再多也不算。"""
+    return (
+        f"Node 0, zone    DMA32   900    800    700    600 {blocks:6d}      0      0      0      0      0      0 \n"
+        "Node 0, zone   Normal     5      0      0      0      0      0      0      0      0      0      0 \n"
+    )
+
+
+def fake_proc(root: Path, blocks: int) -> Path:
+    (root / "sys/vm").mkdir(parents=True)
+    (root / "buddyinfo").write_text(buddy(blocks))
+    (root / "sys/vm/compact_memory").write_text("")
+    (root / "sys/vm/drop_caches").write_text("")
+    return root
+
+
+class MakeRoomTest(unittest.TestCase):
+    """启动官方 feeder 前整理内存，用假的 proc 目录。"""
+
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.proc = Path(self.dir.name)
+        self.writes: list[tuple[str, str]] = []
+
+    def run_with(self, before: int, *after: int) -> str:
+        """after：每次整理之后的块数。返回那一行日志。"""
+        fake_proc(self.proc, before)
+        results = list(after)
+        real = feeder._poke
+
+        def poke(proc: str, name: str) -> None:
+            real(proc, name)
+            self.writes.append((name, (self.proc / "sys/vm" / name).read_text()))
+            if name == "compact_memory" and results:
+                (self.proc / "buddyinfo").write_text(buddy(results.pop(0)))
+
+        with mock.patch.object(feeder, "_poke", poke):
+            return self.make_room()
+
+    def make_room(self) -> str:
+        with mock.patch.object(feeder, "say") as say:
+            feeder.make_room(str(self.proc))
+        say.assert_called_once()
+        return say.call_args.args[0]
+
+    def test_enough_after_one_pass_keeps_the_cache(self) -> None:
+        line = self.run_with(0, feeder.ENOUGH_BLOCKS)
+        self.assertEqual(self.writes, [("compact_memory", "1\n")])
+        self.assertRegex(line, r"0→128，没丢页面缓存，\d+ 毫秒$")
+
+    def test_too_few_drops_clean_cache_once_and_compacts_again(self) -> None:
+        line = self.run_with(0, 127, 90)  # 第二次还不够也不再重复
+        self.assertEqual(self.writes, [("compact_memory", "1\n"), ("drop_caches", "1\n"), ("compact_memory", "1\n")])
+        self.assertRegex(line, r"0→127→90，丢了页面缓存，\d+ 毫秒$")
+
+    def test_larger_blocks_count_as_several_64k(self) -> None:
+        fake_proc(self.proc, 0)
+        (self.proc / "buddyinfo").write_text(
+            "Node 0, zone DMA 9 9 9 9 1 1 0 0 0 0 1\nNode 0, zone Normal 9 9 9 9 2 0 0 0 0 0 0\n"
+        )
+        self.assertEqual(feeder.free_blocks(str(self.proc)), 1 + 2 + 64 + 2)
+
+    def test_failures_never_raise_and_log_one_line(self) -> None:
+        self.assertIn("FileNotFoundError", self.make_room())  # 整个 proc 都没有
+        fake_proc(self.proc, 0)
+        for name, text in (("空", ""), ("别的格式", "hello\n"), ("别的表头", "Page 0, type DMA 1 2 3 4 5 6\n"),
+                           ("数字不对", "Node 0, zone DMA a b c d e\n"),
+                           ("列太少", "Node 0, zone DMA 1 2 3 4\n"), ("乱码", None)):
+            with self.subTest(name=name):
+                target = self.proc / "buddyinfo"
+                target.write_bytes(b"\xff\xfe") if text is None else target.write_text(text)
+                self.assertRegex(self.make_room(), "没做完：.*Error")
+        # 读得到但写不了（没权限）。
+        (self.proc / "buddyinfo").write_text(buddy(3))
+        with mock.patch.object(feeder, "_poke", side_effect=PermissionError):
+            self.assertRegex(self.make_room(), r"64 KiB 以上空闲块 3，没丢页面缓存，\d+ 毫秒，没做完：PermissionError")
+
+    def test_missing_knob_is_not_created(self) -> None:
+        fake_proc(self.proc, 0)
+        (self.proc / "sys/vm/compact_memory").unlink()
+        self.assertIn("FileNotFoundError", self.make_room())
+        self.assertFalse((self.proc / "sys/vm/compact_memory").exists())
 
 
 class ForwardTest(unittest.TestCase):

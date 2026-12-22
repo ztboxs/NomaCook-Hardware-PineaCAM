@@ -3,12 +3,14 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import select
 import signal
+import socket
 import sys
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .backend import TOUCH_TOOLS, BackendClient
@@ -18,23 +20,37 @@ from .heartbeat import Heartbeat
 from .identity import create_claim, register
 from .schema import TOOL_SCHEMAS, validate_tool_input
 from .status import StatusMonitor
+from .timer_wait import TimerWaiter
 
 LOG = logging.getLogger("nomacook.cam_bridge")
 
 
 class BridgeService:
-    def __init__(self, client: BackendClient, monitor: StatusMonitor | None = None) -> None:
+    def __init__(
+        self,
+        client: BackendClient,
+        monitor: StatusMonitor | None = None,
+        waiter: TimerWaiter | None = None,
+    ) -> None:
         self.client = client
         self.monitor = monitor or StatusMonitor(client)
+        self.waiter = waiter or TimerWaiter(self.monitor)
         # 屏幕一次只提交一个按钮，连点不会排队提交。
         self._touch_lock = threading.Lock()
 
-    def call(self, tool: str, values: dict[str, Any]) -> dict[str, Any]:
+    def call(
+        self, tool: str, values: dict[str, Any], gone: Callable[[], bool] = lambda: False
+    ) -> dict[str, Any] | None:
+        """只有 wait_for_timer 会在 gone（Harness 已断开）时返回 None。"""
         errors = validate_tool_input(tool, values)
         if errors:
             raise BridgeError("CONTRACT_INVALID", "参数无效：" + "、".join(errors[:3]), 400)
         if tool == "get_cooking_context":
-            return self.client.context()
+            return self.client.context(self.waiter.hints)
+        if tool == "wait_for_timer":
+            return self.waiter.wait(gone)
+        if tool == "submit_step_confirmation":
+            self.waiter.guard(values["context_ref"])
         try:
             return self.client.action(tool, values)
         finally:
@@ -111,6 +127,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise BridgeError("CONTRACT_INVALID", "请求参数必须是对象。", 400)
         return values
 
+    def _gone(self) -> bool:
+        """Harness 已经断开（超时、退出或重启）。"""
+        try:
+            readable = select.select([self.connection], [], [], 0)[0]
+            return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+
     def _touch(self, button: str) -> None:
         if button not in TOUCH_TOOLS:
             self._drain_and_close()
@@ -145,8 +169,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "speech": "没有找到这个工具。"})
             return
         try:
-            result = self.service.call(tool, self._body())
-            self._write(200, result)
+            result = self.service.call(tool, self._body(), self._gone)
+            if result is None:
+                self.close_connection = True
+            else:
+                self._write(200, result)
         except BridgeError as exc:
             self._write(200, exc.as_result())
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
