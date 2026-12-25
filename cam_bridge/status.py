@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import threading
 import time
 import uuid
@@ -26,6 +28,8 @@ IDLE_INTERVAL = 15.0
 MAX_VIEWS = 8
 # 做完或结束后，屏幕继续显示结果的时长。
 ENDED_SECONDS = 30 * 60
+# 页面每 0.7 秒读一次 /status；这么久没来读就当页面关了。
+PAGE_GONE = 5.0
 
 NOT_STARTED = {"bound_not_ready", "calibrating", "ready"}
 STATES = {"paused": "paused", "completed": "completed", "forced_stopped": "stopped"}
@@ -112,6 +116,29 @@ class StatusMonitor:
         self._ended: dict[str, Any] | None = None
         self._reachable: bool | None = None
         self._last_ok: float | None = None
+        # 给页面认「是不是同一单」用：会话 ID 按这个随机密钥算摘要，不把会话 ID 给出去。
+        self._key = os.urandom(16)
+        # 页面最近一次来读的时刻（单调时钟），和它报告的「摄像头和语音能用」。
+        self._page_at = float("-inf")
+        self._page_ready = False
+
+    # 页面
+
+    def page_seen(self, ready: bool) -> None:
+        """NomaCook 页面来读状态了。页面刚打开时立刻拉一次，之后没有会话也按 2 秒拉，新会话很快就能发现。"""
+        with self._lock:
+            opened = not self._page_open()
+            self._page_at, self._page_ready = time.monotonic(), ready
+        if opened:
+            self.wake()
+
+    def _page_open(self) -> bool:
+        return time.monotonic() - self._page_at < PAGE_GONE
+
+    def page_ready(self) -> bool | None:
+        """页面开着时，它说的摄像头和语音能不能用；页面没开是 None。"""
+        with self._lock:
+            return self._page_ready if self._page_open() else None
 
     # 线程
 
@@ -129,8 +156,8 @@ class StatusMonitor:
 
     def interval(self) -> float:
         with self._lock:
-            active = self._view is not None
-        return self.active_interval if active else self.idle_interval
+            fast = self._view is not None or self._page_open()
+        return self.active_interval if fast else self.idle_interval
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -222,11 +249,14 @@ class StatusMonitor:
 
     # 输出
 
-    @staticmethod
-    def _summary(view: View) -> dict[str, Any]:
+    def _ref_of(self, view: View) -> str:
+        return hashlib.blake2b(view.state.session_id.encode(), key=self._key, digest_size=8).hexdigest()
+
+    def _summary(self, view: View) -> dict[str, Any]:
         snapshot = view.snapshot
         guidance = snapshot.get("guidance") if isinstance(snapshot.get("guidance"), dict) else {}
         return {
+            "ref": self._ref_of(view),
             "state": page_state(view.state.status),
             "dish_id": snapshot.get("dish_id"),
             "stage_count": guidance.get("stage_count"),
@@ -238,6 +268,7 @@ class StatusMonitor:
         state = page_state(view.state.status)
         instructions = guidance.get("instructions")
         return {
+            "ref": self._ref_of(view),
             "state": state,
             "backend_status": view.state.status,
             # Backend 快照只有菜谱编号，没有菜名。
@@ -272,7 +303,7 @@ class StatusMonitor:
             "backend_reachable": reachable,
             "last_refresh_at": _iso(last_ok) if last_ok is not None else None,
             "refresh_age_seconds": round(now - last_ok, 1) if last_ok is not None else None,
-            "poll_seconds": self.active_interval if view is not None else self.idle_interval,
+            "poll_seconds": self.interval(),
             "active": view is not None and view.state.status not in {"completed", "forced_stopped"},
             "session": self._session(view, now) if view is not None else None,
             "ended": {**ended, "ended_at": _iso(ended["ended_at"])} if ended else None,

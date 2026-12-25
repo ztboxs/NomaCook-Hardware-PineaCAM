@@ -2,7 +2,7 @@
 
 摄像头画面全屏打底，做菜、计时、时间到、断网、摆放确认盖在上面，没画到的地方露出画面。做菜、计时和
 摆放确认能收起：收起只有画面和右上角的「展开」（摆放确认另有四角的取景角标，外沿就是实际拍摄范围）。
-时间到、断网、提示屏不能收起。待机、做完和提示屏是浅色整屏。
+时间到、断网、提示屏不能收起。待机、设置、做完和提示屏是浅色整屏。
 
 外观以负责人 2026-12-22 的定稿为准（做菜 v3，计时 v5）：顶栏没有背景，白字描深边；按钮一律实心珊瑚色；
 字幕、状态签、计时卡、断网和提示的文字底是磨砂玻璃（c.glass：底下的画面模糊，再盖一层均匀的白），字用
@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from itertools import combinations
 
+from . import settings
 from .canvas import Canvas, Color, middle
 
 INK: Color = (52, 54, 77)
@@ -111,6 +112,7 @@ class Page:
     status: Line | None = None  # 语音状态，只在没有 line 时显示
     flash: bool = False  # 时间到：这半秒大卡换成白底珊瑚字
     picture: bool = False  # 取景画面在不在屏幕上
+    levels: dict[str, int] = field(default_factory=dict)  # 设置屏：音量、麦克风
     collapsed: bool = False  # 用户点了收起；只有 FOLDABLE 里的屏照此收起
 
 
@@ -230,6 +232,14 @@ def cooking_buttons(c: Canvas, page: Page) -> list[Button]:
 
 def restart_button(c: Canvas, page: Page, x: int, w: int) -> list[Button]:
     return [big_button(c, "restart", LABELS["restart"], x, w, CORAL)] if "restart" in page.buttons else []
+
+
+def settings_pill(c: Canvas, x: int) -> Button:
+    """「设置」：只在待机和摆放确认屏，和「收起」「退出」一排。热区一直到屏幕上沿。"""
+    y, w, h = SMALL_Y, FOLD_W, SMALL_H
+    c.round_rect(x, y, w, h, h // 2, CORAL)
+    c.center_text(x + w // 2, y + h // 2 - middle(22), "设置", WHITE, 22, bold=True)
+    return Button("settings", x, y, w, h, (x - 12, 0, x + w + 12, EXIT_AREA[3]))
 
 
 def fold_button(c: Canvas, collapsed: bool) -> Button:
@@ -411,7 +421,7 @@ def draw_placement(c: Canvas, page: Page) -> list[Button]:
         panel(c, ["没有摄像头画面，还不能对准", "等画面出来再摆；一直没有就退出重开"], 278)
         if page.line is not None:
             small_line(c, page.line.text)
-    return [fold_button(c, False), exit_pill(c)]
+    return [settings_pill(c, FOLD_X - 12 - FOLD_W), fold_button(c, False), exit_pill(c)]
 
 
 def chip(c: Canvas, x: int, y: int, label: str, ok: bool) -> int:
@@ -426,7 +436,7 @@ def draw_idle(c: Canvas, page: Page) -> list[Button]:
     c.fill(PAPER)
     logo(c, LEFT, 32)
     c.text(LEFT + 56, 34, "NomaCook", INK, 30, bold=True)
-    buttons = [exit_pill(c)]
+    buttons = [settings_pill(c, FOLD_X), exit_pill(c)]
     c.text(LEFT, 140, "在手机上选一道菜", INK, 52, bold=True)
     if page.line is not None:
         dot_line(c, page.line, 256, INK, 28)
@@ -438,6 +448,52 @@ def draw_idle(c: Canvas, page: Page) -> list[Button]:
     for label, ok in page.chips:
         x += chip(c, x, 396, label, ok) + 12
     return buttons
+
+
+def draw_settings(c: Canvas, page: Page) -> list[Button]:
+    """设置：音量、麦克风。按钮大、离得开，湿手也点得准；调音量马上放一声，听着调。"""
+    c.fill(PAPER)
+    c.text(LEFT, 30, "设置", INK, 44, bold=True)
+    x, y, w, h = 468, 12, 140, BUTTON_H
+    c.round_rect(x, y, w, h, h // 2, CORAL)
+    c.center_text(x + w // 2, y + h // 2 - middle(30), "完成", WHITE, 30, bold=True)
+    buttons = [Button("settings_done", x, y, w, h, (x - 16, 0, 640, y + h + 8))]
+    for i, (name, value) in enumerate(page.levels.items()):
+        buttons += level(c, name, 108 + i * 154, value)
+    if page.line is not None:
+        dot_line(c, page.line, 426, INK, 24, 1)
+    else:
+        c.text(LEFT, 426, "调完就记住了，下次开始做菜时生效。", GREY, 24)
+    return buttons
+
+
+LEVELS = {"volume": ("音量", "CAM 说话和提醒的声音"), "mic": ("麦克风", "CAM 听不清你说话就调大")}
+
+
+def level(c: Canvas, name: str, y: int, value: int) -> list[Button]:
+    """一项调节：左减右加，中间是数值和十格条；音量右边多一个「试听」。到头了按钮变浅。"""
+    label, hint = LEVELS[name]
+    c.text(LEFT, y, label, INK, 28, bold=True)
+    c.text(LEFT + c.measure(label, 28) + 16, y + 3, hint, GREY, 24)
+    y, w, h = y + 42, 128, 92
+    found = []
+
+    def button(move: str, x: int, color: Color) -> None:
+        c.round_rect(x, y, w, h, 32, color)
+        found.append(Button(f"{name}_{move}", x, y, w, h, (x - 16, y - 12, x + w + 16, y + h + 12)))
+
+    for move, x, end in (("down", LEFT, settings.LOWEST), ("up", 324, settings.HIGHEST)):
+        button(move, x, CORAL_LIGHT if value == end else CORAL)
+        cx, cy = x + w // 2, y + h // 2
+        c.rect(cx - 20, cy - 4, 40, 8, WHITE)
+        if move == "up":
+            c.rect(cx - 4, cy - 20, 8, 40, WHITE)
+    if name == "volume":
+        button("test", RIGHT - w, CORAL)
+        c.center_text(RIGHT - w // 2, y + h // 2 - middle(30), "试听", WHITE, 30, bold=True)
+    c.center_text(242, y + 36 - middle(60), str(value), INK, 60, bold=True)
+    progress(c, y + h - 12, value // 10, 10, CORAL, LINE, 176, 308)
+    return found
 
 
 def draw_done(c: Canvas, page: Page) -> list[Button]:
@@ -514,6 +570,7 @@ SCREENS = {
     "timeup": draw_timeup,
     "placement": draw_placement,
     "idle": draw_idle,
+    "settings": draw_settings,
     "done": draw_done,
     "offline": draw_offline,
     "notice": draw_notice,

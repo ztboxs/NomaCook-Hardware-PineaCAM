@@ -2,10 +2,11 @@
 
 状态到屏幕：
 - 开不了（O5 Harness 在运行、没扫码绑定、没配置）→ 提示屏，只能退出；
+- 语音（Harness）只在做菜进行中或暂停时运行，见 cooking、may_stop；没在运行不算出错；
 - Harness 意外退出 → 自动重启一次；再退出 → 提示屏，用户可以手动重启一次；再退出 → 只能退出；
 - 连不上本机 Bridge 超过 3 秒、Bridge 连不上 Backend、或语音连接断开后在重连 → 断网屏；
-- 没有进行中的会话：30 分钟内刚做完 → 做完屏，否则 → 待机屏；
-- 会话还没在手机上开始 → 摆放确认屏；做完或被结束 → 做完屏；
+- 做完或被结束，而且这次打开期间见过这一单在做 → 做完屏（30 分钟）；没见过（退出再打开）→ 待机屏；
+- 没有会话 → 待机屏；会话还没在手机上开始 → 摆放确认屏。这两屏能打开设置，开始做菜就自动关上；
 - 断网、或语音停了等重启时，最近一次读到的当前步骤计时在本机倒数到零 → 也是时间到屏，写明断网或
   语音停了的原因，状态没同步时写明，没有提交按钮；恢复后以最新状态为准；
 - 当前步骤的计时已到点 → 时间到屏（本机倒数到零就算，不等 Backend 标记）；计时进行中 → 计时屏；
@@ -20,6 +21,8 @@ from __future__ import annotations
 
 import math
 from typing import Any
+
+from . import settings
 
 from .logs import Voice
 from .screens import AMBER, CORAL, FOLDABLE, GREEN, LABELS, MUTED, OFFLINE_TEXT, SAGE, Button, Line, Page
@@ -43,6 +46,12 @@ FLASH_SECONDS = 10.0
 FLASH_HALF = 0.5
 # 「时间到」从本页第一次显示这个计时算起，过这么久自己关掉。
 TIMEUP_SECONDS = 15.0
+# 做菜结束后，语音把最后一句说完再停，最多等这么久。
+LAST_WORDS = 8.0
+# 结束前后这么久之内有过语音动作，就是用户用语音结束的：等它说完动作的结果。
+VOICE_ENDED = 6.0
+# 「说完了」是估算的，多留一点。
+LAST_TAIL = 0.5
 _UNSET = object()
 
 
@@ -90,6 +99,11 @@ class Controller:
         # 最近弹出过「时间到」的计时（Backend 的 due_at，重设、延长都会变）和第一次显示的时刻；点掉的记负无穷。
         self._alert: tuple[object, float] | None = None
         self._cut = False  # 断网时弹过「时间到」，还没恢复
+        self._cooked: object = _UNSET  # 这次打开期间见过在做的那一单（/status 的 ref）
+        self.voice_on = False  # 语音程序在不在运行，由主循环告诉
+        self._over: float | None = None  # 语音还在运行时，什么时候发现做菜结束了
+        self.settings = False
+        self.levels = {name: settings.DEFAULTS[name] for name in settings.FIELDS}  # 音量、麦克风
 
     # 输入
 
@@ -99,6 +113,10 @@ class Controller:
         # 没有会话时看 Bridge 成功读过没有：读过就是会话已经结束；还没读过（刚重启）就先留着旧的。
         if session is not None or (status or {}).get("refresh_age_seconds") is not None:
             self._known, self._known_at = session, fetched_at
+        if self.cooking():
+            self._cooked = self._known.get("ref")
+        elif self._state() == "not_started":
+            self._cooked = _UNSET  # 新的一单，还没见它开始
         self._keep_due(session, fetched_at)
         step = (session.get("step") or {}) if session else {}
         key = None if session is None else (session.get("dish_id"), step.get("index"), step.get("title"))
@@ -119,6 +137,43 @@ class Controller:
             due = self._due[1]
         self._due = due_at, due
 
+    # 语音该不该运行
+
+    def _state(self) -> object:
+        return self._known.get("state") if self._known else None
+
+    def cooking(self) -> bool:
+        """做菜进行中或暂停。按最近一次有效的状态：Backend 或 Bridge 暂时读不到不算结束。"""
+        return self._state() in {"in_progress", "paused"}
+
+    def may_stop(self, now: float) -> bool:
+        """做菜结束了，语音还在运行：最后一句说完没有，最多等 LAST_WORDS。"""
+        if self._over is None:
+            self._over = now
+        if now - self._over >= LAST_WORDS:
+            return True
+        voice = self.voice
+        if voice.current_tool(now) or now < voice.speaking_until + LAST_TAIL:
+            return False
+        # 用语音结束的：动作刚有结果，它还没来得及说，等到说了这一句。
+        return voice.tool_done_at < self._over - VOICE_ENDED or voice.subtitle_at > voice.tool_done_at
+
+    def ending(self) -> bool:
+        """已经在等它说完了：这时新的一单开始也先停掉再重新启动，不带着上一单的对话。"""
+        return self._over is not None
+
+    def voice_started(self) -> None:
+        self.voice, self.voice_on, self._over = Voice(), True, None
+
+    def voice_stopped(self) -> None:
+        """我们主动停的，已经收干净：不算意外退出，不动自动、手动重启的次数。"""
+        self.voice, self.voice_on, self._over = Voice(), False, None
+        self.harness_exit = None
+        self.pending = ""
+
+    def say(self, text: str, now: float) -> None:
+        self.toast = (text, False, now + TOAST_FAIL)
+
     def harness_exited(self, code: int, clean: bool = True) -> None:
         self.harness_exit = code
         self.harness_clean = clean
@@ -130,7 +185,6 @@ class Controller:
             self.auto_restart_used = True
         else:
             self.restart_used = True
-        self.voice = Voice()
 
     def _can_auto_restart(self) -> bool:
         return self.harness_exit is not None and self.harness_clean and not (self.auto_restart_used or self.restart_used)
@@ -168,7 +222,8 @@ class Controller:
     def _offline(self, now: float, wait: bool = True) -> tuple[str, str] | None:
         """断网的标题和说明。wait：等过宽限期才算，免得一次失败就闪断网页；到点时不等，一失败就算。"""
         if self.bridge_failed_since is not None and (not wait or now - self.bridge_failed_since >= BRIDGE_GRACE):
-            return "屏幕连不上 NomaCook", "语音还能用，也可以在手机上继续。正在重新连接 Bridge。"
+            voice = "语音还能用，也可以" if self.voice_on else "可以"
+            return "屏幕连不上 NomaCook", voice + "在手机上继续。正在重新连接 Bridge。"
         if self.status is None and now - self.started >= BRIDGE_GRACE * 2:
             return "屏幕连不上 NomaCook", "请确认 NomaCook Bridge 服务已经启动。"
         status = self.status or {}
@@ -269,28 +324,31 @@ class Controller:
             base.screen, base.heading, base.detail = "offline", offline[0], offline[1]
             base.buttons, base.line = [], toast
             return base
-        if session is None:
-            ended = (self.status or {}).get("ended")
-            if isinstance(ended, dict) and ended.get("state") in {"completed", "stopped", "ended"}:
+        state = session.get("state") if session else None
+        if session is None or state in {"completed", "stopped"}:
+            ended = (self.status or {}).get("ended") if session is None else {**session, "stage_count": base.count}
+            finished = isinstance(ended, dict) and ended.get("state") in {"completed", "stopped", "ended"}
+            if finished and ended.get("ref") == self._cooked:
+                self.settings = False
                 base.screen, base.variant = "done", str(ended["state"])
                 base.count = ended.get("stage_count") if isinstance(ended.get("stage_count"), int) else None
                 return base
-            base.screen = "idle"
+            if self.settings:
+                return self._settings_page(toast)
+            base = Page("idle", picture=self.picture, line=base.line)
             reachable = (self.status or {}).get("backend_reachable") is True
-            link = self.voice.link == "ready"
             base.chips = [
                 ("已联网" if reachable else "联网中", reachable),
                 ("已扫码绑定", True),
-                ("语音就绪" if link else "语音启动中", link),
+                ("语音正在关" if self.voice_on else "开始后能对话", False),
             ]
             return base
-        state = session.get("state")
         if state == "not_started":
+            if self.settings:
+                return self._settings_page(toast)
             base.screen = "placement"
             return base
-        if state in {"completed", "stopped"}:
-            base.screen, base.variant = "done", str(state)
-            return base
+        self.settings = False
         left = self._time_left(session, self.fetched_at, now)
         if left is None:
             base.screen = "main"
@@ -303,6 +361,9 @@ class Controller:
         elif base.line is None:
             base.status = self._status(now, session)
         return base
+
+    def _settings_page(self, toast: Line | None) -> Page:
+        return Page("settings", line=toast, levels=dict(self.levels))
 
     def _time_left(self, session: dict[str, Any], fetched_at: float, now: float) -> float | None:
         """当前步骤的计时还剩几秒，到点了不大于 0，没有计时是 None。
@@ -385,6 +446,16 @@ class Controller:
                 return None
             if button.name == "exit":
                 return self._exit(now)
+            if button.name in {"settings", "settings_done"}:
+                self.settings = button.name == "settings"
+                self.toast = None
+                return None
+            item, _, move = button.name.partition("_")
+            if item in self.levels:
+                if move != "test":
+                    self.levels[item] = settings.step(self.levels[item], move == "up")
+                self.toast = None
+                return ("level", item)
             if button.name == "restart":
                 if self.harness_exit is None or self.restart_used or not self.harness_clean:
                     return None

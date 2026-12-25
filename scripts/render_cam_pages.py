@@ -92,6 +92,21 @@ def controller(value: dict | None, log: list[str] = READY, **extra: object) -> C
     c.picture = True
     for key, item in extra.items():
         setattr(c, key, item)
+    c.voice_on = c.cooking()  # 语音只在做菜时运行
+    return c
+
+
+def after_cooking(value: dict) -> Controller:
+    """做完屏：这次打开见过它在做。"""
+    c = controller(status())
+    c.update_status(value, NOW, None)
+    return c
+
+
+def opened(c: Controller, **levels: int) -> Controller:
+    """打开了设置，调到这些值。"""
+    c.settings = True
+    c.levels |= levels
     return c
 
 
@@ -166,10 +181,15 @@ def samples() -> dict[str, Controller]:
         )),
         "4-timeup-unclean": settled(controller(status(timer=elapsed, step=third), harness_exit=1, harness_clean=False)),
         "5-idle": controller({**STATUS, "active": False, "session": None}),
-        "6-done": controller(
+        "5-idle-settings": opened(controller({**STATUS, "active": False, "session": None})),
+        "5-idle-settings-loudest": opened(
+            controller({**STATUS, "active": False, "session": None}, toast=("没放出声音，喇叭可能被占着，等一会儿再试", False, NOW + 5)),
+            volume=100,
+        ),
+        "6-done": after_cooking(
             {**STATUS, "active": False, "session": None, "ended": {"state": "completed", "stage_count": 5}}
         ),
-        "6-done-stopped": controller(
+        "6-done-stopped": after_cooking(
             {**STATUS, "active": False, "session": None, "ended": {"state": "stopped", "stage_count": 5}}
         ),
         "7-offline": controller(status(backend_reachable=False, refresh_age_seconds=12, step=third)),

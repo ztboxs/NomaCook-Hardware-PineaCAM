@@ -11,7 +11,7 @@ import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .backend import TOUCH_TOOLS, BackendClient
 from .config import Config
@@ -80,7 +80,7 @@ class BridgeService:
 
 
 class RequestHandler(BaseHTTPRequestHandler):
-    server_version = "NomaCookCAMBridge/0.4"
+    server_version = "NomaCookCAMBridge/0.5"
     protocol_version = "HTTP/1.1"
 
     @property
@@ -116,6 +116,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._write(200, {"ok": True, "service": "nomacook-cam-bridge"})
             return
         if path == "/status":
+            page = parse_qs(urlsplit(self.path).query).get("page")
+            if page:  # 只有 NomaCook 页面带这个参数；别人来看一眼不算页面开着
+                self.service.monitor.page_seen(page[0] == "ready")
             self._write(200, self.service.monitor.status())
             return
         self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "speech": "没有找到这个工具。"})
@@ -217,8 +220,8 @@ def _claim(config: Config) -> None:
 def _serve(config: Config) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     server = build_server(config)
-    heartbeat = Heartbeat(config)
     monitor = server.service.monitor  # type: ignore[attr-defined]
+    heartbeat = Heartbeat(config, page_ready=monitor.page_ready)
     LOG.info("listening on %s:%d", config.listen_host, server.server_port)
     try:
         # systemd 用 SIGTERM 停止服务，按 Ctrl-C 的方式退出。

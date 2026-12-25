@@ -1,7 +1,8 @@
 """应用主循环。屏幕、Harness 和 Bridge 都从外面传入，电脑上可以用假的替换。
 
-顺序按真机验证过的组合：先启动无界面 Harness，等它接上摄像头或会话就绪，再打开屏幕和触摸
-（Harness 的旧版源码记录过屏幕先占用时摄像头初始化失败）。
+先启动摄像头进程，等第一张画面到了再打开屏幕和触摸（Harness 的旧版源码记录过屏幕先占用时摄像头
+初始化失败）。摄像头之后一直开着；语音（无界面 Harness）只在做菜进行中或暂停时运行，从摄像头进程拿画面，
+启动和停止都不动摄像头和屏幕。
 """
 
 from __future__ import annotations
@@ -15,17 +16,18 @@ from typing import Any, Callable
 from . import preview
 from .bridge import BridgeLink
 from .controller import Controller
-from .harness import BUSY_NOTICE, Busy, Harness, Notice, Paths, preflight
+from .harness import BUSY_NOTICE, Busy, Camera, Harness, Notice, Paths, camera_args, preflight
 from .logs import LogFollower, remove_log
 from .home import Home
 from .owner import OwnerRecord, hold_lock, recover
 from .screens import CARDS, Button, Page, draw
+from .settings import Settings
+from .speaker import Speaker
 
 FRAME = 0.5  # 至少每 0.5 秒看一次界面内容变没变，变了才重画；倒计时和闪烁另按 next_change 准时看
 TICK = 0.03
 CAMERA_WAIT = 12.0
 NOTICE_SECONDS = 60.0
-CAMERA_MARKERS = ("feeder_camera", "摄像头")
 BLACK = (0, 0, 0)
 
 
@@ -38,12 +40,16 @@ class App:
         harness: Harness | None = None,
         link: BridgeLink | None = None,
         home: Home | None = None,
+        camera: Camera | None = None,
+        speaker: Speaker | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.device = device
         self.paths = paths or Paths()
         self.harness = harness or Harness(self.paths)
+        self.camera = camera or Camera(self.paths)
+        self.speaker = speaker or Speaker()
         self.link = link or BridgeLink()
         self.home = home or Home()
         self.clock = clock
@@ -51,6 +57,8 @@ class App:
         self.busy = Busy(self.paths.busy)
         self.owner = OwnerRecord(self.paths)
         self.controller = Controller(clock())
+        self.settings = Settings(self.paths.settings, self.paths.config)
+        self.controller.levels = dict(self.settings.levels)
         self.follower = LogFollower(self.paths.log)
         # 取景画面：feeder 写进内存文件，有新画面就推到屏幕底层，界面层盖在上面。
         self.preview = preview.Reader(self.paths.preview)
@@ -65,6 +73,8 @@ class App:
         self.unclean_shown = False  # 「后台还有语音程序没退出」的提示是否已经上过屏
         self.notice_until: float | None = None
         self.harness_started = False
+        self.camera_down = False  # 摄像头进程自己停了
+        self.camera_refitted = False  # 已经按 Harness 要的参数重开过一次
         self.lock: int | None = None
 
     def request_exit(self) -> None:
@@ -76,28 +86,27 @@ class App:
 
     # 启动
 
-    def _launch_harness(self) -> None:
-        """启动 Harness 并等摄像头就绪。等的时候屏幕还没打开。"""
-        if self._should_exit():
-            self.request_exit()  # 重启前的检查要几秒，这期间可能已经要求退出：不再启动
-            return
+    def _open_camera(self) -> None:
+        """先摄像头后屏幕：启动摄像头进程，等第一张画面，再开屏。只在打开时、摄像头停了以后要启动语音时、
+        和 Harness 要别的画面参数时走这里。"""
         if self.device.is_open:
             self.device.close()
-        self.follower = LogFollower(self.paths.log)
-        self.harness_started = True
-        self.harness.start()
-        self._record_harness(log_inode=self.harness.log_inode)
-        deadline = self.clock() + CAMERA_WAIT
-        while self.clock() < deadline and not self._should_exit():
-            lines = self.follower.lines()
-            self._apply(lines)
-            if any(marker in line for line in lines for marker in CAMERA_MARKERS):
-                break
-            if self.controller.voice.link in {"ready", "failed", "closed"}:
-                break
-            if self._check_harness() is not None:
-                break  # 立刻记下退出和有没有收干净：还没画过一帧就要退出时，收尾照样能提示
-            self.sleep(0.1)
+        self.link.ready = False
+        if self.camera.stop():
+            preview.remove(self.paths.preview)
+            self.preview = preview.Reader(self.paths.preview)
+            self.camera_down = False
+            self.camera.start(self.settings.camera or camera_args(self.paths.config))
+            self._record()
+            deadline = self.clock() + CAMERA_WAIT
+            while self.clock() < deadline and not self._should_exit():
+                self.preview.poll(self.clock())
+                if self.preview.frame is not None or self.camera.exited() is not None:
+                    break  # 停了的话由 _check_camera 处理
+                self.sleep(0.05)
+        else:
+            self._camera_lost("上一个摄像头进程没退出")
+        self._record()
         if self._should_exit() and self.controller.harness_clean:
             self.request_exit()  # 等摄像头时就要求退出了：不开屏，直接收尾
             return
@@ -105,15 +114,103 @@ class App:
             self.request_exit()  # 屏幕打不开：照常收尾退出
         self.dirty = True
 
+    def _camera_lost(self, why: str) -> None:
+        self.camera_down = True
+        self._record()
+        self._report("摄像头停了", f"{why}。语音照常，下次启动语音时再试一次")
+
+    def _check_camera(self) -> None:
+        code = self.camera.exited()
+        if self.camera.changed:
+            self._record()
+        if code is None or self.camera_down:
+            return
+        args = self.camera.wanted()
+        if args is None or self.camera_refitted:
+            self._camera_lost(f"退出码 {code}")
+            return
+        # Harness 要的画面参数和猜的不一样：按它的重开，记住，以后打开就是对的。
+        self.camera_refitted = True
+        self.settings.camera = args
+        self._save_settings()
+        self._open_camera()
+
+    def _save_settings(self) -> bool:
+        try:
+            self.settings.save()
+            return True
+        except OSError as exc:
+            self._report("设置没有保存", type(exc).__name__)
+            return False
+
+    # 语音
+
+    def _start_voice(self) -> None:
+        """启动 Harness。每次都和刚打开时一样重新检查：别的 Harness、绑定、配置，以及 busy 仍是自己的。"""
+        if self._should_exit():
+            self.request_exit()  # 重启前的检查要几秒，这期间可能已经要求退出：不再启动
+            return
+        try:
+            preflight(self.paths)
+            if not self.busy.owned():
+                raise Notice(*BUSY_NOTICE)
+        except Notice as notice:
+            # 不启动，显示原因后退出；别人的进程和标记不动。
+            self.controller.notice = (notice.title, notice.detail)
+            self.notice_until = self.clock() + NOTICE_SECONDS
+            self.dirty = True
+            return
+        self.speaker.stop()  # 喇叭独占：试听的那一声先放开
+        if self.camera_down:
+            self._open_camera()
+            if self.exit_requested:
+                return
+        try:
+            self.settings.apply()
+        except (OSError, ValueError) as exc:
+            self._report("音量和麦克风没有写进语音配置", type(exc).__name__)
+        self.follower = LogFollower(self.paths.log)
+        self.harness_started = True
+        self.controller.voice_started()
+        self.harness.start()
+        self._record(log_inode=self.harness.log_inode)
+        self.dirty = True
+
+    def _run_voice(self, now: float) -> None:
+        """做菜进行中或暂停时运行语音，结束后停掉。停的时候不等，画屏和触摸照常。"""
+        controller = self.controller
+        if not controller.voice_on:
+            if controller.cooking() and controller.notice is None:
+                self._start_voice()
+            return
+        if not controller.harness_clean:
+            return  # 没收干净：屏幕上已经如实提示，只能退出
+        if self.harness.stopping:
+            if not self.harness.settled():
+                return
+        elif controller.cooking() and not controller.ending():
+            return
+        elif controller.harness_exit is None:
+            if controller.may_stop(now):
+                self.harness.ask()
+            return
+        # 让它停的已经停了（或该强制了），或者它在做菜结束后自己退出了。
+        if self.harness.stop():
+            controller.voice_stopped()
+        else:
+            controller.harness_exited(controller.harness_exit or 0, False)
+        self._record()
+        self.dirty = True
+
     def _check_harness(self) -> int | None:
         """看 Harness 退出没有。退出了就告诉 controller，并把没收干净的进程写进运行记录。"""
         code = self.harness.exited()
         if self.harness.changed:
-            self._record_harness()
+            self._record()
         if code is not None and self.controller.harness_exit is None:
             self.controller.harness_exited(code, self.harness.clean)
             # 记下没收干净的进程：本应用之后被强杀时，下次启动的恢复按记录核实。
-            self._record_harness()
+            self._record()
             self.dirty = True
         return code
 
@@ -133,10 +230,11 @@ class App:
     def _report(title: str, detail: str) -> None:
         print(f"NomaCook：{title}。{detail}", file=sys.stderr, flush=True)
 
-    def _record_harness(self, **values) -> None:  # noqa: ANN003
-        """把 Harness 和跟踪到的进程写进运行记录，下次启动时用来核实归属。"""
-        self.harness.changed = False
-        self.owner.update(**values, **self.harness.record())
+    def _record(self, **values) -> None:  # noqa: ANN003
+        """把 Harness、摄像头进程和跟踪到的进程写进运行记录，下次启动时用来核实归属。"""
+        self.harness.changed = self.camera.changed = False
+        (harness, helpers), (camera, more) = self.harness.record(), self.camera.record()
+        self.owner.update(**values, harness=harness, camera=camera, procs=helpers + more)
 
     def _apply(self, lines: list[str]) -> None:
         from .logs import parse_line
@@ -165,6 +263,7 @@ class App:
         controller = self.controller
         self._apply(self.follower.lines())
         self._check_harness()
+        self._check_camera()
         while not self.link.results.empty():
             op, result = self.link.results.get_nowait()
             controller.touch_result(op, result, now)
@@ -172,6 +271,11 @@ class App:
         status, fetched, failed = self.link.snapshot()
         if status is not controller.status or failed != controller.bridge_failed_since:
             controller.update_status(status, fetched, failed)
+            self.dirty = True
+        self._run_voice(now)
+        self.link.ready = self._ready()
+        if self.speaker.failed():
+            controller.say("没放出声音，喇叭可能被占着，等一会儿再试", now)
             self.dirty = True
         x, y, down = self.device.read_touch()
         tap = down and not self.pressed
@@ -187,6 +291,12 @@ class App:
             self._draw(now)
         if not self.dirty and controller.auto_restart_due(now) and not self._should_exit():
             self._restart(auto=True)  # 「正在自动重启」已经上屏
+
+    def _ready(self) -> bool:
+        """现在在手机上点开始，能不能看、能不能说。"""
+        controller = self.controller
+        blocked = controller.notice is not None or controller.harness_exit is not None
+        return self.camera.alive and not self.camera_down and not blocked
 
     def _show_picture(self) -> None:
         """推取景画面。画面有没有真的上屏变了就重画界面：没有画面时要明说。"""
@@ -245,42 +355,45 @@ class App:
             self.link.touch(action[1], action[2], action[3])
         elif action[0] == "restart":
             self._restart()
+        elif action[0] == "level":
+            self._set_level(action[1], now)
+
+    def _set_level(self, name: str, now: float) -> None:
+        """马上存下来；音量再放一声听听。"""
+        if self.settings.levels != self.controller.levels:
+            self.settings.levels = dict(self.controller.levels)
+            if not self._save_settings():
+                self.controller.say("没存下来，这次有效，下次打开还是原来的", now)
+        if name != "volume":
+            return
+        if self.controller.voice_on:
+            self.controller.say("语音正在关，等几秒再试听", now)
+        elif not self.speaker.play(self.settings.levels["volume"]):
+            self.controller.say("放不出声音，请重启板子再试", now)
 
     def _restart(self, auto: bool = False) -> None:
-        """重启前和第一次打开一样重新检查：别的 Harness、绑定、配置，以及 busy 仍是自己的。
-
-        auto：Harness 意外退出后的那一次自动重启，检查和手动的完全一样，只是分开计数。
-        """
+        """auto：Harness 意外退出后的那一次自动重启，检查和手动的完全一样，只是分开计数。"""
         if not self.harness.stop():
-            self._record_harness()
+            self._record()
             self.controller.harness_exited(self.controller.harness_exit or 0, False)
             self.dirty = True
             return
-        try:
-            preflight(self.paths)
-            if not self.busy.owned():
-                raise Notice(*BUSY_NOTICE)
-        except Notice as notice:
-            # 不启动，显示原因后退出；别人的进程和标记不动。
-            self.controller.notice = (notice.title, notice.detail)
-            self.notice_until = self.clock() + NOTICE_SECONDS
-            self.dirty = True
-            return
-        self.controller.harness_restarted(auto)
-        self._launch_harness()
+        self._start_voice()
+        if self.controller.notice is None and not self.exit_requested:
+            self.controller.harness_restarted(auto)
 
     def run(self) -> None:
         try:
             try:
                 # 整段启动在运行锁内：两个实例不会交错。锁一直持有到退出。
                 self.lock = hold_lock(self.paths.lock)
-                # 上次被强杀的 feeder 留下的取景画面（只放内存，文件名是自己的）：先删，
+                # 上次被强杀的摄像头进程留下的取景画面（只放内存，文件名是自己的）：先删，
                 # 恢复核实不了、提示「请重启」时也不留在内存里。
                 preview.remove(self.paths.preview)
                 recover(self.paths, self.harness.term_wait, self.harness.GONE_WAIT)
                 preflight(self.paths)
                 self._claim()
-                # 启动 Harness 之前先脱离首页服务，否则 Harness 杀首页时 systemd 会把本应用一起清掉。
+                # 启动摄像头和 Harness 之前先脱离首页服务，否则 Harness 杀首页时 systemd 会把本应用一起清掉。
                 self.home.leave_launcher()
             except Notice as notice:
                 if notice.occupied:
@@ -289,9 +402,8 @@ class App:
                 else:
                     self._notice(notice)
                 return
-            self._launch_harness()
-            if not self.exit_requested:  # 屏幕打不开或已收到退出信号：直接收尾
-                self.link.start()
+            self.link.start()  # 等摄像头的时候就开始读：打开时已经在做菜，语音马上能启动
+            self._open_camera()
             while not self._should_exit() and not self.controller.stop:
                 self.frame()
                 if self.notice_until is not None and self.clock() >= self.notice_until:
@@ -314,8 +426,8 @@ class App:
     def _shutdown(self) -> None:
         """收尾。每一项各自执行，前一项出错不影响后面。
 
-        正常退出先推一帧纯黑并关屏幕和触摸，再停 Harness、删这次的日志（这时仍持有 busy，别的实例起不来）；
-        Harness 和它留下的进程都收干净了，才核对归属并归还 busy、删运行记录。
+        正常退出先推一帧纯黑并关屏幕和触摸，再停 Harness 和摄像头进程、删这次的日志（这时仍持有 busy，别的实例起不来）；
+        它们和留下的进程都收干净了，才核对归属并归还 busy、删运行记录。
         没收干净（或停的时候出错）就留着 busy 和记录，屏幕上已经如实提示，下次启动的恢复接手。
         """
         errors: list[Exception] = []
@@ -339,21 +451,25 @@ class App:
             # 没收干净时提示留在界面层上，底层先推黑：关界面层时不露出最后一帧画面。
             attempt(lambda: self.device.show_base(None, BLACK))
         attempt(self.link.stop)
-        clean = [False]
-        attempt(lambda: clean.__setitem__(0, self.harness.stop()))
+        attempt(self.speaker.stop)
+        clean: list[bool] = []
+        for child in (self.harness, self.camera):
+            attempt(lambda child=child: clean.append(child.stop()))
         attempt(self.device.close)
         if self.harness_started:
             attempt(lambda: remove_log(self.paths.log, self.harness.log_inode))
-            # feeder 被 Harness 强杀时来不及删自己的取景画面，这里补删。
+        if self.camera.args:
+            # 摄像头进程被强杀时来不及删自己的取景画面和 socket，这里补删。
             attempt(lambda: preview.remove(self.paths.preview))
+            attempt(lambda: preview.remove(self.paths.camera_door))
         released = [False]
-        if clean[0]:
+        if clean == [True, True]:
             attempt(lambda: released.__setitem__(0, self.busy.release()))
         if released[0]:
             attempt(self.owner.remove)
         else:
             # 没收干净或 busy 没删掉：留着记录（只有本实例写过才会更新），下次启动按它核实。
-            attempt(self._record_harness)
+            attempt(self._record)
         if self.lock is not None:
             attempt(lambda: os.close(self.lock))
             self.lock = None

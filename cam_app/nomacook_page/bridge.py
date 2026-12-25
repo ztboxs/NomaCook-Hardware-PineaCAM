@@ -51,6 +51,8 @@ class BridgeLink:
         self._stop = threading.Event()
         # (页面给这次点按的编号, 结果)
         self.results: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue()
+        # 摄像头在工作、语音能启动：Bridge 据此上报，手机上才能点开始。由主循环更新。
+        self.ready = False
         self._thread = threading.Thread(target=self._run, name="bridge-status", daemon=True)
 
     def start(self) -> None:
@@ -71,7 +73,7 @@ class BridgeLink:
 
     def poll(self) -> None:
         try:
-            status = _get(self.base + "/status", TIMEOUT)
+            status = _get(f"{self.base}/status?page={'ready' if self.ready else 'waiting'}", TIMEOUT)
         except Exception:
             with self._lock:
                 if self._failed_since is None:
