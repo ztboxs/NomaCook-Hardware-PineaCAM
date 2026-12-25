@@ -100,7 +100,11 @@ class Reader:
         self.path = path
         self.frame: Frame | None = None
         self._key: tuple[int, int, int] | None = None
-        self._fresh = 0.0
+        self._fresh = float("-inf")
+
+    def recent(self, now: float, seconds: float) -> bool:
+        """最近这么多秒内有没有真的来过新画面。"""
+        return now - self._fresh < seconds
 
     def poll(self, now: float) -> bool:
         try:

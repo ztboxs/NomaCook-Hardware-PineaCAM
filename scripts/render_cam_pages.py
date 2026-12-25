@@ -46,6 +46,7 @@ SESSION = {
 }
 STATUS = {
     "ok": True,
+    "version": "0.5.0",
     "backend_reachable": True,
     "refresh_age_seconds": 0.4,
     "active": True,
@@ -88,6 +89,7 @@ def controller(value: dict | None, log: list[str] = READY, **extra: object) -> C
         event = parse_line(line)
         if event is not None:
             c.voice.apply(event, NOW - 0.5 - (stamps[-1] - stamp))
+    c.fresh = True  # 这次打开后已经成功读到过
     c.update_status(value, NOW, None)
     c.picture = True
     for key, item in extra.items():

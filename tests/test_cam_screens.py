@@ -42,6 +42,7 @@ STEP = {
 }
 STATUS = {
     "ok": True,
+    "version": "0.5.0",
     "backend_reachable": True,
     "refresh_age_seconds": 0.5,
     "active": True,
@@ -75,6 +76,7 @@ def ready(c: Controller) -> Controller:
 def make(value: dict | None = None, **extra: object) -> Controller:
     c = ready(Controller(NOW - 60))
     c.picture = True
+    c.fresh = True  # 这次打开后已经成功读到过
     c.update_status(copy.deepcopy(STATUS) if value is None else value, NOW, None)
     for key, item in extra.items():
         setattr(c, key, item)
@@ -117,6 +119,17 @@ class ScreenChoiceTest(unittest.TestCase):
                 c = make()  # 做完屏：这次打开见过它在做
                 c.update_status(value, NOW, None)
                 self.assertEqual(render(c)[0], screen)
+
+    def test_old_bridge_is_said_plainly(self) -> None:
+        for version in ("0.4.0", None, "x"):
+            with self.subTest(version=version):
+                c = make({**STATUS, "version": version})
+                screen, canvas, _ = render(c)
+                self.assertEqual(screen, "notice")
+                self.assertIn("Bridge", canvas.all_text())
+                self.assertIn("0.5.0", canvas.all_text())
+        for version in ("0.5.0", "0.5.1", "0.10.0", "1.0.0"):
+            self.assertEqual(render(make({**STATUS, "version": version}))[0], "main")
 
     def test_ended_page_needs_this_open_to_have_seen_that_cooking(self) -> None:
         none = {**STATUS, "active": False, "session": None}

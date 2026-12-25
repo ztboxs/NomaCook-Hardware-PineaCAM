@@ -5,6 +5,7 @@
 - 语音（Harness）只在做菜进行中或暂停时运行，见 cooking、may_stop；没在运行不算出错；
 - Harness 意外退出 → 自动重启一次；再退出 → 提示屏，用户可以手动重启一次；再退出 → 只能退出；
 - 连不上本机 Bridge 超过 3 秒、Bridge 连不上 Backend、或语音连接断开后在重连 → 断网屏；
+- 运行中的 Bridge 版本太旧 → 提示屏，要求重装；
 - 做完或被结束，而且这次打开期间见过这一单在做 → 做完屏（30 分钟）；没见过（退出再打开）→ 待机屏；
 - 没有会话 → 待机屏；会话还没在手机上开始 → 摆放确认屏。这两屏能打开设置，开始做菜就自动关上；
 - 断网、或语音停了等重启时，最近一次读到的当前步骤计时在本机倒数到零 → 也是时间到屏，写明断网或
@@ -23,7 +24,6 @@ import math
 from typing import Any
 
 from . import settings
-
 from .logs import Voice
 from .screens import AMBER, CORAL, FOLDABLE, GREEN, LABELS, MUTED, OFFLINE_TEXT, SAGE, Button, Line, Page
 
@@ -52,6 +52,8 @@ LAST_WORDS = 8.0
 VOICE_ENDED = 6.0
 # 「说完了」是估算的，多留一点。
 LAST_TAIL = 0.5
+# /status 要有 ref 和拉取编号，页面报就绪也要它转告手机。
+BRIDGE_NEEDED = (0, 5, 0)
 _UNSET = object()
 
 
@@ -100,7 +102,11 @@ class Controller:
         self._alert: tuple[object, float] | None = None
         self._cut = False  # 断网时弹过「时间到」，还没恢复
         self._cooked: object = _UNSET  # 这次打开期间见过在做的那一单（/status 的 ref）
+        # 这次打开之后，Bridge 成功读到过 Backend 没有。之前的状态可能早就过时了，不能凭它启动语音。
+        self.fresh = False
+        self._before: int | None = None  # 到这个编号为止的拉取都在打开之前就开始了
         self.voice_on = False  # 语音程序在不在运行，由主循环告诉
+        self._voice_ref: object = None  # 现在的对话是哪一单的
         self._over: float | None = None  # 语音还在运行时，什么时候发现做菜结束了
         self.settings = False
         self.levels = {name: settings.DEFAULTS[name] for name in settings.FIELDS}  # 音量、麦克风
@@ -113,8 +119,10 @@ class Controller:
         # 没有会话时看 Bridge 成功读过没有：读过就是会话已经结束；还没读过（刚重启）就先留着旧的。
         if session is not None or (status or {}).get("refresh_age_seconds") is not None:
             self._known, self._known_at = session, fetched_at
+        self._check_fresh(status or {})
         if self.cooking():
-            self._cooked = self._known.get("ref")
+            if self.fresh:
+                self._cooked = self._known.get("ref")
         elif self._state() == "not_started":
             self._cooked = _UNSET  # 新的一单，还没见它开始
         self._keep_due(session, fetched_at)
@@ -124,6 +132,16 @@ class Controller:
             if self._step_key is not _UNSET:
                 self.step_since = fetched_at
             self._step_key = key
+
+    def _check_fresh(self, status: dict[str, Any]) -> None:
+        started, ok = status.get("refresh_started"), status.get("refresh_ok")
+        if self.fresh or not isinstance(started, int) or not isinstance(ok, int):
+            return
+        if self._before is None:
+            self._before = started
+        elif started < self._before:
+            self._before = 0  # Bridge 在这之后重启过，它的每次拉取都在打开之后
+        self.fresh = ok > self._before
 
     def _keep_due(self, session: dict[str, Any] | None, fetched_at: float) -> None:
         """Bridge 给的剩余秒数是向上取整的，每次读到推出来的到点时刻最多晚 1 秒，忽早忽晚。同一个计时
@@ -146,6 +164,22 @@ class Controller:
         """做菜进行中或暂停。按最近一次有效的状态：Backend 或 Bridge 暂时读不到不算结束。"""
         return self._state() in {"in_progress", "paused"}
 
+    def voice_wanted(self) -> bool:
+        """该启动语音了：这次打开后确实读到这一单在做。启动以后断网不停，见 cooking。"""
+        return self.fresh and self.cooking() and not self._bridge_too_old()
+
+    def switched(self) -> bool:
+        """已经在做另一单了，中间那次结束没看到。"""
+        return self.voice_on and self.cooking() and self._known.get("ref") != self._voice_ref
+
+    def _bridge_too_old(self) -> bool:
+        if self.status is None:
+            return False
+        try:
+            return tuple(int(part) for part in str(self.status.get("version")).split(".")[:3]) < BRIDGE_NEEDED
+        except ValueError:
+            return True
+
     def may_stop(self, now: float) -> bool:
         """做菜结束了，语音还在运行：最后一句说完没有，最多等 LAST_WORDS。"""
         if self._over is None:
@@ -164,6 +198,7 @@ class Controller:
 
     def voice_started(self) -> None:
         self.voice, self.voice_on, self._over = Voice(), True, None
+        self._voice_ref = (self._known or {}).get("ref")
 
     def voice_stopped(self) -> None:
         """我们主动停的，已经收干净：不算意外退出，不动自动、手动重启的次数。"""
@@ -307,6 +342,10 @@ class Controller:
             if self._time_up(now):
                 return self._blocked_timeup(heading, detail, buttons)
             return Page("notice", heading=heading, detail=detail, buttons=buttons, pending=self.pending)
+        if self._bridge_too_old():
+            need = ".".join(map(str, BRIDGE_NEEDED))
+            detail = f"需要 {need} 以上，现在运行的是 {self.status.get('version')}。请退出 NomaCook，按说明重新安装 Bridge。"
+            return Page("notice", heading="Bridge 版本太旧", detail=detail)
         session = self._session()
         base = self._base(session)
         toast = self._toast(now)

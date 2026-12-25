@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import threading
 import time
 import uuid
@@ -116,8 +115,8 @@ class StatusMonitor:
         self._ended: dict[str, Any] | None = None
         self._reachable: bool | None = None
         self._last_ok: float | None = None
-        # 给页面认「是不是同一单」用：会话 ID 按这个随机密钥算摘要，不把会话 ID 给出去。
-        self._key = os.urandom(16)
+        # 拉取编号，开始拉的时候给：最近开始的、最近成功的。页面据此认「打开之后」成功读到过没有。
+        self._started = self._ok = 0
         # 页面最近一次来读的时刻（单调时钟），和它报告的「摄像头和语音能用」。
         self._page_at = float("-inf")
         self._page_ready = False
@@ -173,6 +172,9 @@ class StatusMonitor:
     def refresh(self) -> None:
         deadline = time.monotonic() + self.client.config.timeout_seconds
         seq = self.client.next_read()
+        with self._lock:
+            self._started += 1
+            number = self._started
         try:
             found = self.client.read_session(deadline)
             ended = state = None
@@ -194,7 +196,7 @@ class StatusMonitor:
         with self._lock:
             if self._reachable is not True:
                 LOG.info("status backend reachable")
-            self._reachable, self._last_ok = True, now
+            self._reachable, self._last_ok, self._ok = True, now, number
             if found is None:
                 self._view = None
                 if ended is not None:
@@ -249,8 +251,11 @@ class StatusMonitor:
 
     # 输出
 
-    def _ref_of(self, view: View) -> str:
-        return hashlib.blake2b(view.state.session_id.encode(), key=self._key, digest_size=8).hexdigest()
+    @staticmethod
+    def _ref_of(view: View) -> str:
+        """给页面认「是不是同一单」。Bridge 重启后同一单还是同一个值，否则页面会误当换单、断掉对话。
+        会话 ID 是随机 UUID，从截短的摘要推不回去。"""
+        return hashlib.blake2b(view.state.session_id.encode(), digest_size=8, person=b"nomacook-cam").hexdigest()
 
     def _summary(self, view: View) -> dict[str, Any]:
         snapshot = view.snapshot
@@ -294,6 +299,7 @@ class StatusMonitor:
         with self._lock:
             view, ended = self._view, self._ended
             reachable, last_ok = self._reachable, self._last_ok
+            started, ok = self._started, self._ok
         if ended is not None and now - ended["ended_at"] > ENDED_SECONDS:
             ended = None
         return {
@@ -303,6 +309,8 @@ class StatusMonitor:
             "backend_reachable": reachable,
             "last_refresh_at": _iso(last_ok) if last_ok is not None else None,
             "refresh_age_seconds": round(now - last_ok, 1) if last_ok is not None else None,
+            "refresh_started": started,
+            "refresh_ok": ok,
             "poll_seconds": self.interval(),
             "active": view is not None and view.state.status not in {"completed", "forced_stopped"},
             "session": self._session(view, now) if view is not None else None,

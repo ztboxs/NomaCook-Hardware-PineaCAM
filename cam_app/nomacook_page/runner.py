@@ -27,6 +27,8 @@ from .speaker import Speaker
 FRAME = 0.5  # 至少每 0.5 秒看一次界面内容变没变，变了才重画；倒计时和闪烁另按 next_change 准时看
 TICK = 0.03
 CAMERA_WAIT = 12.0
+# 这么久没有新画面，就不再报「能开始」。
+CAMERA_FRESH = 3.0
 NOTICE_SECONDS = 60.0
 BLACK = (0, 0, 0)
 
@@ -169,6 +171,7 @@ class App:
             self.settings.apply()
         except (OSError, ValueError) as exc:
             self._report("音量和麦克风没有写进语音配置", type(exc).__name__)
+            self.controller.say("设置没写进去，这次还是原来的音量", self.clock())
         self.follower = LogFollower(self.paths.log)
         self.harness_started = True
         self.controller.voice_started()
@@ -180,7 +183,7 @@ class App:
         """做菜进行中或暂停时运行语音，结束后停掉。停的时候不等，画屏和触摸照常。"""
         controller = self.controller
         if not controller.voice_on:
-            if controller.cooking() and controller.notice is None:
+            if controller.voice_wanted() and controller.notice is None:
                 self._start_voice()
             return
         if not controller.harness_clean:
@@ -188,10 +191,10 @@ class App:
         if self.harness.stopping:
             if not self.harness.settled():
                 return
-        elif controller.cooking() and not controller.ending():
+        elif controller.cooking() and not controller.ending() and not controller.switched():
             return
         elif controller.harness_exit is None:
-            if controller.may_stop(now):
+            if controller.switched() or controller.may_stop(now):  # 换了一单：旧对话马上收掉，不等它说完
                 self.harness.ask()
             return
         # 让它停的已经停了（或该强制了），或者它在做菜结束后自己退出了。
@@ -296,7 +299,8 @@ class App:
         """现在在手机上点开始，能不能看、能不能说。"""
         controller = self.controller
         blocked = controller.notice is not None or controller.harness_exit is not None
-        return self.camera.alive and not self.camera_down and not blocked
+        filming = self.camera.alive and not self.camera_down and self.preview.recent(self.clock(), CAMERA_FRESH)
+        return filming and not blocked
 
     def _show_picture(self) -> None:
         """推取景画面。画面有没有真的上屏变了就重画界面：没有画面时要明说。"""

@@ -15,6 +15,7 @@ from .camera_host import WANT
 from .feeder import DOOR, DOOR_ENV
 from .feeder import STDERR_ENV as FEEDER_STDERR_ENV
 from .logs import reset_log
+from .settings import read_json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LAUNCHER = os.path.join(HERE, "launch.py")
@@ -200,6 +201,8 @@ def preflight(paths: Paths) -> None:
         raise Notice("请先在 O5 Harness 里扫码绑定", "绑定以后再打开 NomaCook。")
     if not os.access(paths.binary, os.X_OK):
         raise Notice("没有找到 O5 Harness", "请确认系统已经升级到带 O5 Harness 的版本。")
+    if os.path.islink(paths.config):
+        raise Notice("NomaCook 语音配置不能是链接", "请删掉这个链接，再运行 make_harness_config.py。")
     if not os.path.isfile(paths.config):
         raise Notice("还没有 NomaCook 语音配置", "请按说明运行 make_harness_config.py。")
     if not _uses_our_feeder(paths.config):
@@ -208,11 +211,9 @@ def preflight(paths: Paths) -> None:
 
 
 def _uses_our_feeder(config: str) -> bool:
-    try:
-        with open(config, encoding="utf-8") as file:
-            return json.load(file)["device"]["cameraFeederPath"].endswith("/nomacook_page/feeder.py")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False
+    device = read_json(config).get("device")
+    path = device.get("cameraFeederPath") if isinstance(device, dict) else None
+    return isinstance(path, str) and path.endswith("/nomacook_page/feeder.py")
 
 
 class Busy:
@@ -558,11 +559,7 @@ def camera_args(config: str) -> list[str]:
 
     预装 1.1.13 的写法没有源码可查：猜错时摄像头进程会报告真正的参数，页面重开一次并记住。
     """
-    try:
-        with open(config, encoding="utf-8") as file:
-            video = json.load(file).get("video")
-    except (OSError, ValueError, AttributeError):
-        video = None
+    video = read_json(config).get("video")
     video = video if isinstance(video, dict) else {}
 
     def number(name: str, default: int) -> str:

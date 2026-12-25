@@ -21,7 +21,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 from nomacook_page import settings, speaker  # noqa: E402
 from nomacook_page.controller import LAST_WORDS, Controller  # noqa: E402
-from nomacook_page.harness import CAMERA_HOST, Camera, Harness, Notice, camera_args  # noqa: E402
+from nomacook_page import runner as runner_module  # noqa: E402
+from nomacook_page.harness import CAMERA_HOST, Camera, Harness, Notice, camera_args, preflight  # noqa: E402
 from nomacook_page.home import Home  # noqa: E402
 from nomacook_page.logs import Event  # noqa: E402
 from nomacook_page.owner import recover  # noqa: E402
@@ -200,6 +201,20 @@ class VoiceLifetimeTest(VoiceCase):
                 self.assertEqual(len(self.cameras()), 1)
                 self.assertEqual(self.device.trace.count("open"), 1)
 
+    def test_other_cooking_without_seeing_the_end_gets_a_fresh_voice(self) -> None:
+        # 两次读取之间手机结束了这一单又开始了下一单：旧对话不能带进新的一单。
+        self.play(cooking(), self.talking, self.turns(5), self.show(cooking("two")), lambda: self.starts() == 2, self.talking,
+                  self.turns(20), self.check(lambda: self.assertFalse(self.app.controller.auto_restart_used)))
+        self.assertEqual(self.starts(), 2)
+        self.assertEqual(self.device.trace.count("open"), 1)
+
+    def test_old_state_kept_by_the_bridge_starts_nothing(self) -> None:
+        # 打开前 Bridge 就读不到 Backend 了，手里还是上一单「进行中」：不启动语音；恢复后发现它早结束了，直接待机。
+        old = {**cooking(), "backend_reachable": False, "refresh_age_seconds": 60}
+        self.play(old, self.turns(40), self.check(lambda: self.assertEqual(self.starts(), 0)),
+                  self.show(ended()), self.turns(20), self.check(lambda: self.assertEqual(self.screen(), "idle")))
+        self.assertEqual(self.starts(), 0)
+
     def test_own_stop_does_not_use_up_the_automatic_restart(self) -> None:
         def crash() -> bool:
             self.app.harness.process.kill()
@@ -262,6 +277,7 @@ class LastWordsTest(unittest.TestCase):
 
     def over(self) -> Controller:
         c = Controller(0.0)
+        c.fresh = True
         c.voice_started()
         c.voice.apply(Event("link", "ready"), 90.0)
         c.update_status(cooking(), 95.0, None)
@@ -342,6 +358,33 @@ class CameraTest(VoiceCase):
                   lambda: self.app.controller.picture)
         self.assertEqual(len(self.cameras()), 2)
         self.assertIn("摄像头停了", self.err.getvalue())
+
+    def test_silent_camera_is_never_ready(self) -> None:
+        (Path(self.paths.app_dir) / "camera_mode").write_text("silent")
+
+        def look() -> None:
+            self.assertTrue(self.app.camera.alive)
+            self.assertFalse(self.link.ready)
+            self.assertIn("已联网", self.device.canvases[-1].all_text())  # 待机的小签不受影响
+
+        with mock.patch.object(runner_module, "CAMERA_WAIT", 0.2):
+            self.play(IDLE, self.turns(30), self.check(look))
+
+    def test_ready_ends_when_frames_stop(self) -> None:
+        def freeze() -> bool:
+            self.assertTrue(self.link.ready)
+            for pid in self.official():
+                os.kill(pid, signal.SIGSTOP)
+            return True
+
+        with mock.patch.object(runner_module, "CAMERA_FRESH", 0.5, create=True):
+            self.play(IDLE, lambda: self.app.controller.picture, freeze, lambda: not self.link.ready)
+            self.assertFalse(self.link.ready)
+
+    def official(self) -> list[int]:
+        """摄像头进程启动的官方 feeder。"""
+        listed = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=True).stdout
+        return [int(pid) for pid, parent in map(str.split, listed.splitlines()) if int(parent) == self.app.camera.process.pid]
 
     def test_arguments_guessed_from_the_config(self) -> None:
         path = Path(self.paths.config)
@@ -470,6 +513,16 @@ class SettingsFileTest(Case):
             self.load().apply()
         self.assertEqual(home.read_text(), '{"audio": {"outputVolume": 100}}')
 
+    def test_linked_config_is_never_read(self) -> None:
+        # 专用配置是个链接（指向首页 O5 的配置）：哪个入口都不读，开不了。
+        home = Path(self.paths.config).parent / "o5_config.json"
+        Path(self.paths.config).rename(home)
+        os.symlink(home, self.paths.config)
+        self.assertEqual(camera_args(self.paths.config), ["512", "384", "--fps", "15"])  # 默认值，不是文件里的
+        with self.assertRaises(Notice) as caught:
+            preflight(self.paths)
+        self.assertIn("链接", caught.exception.title + caught.exception.detail)
+
     def test_microphone_can_be_taken_out_whole(self) -> None:
         with mock.patch.object(settings, "FIELDS", {"volume": "outputVolume"}):
             Path(self.paths.config).write_text('{"audio": {"inputVolume": 85}}')
@@ -526,9 +579,18 @@ class SettingsPageTest(VoiceCase):
         self.play(IDLE, self.tap("settings"), self.tap("volume_test"), fail, said("没放出声音"), readonly,
                   self.tap("mic_up"), said("没存下来"))
 
+    def test_volume_that_did_not_reach_the_config_is_said(self) -> None:
+        def broken() -> bool:
+            os.mkdir(self.paths.config + ".new")  # 专用配置写不进去
+            return True
+
+        self.play(IDLE, self.tap("settings"), self.tap("volume_down"), broken, self.show(cooking()), lambda: self.starts() == 1,
+                  lambda: "这次还是原来的音量" in self.device.canvases[-1].all_text(), self.talking)
+
     def test_no_entrance_while_cooking(self) -> None:
         for status in (cooking(), cooking(state="paused"), ended()):
             c = Controller(0.0)
+            c.fresh = True
             c.update_status(cooking(), 0.0, None)
             c.update_status(status, 0.0, None)
             c.settings = True

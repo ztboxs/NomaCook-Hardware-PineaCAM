@@ -175,12 +175,25 @@ class StatusContentTest(StatusCase):
                 self.assertEqual(status["ended"]["stage_count"], 3)
 
     def test_ref_ties_ended_to_the_session_it_was(self) -> None:
-        # 页面靠它认是不是同一单；是随机编号，不是会话 ID。
+        # 页面靠它认是不是同一单；是摘要，不是会话 ID。
         first = self.status()["session"]["ref"]
         self.assertEqual(self.status()["session"]["ref"], first)
         self.assertNotIn(self.backend.session.id, first)
+        restarted = self.make_service().monitor  # Bridge 重启：还是同一单，代号不变
+        restarted.refresh()
+        self.assertEqual(restarted.status()["session"]["ref"], first)
         self.backend.session._finish({})
         self.assertEqual(self.status()["ended"]["ref"], first)
+
+    def test_refresh_numbers_tell_when_a_read_began(self) -> None:
+        # 页面靠它认「打开之后」成功读到过没有：编号在开始拉的时候给，失败的不算。
+        self.assertEqual([self.monitor.status()[k] for k in ("refresh_started", "refresh_ok")], [0, 0])
+        self.status()
+        self.backend.snapshot_status = 503
+        status = self.status()
+        self.assertEqual([status[k] for k in ("refresh_started", "refresh_ok")], [2, 1])
+        self.backend.snapshot_status = 200
+        self.assertEqual(self.status()["refresh_ok"], 3)
 
     def test_ended_without_final_snapshot_says_ended(self) -> None:
         self.status()

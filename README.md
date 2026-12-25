@@ -218,7 +218,7 @@ systemctl enable --now nomacook-cam-bridge
 
 Bridge 启动后立即上报一次，之后每 15 秒一次，页面的就绪状态变化后约 1 秒内补报一次。日志只在状态变化时记录，不含设备 ID 和令牌。断网时日志出现 `presence failed`，恢复后自动继续。停止或断网约 45 秒后，Backend 判定设备离线。
 
-`camera_ready`、`mic_ready` 的意思：手机上要两个都为 true 才能点「开始」，而语音（Harness）要点了开始才启动，所以 NomaCook 页面开着时按页面说的报——摄像头进程在运行、没有提示屏、语音没有出错，就是现在点开始能用。页面 5 秒没来读 `/status` 就当它没开，照旧用 `harness_check` 看 Harness 在不在运行。字段和取值没变。
+`camera_ready`、`mic_ready` 的意思：手机上要两个都为 true 才能点「开始」，而语音（Harness）要点了开始才启动，所以 NomaCook 页面开着时按页面说的报——最近 3 秒内摄像头真的出过画面、没有提示屏、语音没有出错，就是现在点开始能用。就绪由页面主循环每帧续期，主循环卡住 3 秒就不再报。页面 5 秒没来读 `/status` 就当它没开，照旧用 `harness_check` 看 Harness 在不在运行。字段和取值没变。
 
 ## Backend 调用
 
@@ -250,6 +250,7 @@ Bridge 后台定时向 Backend 拉取上下文，用的是 `get_cooking_context`
 |---|---|
 | `backend_reachable` | 最近一次拉取是否成功。启动后还没拉过时为 `null`。网络失败不报错，只把它标成 `false`，其余字段保留上一次成功的内容 |
 | `last_refresh_at`、`refresh_age_seconds` | 最后一次成功拉取的时间（UTC）和距今秒数 |
+| `refresh_started`、`refresh_ok` | 最近一次开始的、最近一次成功的拉取编号，从 1 起，开始拉的时候给，Bridge 重启后重来。页面据此认「打开之后」成功读到过没有 |
 | `poll_seconds` | 当前拉取间隔，2 或 15 |
 | `active` | 是否有进行中的会话 |
 | `session` | 没有会话时为 `null`，否则见下表 |
@@ -259,7 +260,7 @@ Bridge 后台定时向 Backend 拉取上下文，用的是 `get_cooking_context`
 
 | 字段 | 说明 |
 |---|---|
-| `ref` | 这一单的代号，用来认出 `ended` 是不是同一单。由会话 ID 加 Bridge 本次启动的随机密钥算出，还原不出会话 ID；Bridge 重启后会变 |
+| `ref` | 这一单的代号，用来认出 `ended` 是不是同一单。会话 ID（随机 UUID）截短的摘要，推不回会话 ID；Bridge 重启后同一单不变 |
 | `state` | `not_started`（Backend `bound_not_ready`、`calibrating`、`ready`）、`in_progress`（`cooking` 和各种 `waiting_*`）、`paused`、`completed`、`stopped`（`forced_stopped`） |
 | `backend_status` | Backend 原始状态 |
 | `dish_name`、`dish_id` | Backend 快照只有菜谱编号，没有菜名，所以 `dish_name` 目前总是 `null` |
@@ -293,15 +294,15 @@ cd /maixapp/modelbest/current/apps/map_omni_cam2
 
 应用做的事：
 
-1. 打开时检查：已有 `o5-harness-rs` 在运行时提示「请先退出 O5 Harness」并退出，不结束它；`/root/.config/modelbest/binding.json` 不存在时提示「请先在 O5 Harness 里扫码绑定」（只检查是否存在，不读内容）；没有 `/root/nomacook_o5_config.json` 时提示先生成配置。因别的应用占着设备而不启动时（已有 Harness 在运行、busy 是别人的、已有 NomaCook 实例；运行锁文件出错时还没查过谁占着设备，也算）**不开屏**：屏幕可能正被它用着，开屏会和它抢显示。这时只往 stderr 写一行（`last_run.log` 能看到）后正常退出。屏幕或触摸打不开时同样写一行后照常收尾退出，不以未处理异常结束。
+1. 打开时检查：已有 `o5-harness-rs` 在运行时提示「请先退出 O5 Harness」并退出，不结束它；`/root/.config/modelbest/binding.json` 不存在时提示「请先在 O5 Harness 里扫码绑定」（只检查是否存在，不读内容）；没有 `/root/nomacook_o5_config.json` 时提示先生成配置；它是软链接时哪里都不读它，提示删掉链接重新生成，不启动。因别的应用占着设备而不启动时（已有 Harness 在运行、busy 是别人的、已有 NomaCook 实例；运行锁文件出错时还没查过谁占着设备，也算）**不开屏**：屏幕可能正被它用着，开屏会和它抢显示。这时只往 stderr 写一行（`last_run.log` 能看到）后正常退出。屏幕或触摸打不开时同样写一行后照常收尾退出，不以未处理异常结束。
 2. 拿运行锁 `/root/nomacook_cam.lock`（锁被占说明已有 NomaCook 在运行，提示后退出，什么都不动；锁文件本身出错提示「无法取得运行锁」），收拾上一次被强杀留下的东西（见下面的「启动恢复」），再写 `/root/nomacook_cam_owner.json`（运行记录），然后写 `/maixapp/modelbest/run/busy`（本进程号）。已有别的标记时提示「摄像头或麦克风被占用」并说明怎么做（回到首页退出正在用的应用，还不行就重启板子），不删除它。
 3. 从首页打开时先脱离首页服务（见下面的「首页」），再启动摄像头进程，等第一张画面（最多 12 秒）后打开屏幕和触摸：摄像头必须先于屏幕，Harness 的旧版源码记录过屏幕先占用时摄像头初始化失败。摄像头之后一直开着，直到退出。
-4. **语音只在做菜进行中或暂停时运行。** 手机上点了「开始」，页面最多约 3 秒发现，马上清空 `/tmp/nomacook_o5.log`（权限 600），在程序目录以子进程启动无界面 Harness（新会话，进程组号就是它的进程号），标准输出丢弃；摄像头和屏幕都不动，连上之前屏幕显示「语音启动中…」。打开时已经在做菜或暂停就立即启动。没有会话、还没点开始时不启动，所以这时说话 CAM 不会应答。
+4. **语音只在做菜进行中或暂停时运行。** 手机上点了「开始」，页面最多约 3 秒发现，马上清空 `/tmp/nomacook_o5.log`（权限 600），在程序目录以子进程启动无界面 Harness（新会话，进程组号就是它的进程号），标准输出丢弃；摄像头和屏幕都不动，连上之前屏幕显示「语音启动中…」。打开时已经在做菜或暂停就立即启动，但要等这次打开后 Bridge 至少成功读到一次 Backend（通常 1 秒内）：Bridge 手里的旧状态可能早就过时。没有会话、还没点开始时不启动，所以这时说话 CAM 不会应答。
    - 启动前和第一次打开一样重新检查，并把设置里的音量、麦克风写进 NomaCook 专用配置。
    - 做完或被结束后停掉：正在说的话说完再停，用语音结束的等它答完那一句，最多等 8 秒。停的时候屏幕照常画、照常响应。
    - 只有 Backend 确认会话结束才停。Backend、Bridge 暂时读不到，或 Bridge 刚重启还没读到，都按最近一次读到的算，不停。
    - 主动停不算意外退出：不出提示屏、不自动重启、不占用重启次数。停不干净和意外退出一样，如实提示，不再启动。
-   - 同一次打开里再做一单会重新启动，对话从头开始。
+   - 同一次打开里再做一单会重新启动，对话从头开始。两次读取之间直接换成了另一单（没看到中间结束）时，马上收掉旧对话再启动。
 5. 每 0.7 秒读一次 `/status`，跟随 Harness 日志，每 0.5 秒重画一次，有变化时立即重画；网络请求都在后台线程，触摸不会卡住。取景画面有新的一张就推到屏幕底层，界面层不跟着重画（见下面的「取景画面」）。
 
 **取景画面**：摄像头由页面启动的摄像头进程 `nomacook_page/camera_host.py` 打开，从打开 NomaCook 到退出一直开着，页面取景和 Harness 看画面都从它拿。没有让 Harness 和页面轮流开摄像头：官方手册写明没完全关闭就重新初始化会触发驱动错误、严重时整机重启，轮流开每做一单要开关几次，每次还得关屏。
@@ -342,8 +343,9 @@ NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首�
 |---|---|
 | 打开时检查不通过（屏幕归自己时） | 提示屏，只有「退出」，1 分钟后自动退出。别的应用占着设备时不开屏，只写 stderr |
 | Harness 意外退出 | 提示屏，自动重启一次；再退出时「重新启动语音」能手动用一次 |
+| 运行中的 Bridge 低于 0.5.0 | 提示屏「Bridge 版本太旧」，写明现在的版本，要求重装 |
 | 连不上本机 Bridge 超过 3 秒；Bridge 连不上 Backend 且上次成功已超过 5 秒；语音连上过之后又在重连 | 7 断网 |
-| 做完或被结束，而且这次打开期间见过这一单在进行或暂停 | 6 做完（做完 / 已结束两种），30 分钟。没见过的不显示：退出再打开直接是待机 |
+| 做完或被结束，而且这次打开后成功读到过这一单在进行或暂停 | 6 做完（做完 / 已结束两种），30 分钟。没见过的不显示：退出再打开直接是待机 |
 | 没有会话 | 5 待机。三个状态点：联网（Backend 可达）、扫码绑定、「开始后能对话」（灰点：现在语音没在运行；还没关完时是「语音正在关」）。右上有「设置」 |
 | 会话还没在手机上开始 | 1 摆放确认（取景器）。四角角标标出实际拍摄范围。「收起」左边有「设置」 |
 | 当前步骤的计时已到点（Backend 标了 `elapsed`，或本机倒数到零） | 4 时间到。断网、语音停了时也会到这一屏（优先于上面两行），写明原因，不能提交。显示 15 秒或点一下卡片就关掉，同一个计时不再弹，回到其他行对应的那一屏 |
@@ -390,7 +392,7 @@ NomaCook 被强杀（SIGKILL）时来不及拉起首页，也就没法再从首�
 - **麦克风**：没调过时 85（示例的值）。**预装 1.1.13 用不用这个字段还没证实**，上板确认没有作用就把 `nomacook_page/settings.py` 的 `MIC` 改成 `False`，这一项整个去掉，也不再写配置。
 - 最低是 10 不是 0：拍学机源码把 0 当成没填，会变回它自己的默认值，反而很大声。
 
-存在 `/root/nomacook_cam_settings.json`（权限 600，先写临时文件落盘再改名），文件没有或坏了用上面的默认值。每次启动 Harness 之前写进 NomaCook 专用配置的 `audio.outputVolume`、`audio.inputVolume`，其他字段不动，所以重启、重新运行 `make_harness_config.py` 都不会丢。不读也不写首页 O5 的 `/root/o5_config.json`，两边音量互不影响。文件里还记着 Harness 上次实际用的摄像头参数。
+存在 `/root/nomacook_cam_settings.json`（权限 600，先写临时文件落盘再改名），文件没有或坏了用上面的默认值。每次启动 Harness 之前写进 NomaCook 专用配置的 `audio.outputVolume`、`audio.inputVolume`，其他字段不动，所以重启、重新运行 `make_harness_config.py` 都不会丢。写不进去时语音照常启动，屏幕提示「这次还是原来的音量」。不读也不写首页 O5 的 `/root/o5_config.json`，两边音量互不影响。文件里还记着 Harness 上次实际用的摄像头参数。
 
 ### 安装
 
@@ -403,12 +405,20 @@ python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook
 ```
 
 - 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 11 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`，`device.cameraFeederPath` 设为装好的 `/maixapp/apps/nomacook/nomacook_page/feeder.py`（只影响 NomaCook 专用配置，首页 O5 照旧用官方 feeder）。没有这一项的旧配置打开时会提示重新生成、不启动：否则 Harness 会自己再开一次摄像头，和摄像头进程抢。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
+- NomaCook 正在运行时 `install`、`uninstall` 都拒绝，什么都不改：先退出 NomaCook。新旧两版的 feeder 在同一个路径，运行中换掉文件，摄像头会被打开两次，严重时整机重启。
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
-- **从 0.6.0 更新到 0.7.0，两样都要重装**：① Bridge（0.5.0）：更新代码后重新 `pip install`，`systemctl restart nomacook-cam-bridge`；② 页面：先 `uninstall` 再 `install`。只装新页面不更新 Bridge，手机上会一直点不了「开始」（旧 Bridge 要看到 Harness 在运行才报就绪）。配置在页面 0.5.0 之后生成过的不用重新生成。
+- **从 0.6.0 更新到 0.7.0，按这个顺序，两样都要装**：
+  1. 退出 NomaCook，更新 `/opt/nomacook-src` 的代码。
+  2. 装 Bridge：重新 `pip install`，`systemctl restart nomacook-cam-bridge`。
+  3. 确认**正在运行**的是新版：`curl -s http://127.0.0.1:8765/status`，`version` 必须是 `0.5.0`。不是就先别装页面。
+  4. 装页面：`install_cam_app.py uninstall`，再 `install`。
+  5. 打开 NomaCook，在手机上开一单，按下一条检查工具都加载了。
+
+  只装了新页面、Bridge 还是旧的，屏幕会提示「Bridge 版本太旧」。配置在页面 0.5.0 之后生成过的不用重新生成。
 - 不设开机自启。首页的 O5 Harness 和 NomaCook 不能同时开。
 
-- 装完打开一次 NomaCook，**必须确认启动日志里没有「跳过 tools.custom」**：`last_run.log` 里不能有「有工具没有加载」这一行（页面看到 Harness 日志里的「跳过 tools.custom」就会记下来，带原因，屏幕上不提示）。有就说明模型少了工具，先别用。生成配置时也会检查每个工具的 `timeoutSeconds` 是 1–120 的整数，超出就报错，不生成。
+- 装完要**实际开始一单**（语音这时才启动，只打开待机页查不出来），等 CAM 能对话后确认 `last_run.log` 里没有「有工具没有加载」这一行（页面看到 Harness 日志里的「跳过 tools.custom」就会记下来，带原因，屏幕上不提示）。有就说明模型少了工具，先别用。生成配置时也会检查每个工具的 `timeoutSeconds` 是 1–120 的整数，超出就报错，不生成。
 
 ### 排障
 

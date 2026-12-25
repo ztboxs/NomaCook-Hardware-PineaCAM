@@ -528,6 +528,8 @@ class FakeLink:
         self.results: queue.Queue = queue.Queue()
         self.touched: list[tuple[str, str]] = []
         self.started = self.stopped = False
+        self._numbers = {"refresh_started": 1, "refresh_ok": 0}
+        self._sent: tuple[dict | None, dict | None] = None, None
 
     def start(self) -> None:
         self.started = True
@@ -539,7 +541,15 @@ class FakeLink:
         pass
 
     def snapshot(self) -> tuple[dict | None, float, float | None]:
-        return self.status, time.monotonic(), None
+        """像 Bridge 一样带上拉取编号：第一次看到的是打开之前拉的，之后每次都拉成功（断网时不变）。"""
+        if self.status is None:
+            return None, time.monotonic(), None
+        first = self._sent[0] is None
+        if self._sent[0] is not self.status or self._numbers["refresh_ok"] == 0:
+            if not first and self.status.get("backend_reachable"):
+                self._numbers = {"refresh_started": 2, "refresh_ok": 2}
+            self._sent = self.status, {**self._numbers, **self.status}
+        return self._sent[1], time.monotonic(), None
 
     def touch(self, button: str, view_ref: str, op: int) -> None:
         self.touched.append((button, view_ref))
@@ -548,6 +558,7 @@ class FakeLink:
 
 SESSION = {
     "ok": True,
+    "version": "0.5.0",
     "backend_reachable": True,
     "refresh_age_seconds": 0.1,
     "active": True,

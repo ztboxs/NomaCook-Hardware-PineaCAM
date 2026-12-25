@@ -23,7 +23,8 @@ STEP = 10
 LOWEST, HIGHEST = 10, 100
 
 
-def _read(path: str) -> dict[str, Any]:
+def read_json(path: str) -> dict[str, Any]:
+    """读一个 JSON 对象；没有、坏了或者是链接，返回空的。NomaCook 专用配置只从这里读。"""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))  # 不跟随链接：不会读到首页 O5 的配置
         with os.fdopen(fd, encoding="utf-8") as file:
@@ -55,7 +56,7 @@ class Settings:
     def __init__(self, path: str, config: str) -> None:
         self.path = path
         self.config = config
-        saved = _read(path)
+        saved = read_json(path)
         self.levels = {}
         for name in FIELDS:
             value = saved.get(name)
@@ -69,7 +70,7 @@ class Settings:
 
     def apply(self) -> None:
         """写进 NomaCook 专用配置，启动 Harness 之前调用。配置读不了就不动它。"""
-        value = _read(self.config)
+        value = read_json(self.config)
         if not value:
             raise ValueError("config")
         audio = value.get("audio")
