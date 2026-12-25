@@ -405,7 +405,7 @@ python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook
 ```
 
 - 配置以程序目录的 `config.example.json` 为底，写入上面的 taskPrompt 和 11 个工具，打开 `foreground.autoStartSession`，`mode` 为 `omni`，`device.cameraFeederPath` 设为装好的 `/maixapp/apps/nomacook/nomacook_page/feeder.py`（只影响 NomaCook 专用配置，首页 O5 照旧用官方 feeder）。没有这一项的旧配置打开时会提示重新生成、不启动：否则 Harness 会自己再开一次摄像头，和摄像头进程抢。重新运行会覆盖这份 NomaCook 专用配置。底稿或输出是 `o5_config.json`（包括链接到它的文件）时拒绝，输出不能放在 OTA 管理的 `/maixapp/modelbest/` 下。
-- NomaCook 正在运行时 `install`、`uninstall` 都拒绝，什么都不改：先退出 NomaCook。新旧两版的 feeder 在同一个路径，运行中换掉文件，摄像头会被打开两次，严重时整机重启。
+- NomaCook 正在运行时 `install`、`uninstall` 都拒绝，什么都不改：先退出 NomaCook。新旧两版的 feeder 在同一个路径，运行中换掉文件，摄像头会被打开两次，严重时整机重启。旧版的安装脚本不会拒绝，所以页面每次启动 Harness 前还会核对自己的 `feeder.py` 和打开时是不是同一份，不是就不启动，提示「NomaCook 已经换了版本，请退出再打开」。
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
 - **从 0.6.0 更新到 0.7.0，按这个顺序，两样都要装**：

@@ -16,7 +16,7 @@ from typing import Any, Callable
 from . import preview
 from .bridge import BridgeLink
 from .controller import Controller
-from .harness import BUSY_NOTICE, Busy, Camera, Harness, Notice, Paths, camera_args, preflight
+from .harness import BUSY_NOTICE, FEEDER, Busy, Camera, Harness, Notice, Paths, camera_args, digest, preflight
 from .logs import LogFollower, remove_log
 from .home import Home
 from .owner import OwnerRecord, hold_lock, recover
@@ -59,6 +59,7 @@ class App:
         self.busy = Busy(self.paths.busy)
         self.owner = OwnerRecord(self.paths)
         self.controller = Controller(clock())
+        self.feeder = digest(FEEDER)  # 打开时的那一份，见 _start_voice
         self.settings = Settings(self.paths.settings, self.paths.config)
         self.controller.levels = dict(self.settings.levels)
         self.follower = LogFollower(self.paths.log)
@@ -156,6 +157,9 @@ class App:
             preflight(self.paths)
             if not self.busy.owned():
                 raise Notice(*BUSY_NOTICE)
+            if not self.feeder or digest(FEEDER) != self.feeder:
+                # 运行中页面文件被换掉了：旧版 feeder 会自己再开一次摄像头，严重时整机重启。
+                raise Notice("NomaCook 已经换了版本", "请退出再打开。")
         except Notice as notice:
             # 不启动，显示原因后退出；别人的进程和标记不动。
             self.controller.notice = (notice.title, notice.detail)

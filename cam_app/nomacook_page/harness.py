@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -20,6 +21,7 @@ from .settings import read_json
 HERE = os.path.dirname(os.path.abspath(__file__))
 LAUNCHER = os.path.join(HERE, "launch.py")
 CAMERA_HOST = os.path.join(HERE, "camera_host.py")
+FEEDER = os.path.join(HERE, "feeder.py")
 
 NAME = "o5-harness-rs"
 
@@ -208,6 +210,14 @@ def preflight(paths: Paths) -> None:
     if not _uses_our_feeder(paths.config):
         # 不拦的话 Harness 会自己再开一次摄像头，和摄像头进程抢，严重时整机重启。
         raise Notice("NomaCook 语音配置是旧的", "请按说明重新运行 make_harness_config.py。")
+
+
+def digest(path: str) -> str:
+    """文件内容的摘要；读不了是空的。"""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
 
 
 def _uses_our_feeder(config: str) -> bool:

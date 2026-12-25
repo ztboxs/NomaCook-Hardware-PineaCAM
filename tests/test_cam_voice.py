@@ -215,6 +215,18 @@ class VoiceLifetimeTest(VoiceCase):
                   self.show(ended()), self.turns(20), self.check(lambda: self.assertEqual(self.screen(), "idle")))
         self.assertEqual(self.starts(), 0)
 
+    def test_replaced_feeder_is_never_started(self) -> None:
+        # 运行中用旧版安装脚本（不看运行锁）换了页面文件：旧 feeder 会自己再开一次摄像头，不能让 Harness 用它。
+        own = Path(self.paths.app_dir).parent / "feeder.py"
+        said = "NomaCook 已经换了版本"
+        for name, swap in (("换成旧版", lambda: own.write_text("old")), ("只卸载了", own.unlink)):
+            with self.subTest(name), mock.patch.object(runner_module, "FEEDER", str(own), create=True):
+                own.write_text("new")
+                self.play(IDLE, self.turns(5), self.check(swap), self.show(cooking()),
+                          lambda: said in self.device.canvases[-1].all_text(), self.turns(20))
+                self.assertIn("请退出再打开", "".join(c.all_text() for c in self.device.canvases))
+                self.assertEqual(self.starts(), 0)
+
     def test_own_stop_does_not_use_up_the_automatic_restart(self) -> None:
         def crash() -> bool:
             self.app.harness.process.kill()
