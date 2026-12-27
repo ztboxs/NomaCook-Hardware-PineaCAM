@@ -91,6 +91,7 @@ class CameraProcessTest(unittest.TestCase):
         self.args = base / "args.jsonl"
         self.end = base / "end"
         self.preview = str(base / "nomacook_preview.rgb")
+        self.room = str(base / "record")
         self.door = str(base / "camera.sock")
         self.env = {
             **os.environ,
@@ -119,7 +120,7 @@ class CameraProcessTest(unittest.TestCase):
     def host(self, *argv: str, path: str | None = None, **options) -> subprocess.Popen:  # noqa: ANN003
         """argv 默认是小画面。返回时摄像头已经开着。"""
         opened = len(self.opened())
-        process = self.spawn(["-c", HOST, self.door, path or self.preview, str(self.official), *(argv or ARGS)], **options)
+        process = self.spawn(["-c", HOST, self.door, path or self.preview, self.room, str(self.official), *(argv or ARGS)], **options)
         self.wait(lambda: len(self.opened()) > opened)
         return process
 
@@ -218,7 +219,7 @@ class CameraProcessTest(unittest.TestCase):
             time.sleep(60)
             """
         )
-        page = self.spawn(["-c", holder, self.door, self.preview, str(self.official), *ARGS])
+        page = self.spawn(["-c", holder, self.door, self.preview, self.room, str(self.official), *ARGS])
         self.wait(lambda: os.path.exists(self.preview))
         reader = self.feeder()
         self.frames(reader.stdout, 3)
@@ -378,6 +379,7 @@ class ForwardTest(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.path = os.path.join(self.dir.name, "preview.rgb")
+        self.room = os.path.join(self.dir.name, "record")
 
     def forward(self, path: str) -> bytes:
         """连着一个 Harness 转发一遍，返回它收到的全部内容。"""
@@ -388,7 +390,7 @@ class ForwardTest(unittest.TestCase):
             self.addCleanup(item.close)
         host = camera_host.Host(listener, [], os.getppid())
         host.client = camera_host.Client(ours, write)
-        camera_host.forward(io.BytesIO(expected_stream()), host, W, H, path)
+        camera_host.forward(io.BytesIO(expected_stream()), host, W, H, path, self.room)
         host.drop()
         with os.fdopen(read, "rb") as file:
             return file.read()

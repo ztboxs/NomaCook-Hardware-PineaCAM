@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "cam_app"), str(ROOT / "scripts")]
 
-from nomacook_page import camera_host, preview, screens  # noqa: E402
+from nomacook_page import camera_host, preview, recorder, screens, tape  # noqa: E402
 from nomacook_page.canvas import FROST, HEIGHT, SIZES, UNDER, WIDTH, Color  # noqa: E402
 from nomacook_page.maix_device import MaixCanvas, blur, load_fonts  # noqa: E402
 from nomacook_page.screens import BUTTON_H, CARDS, CORAL, INK, WHITE, draw  # noqa: E402
@@ -296,7 +296,7 @@ class Check:
                 helper.start()
             with os.fdopen(source, "rb") as src:
                 start = time.thread_time()
-                camera_host.forward(src, host, width, height, path)
+                camera_host.forward(src, host, width, height, path, os.path.join(folder, "record"))
                 forward = (time.thread_time() - start) / frames * 1000
             host.drop()
             theirs.close()
@@ -306,6 +306,38 @@ class Check:
         self.notes.append(
             f"摄像头进程：转发一帧平均 {forward:.2f} ms CPU（含每 {camera_host.EVERY} 帧一次的缩小 {shrink:.2f} ms、写画面 {write:.2f} ms）；"
             f"页面读一张 {read:.2f} ms"
+        )
+
+    def recording(self) -> None:
+        """开录屏时多出来的耗时：摄像头进程交一帧、页面交一页界面、录制进程压缩。只在内存里，不建录像文件。"""
+        width, height = 512, 384
+        try:
+            from sample_kitchen import camera_frame
+
+            data = camera_frame(width, height)  # 接近真实画面；随机噪声比真实画面难压得多，量出来偏大
+        except ImportError:
+            self.notes.append("录屏：没有 PIL，录不了")
+            return
+        page = self.canvas()
+        page.glass(24, 100, 592, 200, 24)
+        page.center_text(320, 160, "02:30", INK, 88)
+
+        def spend(times: int, step) -> float:  # noqa: ANN001
+            start = time.perf_counter()
+            for _ in range(times):
+                step()
+            return (time.perf_counter() - start) / times * 1000
+
+        with tempfile.TemporaryDirectory(dir="/dev/shm" if os.path.isdir("/dev/shm") else None) as room:
+            frame = spend(10, lambda: camera_host.hand_to_recorder(room, 1, 1, width, height, data))
+            form, pixels = page.pixels()
+            meta = {"format": form, "width": WIDTH, "height": HEIGHT}
+            ui = spend(5, lambda: tape.put(room, tape.UI, meta, page.pixels()[1]))
+        whole = spend(3, lambda: tape.Screen().encode(meta, pixels))
+        jpeg = "，".join(f"{name} {cost:.2f} ms" for name, cost in recorder.compare_encoders(width, height, data, 10).items())
+        self.notes.append(
+            f"录屏：摄像头进程交一帧 {frame:.2f} ms，页面交一页 {ui:.2f} ms（只在开录屏时有）；"
+            f"录制进程压一帧 JPEG：{jpeg}（start 选快的），压整页界面 {whole:.2f} ms"
         )
 
     def panels(self) -> None:
@@ -382,7 +414,7 @@ class Check:
                 self.problems.append(f"单层：放大后的角 ({right},{bottom}) 应该是 {want}，实际 {tuple(data[i:i + 3])}")
 
     def run(self) -> list[str]:
-        for step in (self.edges, self.rounds, self.progress, self.panels, self.labels, self.pages, self.strings, self.single_layer, self.feeding):
+        for step in (self.edges, self.rounds, self.progress, self.panels, self.labels, self.pages, self.strings, self.single_layer, self.feeding, self.recording):
             try:
                 step()
             except Exception as exc:

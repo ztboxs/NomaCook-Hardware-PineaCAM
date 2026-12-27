@@ -5,3 +5,6 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+# 录屏：有真实画面，不进 Git
+*.ncr
+*.mp4

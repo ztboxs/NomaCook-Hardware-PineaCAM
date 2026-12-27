@@ -47,7 +47,7 @@ def write_all(fd: int, data: bytes) -> None:
         view = view[os.write(fd, view) :]
 
 
-def write(path: str, frame: Frame) -> None:
+def atomic(path: str, *parts: bytes) -> None:
     """原子写：同目录临时文件写完再改名。临时文件先删再排他新建（权限 600），同名的文件或链接
     不会被沿用。失败时删掉临时文件再抛出。"""
     temporary = f"{path}.{os.getpid()}.tmp"
@@ -56,13 +56,18 @@ def write(path: str, frame: Frame) -> None:
         remove(temporary)
         fd = os.open(temporary, flags, 0o600)
         try:
-            write_all(fd, HEAD.pack(MAGIC, frame.width, frame.height, frame.seq & 0xFFFFFFFF) + frame.data)
+            for part in parts:
+                write_all(fd, part)
         finally:
             os.close(fd)
         os.replace(temporary, path)
     except OSError:
         remove(temporary)
         raise
+
+
+def write(path: str, frame: Frame) -> None:
+    atomic(path, HEAD.pack(MAGIC, frame.width, frame.height, frame.seq & 0xFFFFFFFF), frame.data)
 
 
 def read(path: str) -> Frame | None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 W, H = 640, 480
 COUNTERS = {  # 台面颜色、纹理颜色
@@ -83,3 +83,10 @@ def kitchen(look: str = "") -> Image.Image:
         img = Image.composite(Image.new("RGB", (W, H), "white"), img, light.filter(ImageFilter.GaussianBlur(50)))
     noise = Image.effect_noise((W, H), 6).convert("RGB")
     return Image.blend(img, noise, 0.04)
+
+
+def camera_frame(width: int = 512, height: int = 384) -> bytes:
+    """一帧和摄像头差不多难压的画面（RGB888）：示意厨房加上感光颗粒，质量 85 时约 50 KB。量 JPEG 耗时用。"""
+    size = width, height
+    grain = Image.merge("RGB", [Image.effect_noise(size, 10) for _ in range(3)])
+    return ImageChops.add(kitchen().resize(size), grain, 1, -128).tobytes()

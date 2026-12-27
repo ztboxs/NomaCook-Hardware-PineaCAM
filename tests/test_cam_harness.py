@@ -160,6 +160,10 @@ class Fixture(unittest.TestCase):
             preview=str(base / "preview.rgb"),
             camera_door=str(base / "camera.sock"),
             settings=str(base / "settings.json"),
+            record_switch=str(base / "record.on"),
+            record_room=str(base / "record"),
+            record_status=str(base / "record.json"),
+            recordings=str(base / "recordings"),
         )
         # 本测试进程就是“页面”：写进模拟的 /proc，运行记录里才有可核实的启动时间。
         write_proc(base / "proc", os.getpid(), "python3", os.getppid(), 4242,

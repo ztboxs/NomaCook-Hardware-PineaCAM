@@ -46,6 +46,11 @@ class Paths:
     camera_door: str = DOOR
     # 设置页的音量等，只属于 NomaCook，见 settings.py。
     settings: str = "/root/nomacook_cam_settings.json"
+    # 录屏，见 recording.py：开关、交接目录和状态在内存里，重启板子就没了；录像在 root 才能读的目录。
+    record_switch: str = "/dev/shm/nomacook_record.on"
+    record_room: str = "/dev/shm/nomacook_record"
+    record_status: str = "/dev/shm/nomacook_record.json"
+    recordings: str = "/root/nomacook_recordings"
 
     @property
     def binary(self) -> str:
@@ -272,7 +277,7 @@ class Busy:
 
 
 class Child:
-    """页面启动的子进程（Harness、摄像头进程）和它们各自的辅助进程。
+    """页面启动的子进程（Harness、摄像头进程、录制进程）和它们各自的辅助进程。
 
     进程归属：以新会话启动，进程组号就是它的进程号，辅助进程（官方 feeder、录放音）
     默认留在这个组里。运行中定期记下它的子孙进程和启动时间。发现它退出时先不回收（僵尸占着进程号，
@@ -587,7 +592,7 @@ class Camera(Child):
 
     def command(self) -> list[str]:
         door, path = self.paths.camera_door, self.paths.preview
-        return [sys.executable, CAMERA_HOST, door, path, self.paths.official_feeder, *self.args]
+        return [sys.executable, CAMERA_HOST, door, path, self.paths.record_room, self.paths.official_feeder, *self.args]
 
     def start(self, args: list[str]) -> None:
         self.args = args
