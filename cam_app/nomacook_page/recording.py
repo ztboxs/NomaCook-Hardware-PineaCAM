@@ -19,7 +19,7 @@ from typing import Any, NamedTuple
 
 from . import tape
 from .canvas import Canvas
-from .harness import HERE, Child, Paths
+from .harness import HERE, Helper, Paths
 from .recorder import ENCODERS
 
 RECORDER = os.path.join(HERE, "recorder.py")
@@ -61,8 +61,8 @@ def read_switch(path: str) -> Switch | None:
     return switch if good else None
 
 
-class Recorder(Child):
-    """录制进程（recorder.py）。它没有子进程，不用每秒去翻一遍 /proc。"""
+class Recorder(Helper):
+    """录制进程（recorder.py）。"""
 
     switch = Switch("", MINUTES)
 
@@ -74,17 +74,6 @@ class Recorder(Child):
     def start(self, switch: Switch) -> None:
         self.switch = switch
         self._spawn(stdout=subprocess.DEVNULL)
-
-    def track(self) -> None:
-        pass
-
-    def reap(self) -> bool:
-        """停了没有。只看不等：到时还没退出就强制，下一次再来看。"""
-        if self._status() is None:
-            if self.stopping and self.settled() and self.process is not None:
-                self.process.kill()
-            return False
-        return True
 
 
 class Recording:

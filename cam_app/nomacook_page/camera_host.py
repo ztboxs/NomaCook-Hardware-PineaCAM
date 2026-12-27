@@ -1,6 +1,6 @@
 """摄像头进程：NomaCook 打开期间一直开着，页面取景和 Harness 看画面都从它这里拿。
 
-    python3 camera_host.py <socket> <取景文件> <录屏交接目录> <官方 feeder> [宽 高] [--fps N] [--hmirror] [--vflip]
+    python3 camera_host.py <socket> <取景文件> <录屏交接目录> <手机预览交接目录> <官方 feeder> [宽 高] [--fps N] [--hmirror] [--vflip]
 
 摄像头反复开关会触发驱动错误，严重时整机重启，所以打开 NomaCook 只开一次，点开始、做完、再做一单、语音重启
 都不关。它做这几件事：
@@ -17,10 +17,11 @@
 5. 负责人开了录屏（交接目录在）时，按要录的帧率（默认 15）用时间挑帧，挑中的给完 Harness 以后，把整帧连同它的时刻
    放进交接目录，由录制进程取走（见 tape.py、recorder.py）。只留最新一帧，不等录制进程。没挑中的和没开录屏时
    一样只是转发，不多做拷贝。没开时每帧只看一眼目录在不在。
+6. 手机预览（见 viewer.py）用另一个交接目录，做法和录屏完全一样，各挑各的帧、各编各的号，互不影响。
 
 退出：官方 feeder 退出、收到 SIGTERM/SIGINT/SIGHUP、或页面没了 → 收掉官方 feeder，删掉取景文件和 socket。
 Harness 或 feeder.py 没了只断开那一根管道，摄像头照常。画面在本进程里只放内存，不打印、不落盘、不上传；
-唯一的例外是开了录屏时录制进程会把它存到板子本机（见 recorder.py）。只用标准库。
+例外只有两个：开了录屏时录制进程会把它存到板子本机；手机预览时预览进程直接送给局域网里的那部手机，不落盘。只用标准库。
 """
 
 from __future__ import annotations
@@ -224,19 +225,28 @@ class Host:
                 self.drop()  # Harness 关了管道
 
 
-def hand_to_recorder(room: str, seq: int, t: int, width: int, height: int, data: bytes) -> None:
-    try:
-        tape.put(room, tape.FRAME, {"seq": seq, "t": t, "width": width, "height": height}, data)
-    except OSError:
-        pass  # 刚停录，或内存满了：这帧不录，录制进程从序号看得出漏了
+class Handover:
+    """往一个交接目录交整帧：录屏一个，手机预览一个。"""
+
+    def __init__(self, room: str) -> None:
+        self.room = room
+        self.pace = tape.Pace(room)
+        self.offered = 0
+
+    def give(self, t: int, width: int, height: int, data: bytes) -> None:
+        self.offered += 1  # 只给该交的编号：没挑中的不算丢
+        try:
+            tape.put(self.room, tape.FRAME, {"seq": self.offered, "t": t, "width": width, "height": height}, data)
+        except OSError:
+            pass  # 刚停，或内存满了：这帧不交，录制进程从序号看得出漏了
 
 
-def forward(src, host: Host, width: int, height: int, path: str, room: str) -> None:  # noqa: ANN001
-    """把 src 的帧流原样交给连着的 Harness，每 EVERY 帧写一张缩小的取景画面；录屏时每帧另交一份整帧。
-    src 结束才返回。"""
+def forward(src, host: Host, width: int, height: int, path: str, *rooms: str) -> None:  # noqa: ANN001
+    """把 src 的帧流原样交给连着的 Harness，每 EVERY 帧写一张缩小的取景画面；录屏、手机预览开着时按各自的帧率
+    另交整帧。src 结束才返回。"""
     expected = width * height * 3
-    count = offered = 0
-    pace = tape.Pace(room)
+    count = 0
+    handovers = [Handover(room) for room in rooms]
     warned = False
     while True:
         host.welcome()
@@ -246,10 +256,11 @@ def forward(src, host: Host, width: int, height: int, path: str, room: str) -> N
             return
         (length,) = struct.unpack("<I", head)
         t = time.monotonic_ns()
-        sampled, recording = count % EVERY == 0, length == expected and pace.due(t)
-        if length == expected and (sampled or recording):
+        sampled = count % EVERY == 0
+        due = [handover for handover in handovers if handover.pace.due(t)] if length == expected else []
+        if length == expected and (sampled or due):
             data = src.read(length)
-            host.send(data)  # 先给 Harness，再写取景画面，最后才是录屏
+            host.send(data)  # 先给 Harness，再写取景画面，最后才是录屏和手机预览
             if len(data) < length:
                 return
             if sampled:
@@ -260,9 +271,8 @@ def forward(src, host: Host, width: int, height: int, path: str, room: str) -> N
                     if not warned:
                         say(f"取景画面写不进去：{type(exc).__name__}，只转发")
                         warned = True
-            if recording:
-                offered += 1  # 只给该录的编号：没挑中的不算丢
-                hand_to_recorder(room, offered, t, width, height, data)
+            for handover in due:
+                handover.give(t, width, height, data)
         else:
             # 长度不符（Harness 会跳过）或不取样的帧：分块转发，不整帧读进内存。
             remaining = length
@@ -290,7 +300,7 @@ def listen(path: str) -> socket.socket:
 
 def main(argv: list[str], *, proc: str = "/proc") -> int:
     parent = os.getppid()
-    door, path, room, official, *args = argv
+    door, path, record_room, view_room, official, *args = argv
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, _stop)
     with contextlib.suppress(OSError):
@@ -307,7 +317,7 @@ def main(argv: list[str], *, proc: str = "/proc") -> int:
     )
     ended, wanted = False, None
     try:
-        forward(child.stdout, host, width, height, path, room)
+        forward(child.stdout, host, width, height, path, record_room, view_room)
         ended = True
     except Wanted as exc:
         wanted = exc.args[0]

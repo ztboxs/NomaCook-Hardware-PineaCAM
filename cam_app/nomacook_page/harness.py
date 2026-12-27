@@ -51,6 +51,8 @@ class Paths:
     record_room: str = "/dev/shm/nomacook_record"
     record_status: str = "/dev/shm/nomacook_record.json"
     recordings: str = "/root/nomacook_recordings"
+    # 手机预览的交接目录，见 viewing.py。和录屏各用各的，可以同时开。
+    view_room: str = "/dev/shm/nomacook_view"
 
     @property
     def binary(self) -> str:
@@ -277,7 +279,7 @@ class Busy:
 
 
 class Child:
-    """页面启动的子进程（Harness、摄像头进程、录制进程）和它们各自的辅助进程。
+    """页面启动的子进程（Harness、摄像头进程、录制进程、手机预览进程）和它们各自的辅助进程。
 
     进程归属：以新会话启动，进程组号就是它的进程号，辅助进程（官方 feeder、录放音）
     默认留在这个组里。运行中定期记下它的子孙进程和启动时间。发现它退出时先不回收（僵尸占着进程号，
@@ -530,6 +532,21 @@ class Child:
         return root, sorted([pid, identity, self.cmdlines.get(pid, "")] for pid, identity in procs.items())
 
 
+class Helper(Child):
+    """录制、预览这类自己没有子进程的：不用每秒去翻一遍 /proc，主循环里只看不等。"""
+
+    def track(self) -> None:
+        pass
+
+    def reap(self) -> bool:
+        """停了没有。到时还没退出就强制，下一次再来看。"""
+        if self._status() is None:
+            if self.stopping and self.settled() and self.process is not None:
+                self.process.kill()
+            return False
+        return True
+
+
 class Harness(Child):
     """无界面 Harness。标准输出丢弃：里面有和日志相同的口播文字。"""
 
@@ -592,7 +609,8 @@ class Camera(Child):
 
     def command(self) -> list[str]:
         door, path = self.paths.camera_door, self.paths.preview
-        return [sys.executable, CAMERA_HOST, door, path, self.paths.record_room, self.paths.official_feeder, *self.args]
+        rooms = [self.paths.record_room, self.paths.view_room]
+        return [sys.executable, CAMERA_HOST, door, path, *rooms, self.paths.official_feeder, *self.args]
 
     def start(self, args: list[str]) -> None:
         self.args = args

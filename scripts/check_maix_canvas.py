@@ -296,7 +296,7 @@ class Check:
                 helper.start()
             with os.fdopen(source, "rb") as src:
                 start = time.thread_time()
-                camera_host.forward(src, host, width, height, path, os.path.join(folder, "record"))
+                camera_host.forward(src, host, width, height, path, os.path.join(folder, "record"), os.path.join(folder, "view"))
                 forward = (time.thread_time() - start) / frames * 1000
             host.drop()
             theirs.close()
@@ -329,7 +329,7 @@ class Check:
             return (time.perf_counter() - start) / times * 1000
 
         with tempfile.TemporaryDirectory(dir="/dev/shm" if os.path.isdir("/dev/shm") else None) as room:
-            frame = spend(10, lambda: camera_host.hand_to_recorder(room, 1, 1, width, height, data))
+            frame = spend(10, lambda: camera_host.Handover(room).give(1, width, height, data))
             form, pixels = page.pixels()
             meta = {"format": form, "width": WIDTH, "height": HEIGHT}
             ui = spend(5, lambda: tape.put(room, tape.UI, meta, page.pixels()[1]))

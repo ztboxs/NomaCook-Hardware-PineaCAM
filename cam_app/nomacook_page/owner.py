@@ -6,12 +6,13 @@
   拿不到锁说明已有 NomaCook 在运行，什么都不动。拿到锁后「检查残留 → 清理 → 写记录 → 写 busy →
   启动 Harness」都在锁内，两个实例不会交错。
 - 运行记录 /root/nomacook_cam_owner.json（权限 600）：开机编号、页面进程号和启动时间、写进 busy
-  的内容、日志 inode、Harness、摄像头进程、录制进程和平时跟踪到的辅助进程（进程号、启动时间、命令行）。
+  的内容、日志 inode、Harness、摄像头进程、录制进程、手机预览进程和平时跟踪到的辅助进程（进程号、启动时间、命令行）。
 - 只在两种情况下自动恢复：
   ① 记录的开机编号和当前的都读得到且不同：上次开机留下的，旧进程必然已死。不发信号，
      只删内容与记录一致的 busy、inode 一致的日志和记录。
   ② 同一次开机：记录里每个还活着的进程都按进程号、启动时间、命令行逐一核实（命令行不含
-     /root/o5_config.json；Harness 的命令行带 NomaCook 专用配置，摄像头进程的带 camera_host.py，录制进程的带 recorder.py），
+     /root/o5_config.json；Harness 的命令行带 NomaCook 专用配置，摄像头进程的带 camera_host.py，录制进程的带 recorder.py，
+     手机预览进程的带 viewer.py），
      它们的会话或进程组里
      不能有记录之外的活进程。只给核实过的进程发 SIGTERM、SIGKILL，确认都退出后再删。
   其他情况（开机编号缺失、核实不了、收不掉、busy 与记录对不上）一律不动手，提示重启板子；
@@ -28,6 +29,7 @@ from typing import Any
 from .harness import BUSY_NOTICE, CAMERA_HOST, Notice, Paths, _pids, _read, _stat_fields, boot_id, process_identity, running, terminate
 from .logs import remove_log
 from .recording import RECORDER
+from .viewing import VIEWER
 
 REBOOT_NOTICE = ("上次没有正常退出", "请重启板子后再打开 NomaCook。")
 HOME_CONFIG = "/root/o5_config.json"
@@ -99,6 +101,7 @@ class OwnerRecord:
             "harness": None,
             "camera": None,
             "recorder": None,
+            "viewer": None,
             "procs": [],
         })
 
@@ -130,8 +133,8 @@ class OwnerRecord:
 def _verified(paths: Paths, record: dict[str, Any]) -> dict[int, str]:
     """同一次开机：核实记录里还活着的进程，返回要收的（进程号 → 启动时间）。核实不了抛 Notice。"""
     proc = paths.proc
-    # 旧版的记录里没有 camera、recorder。
-    marks = {"harness": paths.config, "camera": CAMERA_HOST, "recorder": RECORDER}
+    # 旧版的记录里没有 camera、recorder、viewer。
+    marks = {"harness": paths.config, "camera": CAMERA_HOST, "recorder": RECORDER, "viewer": VIEWER}
     roots = [(record[name], mark) for name, mark in marks.items() if record.get(name) is not None]
     entries = roots + [(entry, "") for entry in record.get("procs") or []]
     targets: dict[int, str] = {}
