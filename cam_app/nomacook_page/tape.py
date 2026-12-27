@@ -13,6 +13,7 @@ import json
 import os
 import stat
 import struct
+import time
 import zlib
 from typing import Any, BinaryIO, Iterator, NamedTuple
 
@@ -91,17 +92,25 @@ def _empty(folder: str) -> None:
         pass  # 摄像头进程正好写到一半：下次再删
 
 
-def close(room: str) -> None:
-    """删掉交接目录。先挪开再删：摄像头进程找不到它，下一帧就不写了。"""
-    old = room + ".old"
-    _empty(old)
-    if not ours(room):
-        return
+def close(room: str) -> bool:
+    """删掉交接目录，返回它是不是真的不在了。只有持着运行锁的页面能调用。
+
+    先挪开再删：摄像头进程找不到它，下一帧就不写了。每次挪到不同的名字，不会被别的文件挡住；
+    挪不开就在原地删。"""
+    if ours(room):
+        try:
+            os.rename(room, f"{room}.{os.getpid()}-{time.monotonic_ns()}.old")
+        except OSError:
+            _empty(room)
+    parent, name = os.path.split(room)
     try:
-        os.rename(room, old)
+        around = os.listdir(parent)
     except OSError:
-        return
-    _empty(old)
+        around = []
+    for other in around:  # 包括以前没删完的
+        if other.startswith(name + ".") and other.endswith(".old"):
+            _empty(os.path.join(parent, other))
+    return not ours(room)
 
 
 # 录像文件

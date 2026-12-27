@@ -375,9 +375,16 @@ class LockTest(Case):
         Path(self.paths.busy).write_text("999101")
         self.record(harness=[other.pid, "8100", "\0".join(args) + "\0"])
         before = Path(self.paths.owner).read_text()
+        # B 正在录屏：交接目录里有最新一帧，还有刚挪开、没删完的一个。
+        room = Path(self.paths.record_room)
+        frames = [room / "frame", room.with_name(room.name + ".1.old") / "frame"]
+        for frame in frames:
+            frame.parent.mkdir(mode=0o700)
+            frame.write_bytes(b"picture")
         sent, patch = self.signals()
         with patch:
             device, err = self.run_quietly()
+        self.assertEqual([frame.exists() and frame.read_bytes() for frame in frames], [b"picture"] * 2)
         self.assertIn("NomaCook 已经在运行", err)
         self.assertEqual(device.opened, 0)
         self.assertEqual(sent, [])

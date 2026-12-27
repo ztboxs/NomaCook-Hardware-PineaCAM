@@ -31,7 +31,7 @@ from nomacook_page import runner as runner_module  # noqa: E402
 from nomacook_page.canvas import RecordingCanvas  # noqa: E402
 from nomacook_page.harness import Camera, Harness, Notice  # noqa: E402
 from nomacook_page.home import Home  # noqa: E402
-from nomacook_page.owner import recover  # noqa: E402
+from nomacook_page.owner import OwnerRecord, recover  # noqa: E402
 from nomacook_page.recording import RECORDER, Recorder, Recording, read_switch  # noqa: E402
 from nomacook_page.runner import App  # noqa: E402
 from test_cam_harness import FakeDevice, FakeLink, _gone, write_proc  # noqa: E402
@@ -198,6 +198,22 @@ class HandoverTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.base), [])
         tape.close(self.room)  # 不在也不出错
 
+    def test_close_really_takes_the_directory_away(self) -> None:
+        # 旁边的 .old 被一个普通文件占着：以前改名失败就算了，摄像头进程会一直往里交帧，下次也录不了。
+        taken = Path(self.room + ".old")
+        taken.write_text("别人的")
+        os.mkdir(self.room, 0o700)
+        tape.put(self.room, tape.UI, {}, b"x")
+        self.assertTrue(tape.close(self.room))
+        self.assertFalse(tape.ours(self.room))
+        self.assertEqual([path.name for path in self.base.iterdir()], [taken.name])
+        self.assertEqual(taken.read_text(), "别人的")
+
+    def test_close_says_when_it_could_not(self) -> None:
+        os.mkdir(self.room, 0o700)
+        with mock.patch("os.rename", side_effect=OSError), mock.patch("os.rmdir", side_effect=OSError):
+            self.assertIs(tape.close(self.room), False)
+
 
 class RecorderTest(unittest.TestCase):
     """录制进程的逻辑，在本进程里跑。"""
@@ -226,6 +242,7 @@ class RecorderTest(unittest.TestCase):
     def run_with(self, *steps, minutes: int = 1) -> recorder.Recorder:  # noqa: ANN002
         """录制进程每次没东西可取、要歇一下时走一步，走完就让它停。"""
         worker = recorder.Recorder(self.room, str(self.base / "status"), str(self.folder), "a1", minutes)
+        self.worker = worker
         left = list(steps)
 
         def sleep() -> None:
@@ -305,6 +322,30 @@ class RecorderTest(unittest.TestCase):
             worker = self.run_with(lambda: Path(self.room, "frame").write_bytes(real_put), lambda: self.fail("没有停"))
         self.assertIn("写不进去", worker.reason)
         self.assertEqual([entry.kind for entry in read_tape(worker.path)], [tape.START, tape.END])
+
+    def test_failed_sync_at_the_end_is_not_called_a_normal_stop(self) -> None:
+        with mock.patch.object(recorder, "_sync", side_effect=OSError(5, "Input/output error")):
+            worker = self.run_with(lambda: self.frame(1, 10))
+        self.assertIn("没能落盘（OSError）", self.status()["reason"])
+        self.assertIn("没能落盘", record_cam.describe(self.status()) + self.status()["reason"])
+        self.assertEqual([e.kind for e in read_tape(worker.path)], [tape.START, tape.PICTURE, tape.END])  # 写好的都留着
+
+    def test_failed_sync_just_before_stopping_is_reported_too(self) -> None:
+        # 内核把同一个错误只报一次：后台那次报过了，最后一次同步就是成功的。
+        tried = threading.Event()
+
+        def sync(_fd: int) -> None:
+            if not tried.is_set():
+                tried.set()
+                raise OSError(5, "Input/output error")
+
+        def stop() -> None:
+            self.worker.asked = True
+            tried.wait(5)
+
+        with mock.patch.object(recorder, "_sync", sync), mock.patch.object(recorder, "SYNC_EVERY", 0.01):
+            self.run_with(stop)
+        self.assertIn("没能落盘（OSError）", self.status()["reason"])
 
     def test_missing_pillow_is_reported(self) -> None:
         with mock.patch.object(recorder, "jpeg_encoder", side_effect=ImportError):
@@ -400,7 +441,7 @@ class AppTest(Case):
         """第几次录制已经写了这么多帧。"""
         def step() -> bool:
             files = self.files()
-            return len(self.spawned) >= spawned and len(files) >= spawned and sum(
+            return len(self.spawned) >= spawned and len(files) >= max(1, spawned) and sum(
                 entry.kind == tape.PICTURE for entry in read_tape(files[spawned - 1])
             ) >= count
 
@@ -494,6 +535,66 @@ class AppTest(Case):
             self.play(self.turn_on, self.turns(150), status=cooking())
         self.assertEqual(self.err.getvalue().count("录屏出错（OSError）"), 1)
         self.assertEqual(self.starts(), 1)
+
+    def full_card(self, when):  # noqa: ANN001, ANN201
+        """运行记录第一次遇到 when(要写的内容) 时，卡满了。"""
+        real, failed = OwnerRecord.update, []
+
+        def update(record: OwnerRecord, **values) -> None:  # noqa: ANN003
+            if not failed and when(values):
+                failed.append(Path(self.paths.owner).read_text())
+                raise OSError(28, "No space left on device")
+            real(record, **values)
+
+        return failed, mock.patch.object(OwnerRecord, "update", update)
+
+    def test_full_card_when_starting_gives_up_recording_only(self) -> None:
+        failed, patch = self.full_card(lambda values: values.get("recorder") is not None)
+        with patch:
+            self.play(self.turn_on, lambda: bool(self.spawned), self.stopped,
+                      lambda: self.assertFalse(Path(self.paths.record_room).exists()) or True, self.turns(60),
+                      lambda: self.turn_on("b2"), lambda: len(self.spawned) == 2 and self.recorded(2, len(self.files()))(),
+                      status=cooking())  # fmt: skip
+        self.assertEqual(len(failed), 1)
+        self.assertIn("没有录", self.err.getvalue())
+        self.assertNotIn("意外", self.err.getvalue())
+        self.assertEqual((self.starts(), len(self.cameras()), self.device.trace.count("open")), (1, 1, 1))
+
+    def test_full_card_when_stopping_keeps_cooking_and_the_last_record(self) -> None:
+        kept: list[str] = []
+        failed, patch = self.full_card(lambda values: bool(self.spawned) and values.get("recorder") is None)
+        with patch:
+            self.play(self.turn_on, self.recorded(2), self.turn_off, self.stopped, self.turns(60),
+                      lambda: kept.append(Path(self.paths.owner).read_text()) or True, status=cooking())
+        self.assertEqual(kept, failed)  # 还是上次写好的那份
+        self.assertEqual(json.loads(kept[0])["recorder"][0], self.spawned[0].pid)
+        self.assertEqual((self.starts(), len(self.cameras()), self.device.trace.count("open")), (1, 1, 1))
+
+    def test_full_card_for_the_log_line_does_not_matter_either(self) -> None:
+        real = App._report
+
+        def report(title: str, detail: str) -> None:
+            if title == "录屏":
+                raise OSError(28, "No space left on device")
+            real(title, detail)
+
+        with mock.patch.object(App, "_report", staticmethod(report)), mock.patch.object(Recorder, "start", side_effect=OSError):
+            self.play(self.turn_on, self.turns(150), status=cooking())
+        self.assertEqual(self.starts(), 1)
+
+    def test_other_record_writes_still_fail_loudly(self) -> None:
+        # 只隔离录屏触发的：Harness、摄像头自己的变化写不进去，和以前一样往外抛；录屏那次失败也不吞掉它们的变化。
+        app = App(FakeDevice(), self.paths, link=FakeLink(IDLE), home=Home(enabled=False))
+        app.owner.write(None)
+        for child in (app.harness, app.camera):
+            with self.subTest(type(child).__name__), mock.patch.object(app.owner, "update", side_effect=OSError(28, "full")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                child.changed = app.recording.changed = True
+                app._check_recording()
+                self.assertTrue(child.changed)
+                with self.assertRaises(OSError):
+                    app._check_harness() if child is app.harness else app._check_camera()
+                child.changed = False
 
     def test_low_space_ends_it_and_waits_for_a_new_start(self) -> None:
         self.play(self.turn_on, self.recorded(2), lambda: self.free.write_text("1") > 0, self.stopped, self.turns(150))
@@ -646,6 +747,19 @@ class ComposeTest(unittest.TestCase):
         dark = tuple(round(v / 51) for v in self.tool.UNDER)
         self.assertEqual(screen, [(0, 0, 0)] * 6 + [(5, 0, 0)] * 9 + [dark] * 15)
         self.assertEqual(clean, [(0, 0, 0)] * 30)
+
+    def test_screen_before_the_first_picture_is_kept(self) -> None:
+        # 摄像头第 5 秒才来第一帧：前 5 秒照常显示当时的界面，纯画面补黑，两路一样长。
+        white, dark = (5, 5, 5), tuple(round(v / 51) for v in self.tool.UNDER)
+        for early in (0, 0.1):  # 开录时先交出去的那页，时间可能比录像的开头还早一点
+            with self.subTest(early=early):
+                film = self.film([(5, 0, (255, 255, 255))], [(-early, 255, False), (2, 0, False), (5, 0, True)], end=7)
+                found, lead = self.tool.index(film), round(early * 30)
+                screen, clean = self.colors(film)
+                self.assertEqual((len(screen), len(clean)), (210 + lead, 210 + lead))
+                self.assertEqual(screen, [(5, 0, 0)] * (60 + lead) + [dark] * 90 + [white] * 60)
+                self.assertEqual(clean, [(0, 0, 0)] * (150 + lead) + [white] * 60)
+                self.assertIn(f"最长间隔：{5 + early:.2f} 秒", self.tool.summary(Path("x"), found))
 
     def test_cut_file_is_composed_up_to_the_cut(self) -> None:
         whole = self.film([(n / 15, n, (9, 9, 9)) for n in range(31)], end=3).getvalue()

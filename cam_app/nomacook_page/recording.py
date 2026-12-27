@@ -88,6 +88,7 @@ class Recording:
         self.changed = False  # 录制进程有变化，要写进运行记录
         self.problem = ""  # 要写进 last_run.log 的一行
         self._told = False  # 这一段里「有一张界面没录上」说过没有
+        self._made = False  # 交接目录是不是本实例建的：不是就不删，可能是正在录的另一个实例的
         self._used = ""  # 已经录过的那次开关
         self._next = 0.0
         self._seq = 0
@@ -109,10 +110,10 @@ class Recording:
             if child.reap():
                 code, asked = child._status(), child.stopping
                 child.stop()
-                self._close()
                 self.changed = True
                 if code != 0 and not asked:
                     self.problem = f"录制进程意外停了（退出码 {code}），做菜照常，要再录请重新 start"
+                self._close()
             elif not child.stopping and (switch is None or switch.ident != self._used):
                 self._close()
                 child.ask()
@@ -120,17 +121,28 @@ class Recording:
             self._used = switch.ident
             tape.close(self.paths.record_room)
             os.mkdir(self.paths.record_room, 0o700)
+            self._made = True
             child.start(switch)
             self.live = self.waiting = self.changed = True
             self._told = False
 
     def _close(self) -> None:
         self.live = self.waiting = False
-        tape.close(self.paths.record_room)
+        if self._made and not tape.close(self.paths.record_room):
+            self.problem = "交接目录删不掉，退出 NomaCook 前最新一帧画面会一直留在内存里"
 
     def _give_up(self, why: str) -> None:
-        self._close()
         self.problem = why
+        self._close()
+
+    def not_recorded(self, why: str) -> None:
+        """运行记录写不进去。刚起的录制进程没登记上，下次启动时核实不了它：收掉，这次不录。
+        停录时写不进去就留着上次那份：里面的录制进程已经退出，恢复时会跳过它。"""
+        if self.live:
+            self._give_up(f"运行记录写不进去（{why}），这次没有录，做菜照常")
+            self.child.ask()
+        else:
+            self.problem = "；".join(filter(None, [self.problem, f"运行记录没有更新（{why}），做菜照常"]))
 
     def ui(self, canvas: Canvas, picture: bool) -> None:
         """刚上屏的这一页。没在录时什么都不做。"""
@@ -156,8 +168,7 @@ class Recording:
         self.child.ask()
 
     def stop(self) -> bool:
-        """退出时：等它写好结尾，删掉交接目录。"""
-        self.live = False
+        """退出时：等它写好结尾，删掉自己建的交接目录。没拿到运行锁的实例也会走到这里，它什么都没建过。"""
         clean = self.child.stop()
-        tape.close(self.paths.record_room)
+        self._close()
         return clean

@@ -94,6 +94,7 @@ class Recorder:
         self._screen = tape.Screen()
         self._sync_failed = ""
         self._over = threading.Event()
+        self._syncing = threading.Thread(target=self._keep_syncing, daemon=True)
 
     # 文件
 
@@ -234,7 +235,7 @@ class Recorder:
 
     def _record(self, parent: int, encode) -> int:  # noqa: ANN001
         say("开始录屏")
-        threading.Thread(target=self._keep_syncing, daemon=True).start()
+        self._syncing.start()
         screen, frame = tape.Slot(self.room, tape.UI), tape.Slot(self.room, tape.FRAME)
         about = {"format": 1, "wall": self.wall}
         self._add(tape.START, 0, time.monotonic_ns(), json.dumps(about).encode())
@@ -254,12 +255,17 @@ class Recorder:
 
     def _finish(self) -> None:
         self._over.set()
+        if self._syncing.ident is not None:
+            self._syncing.join()  # 它手上那次的结果也要算
         self._add(tape.END, 0, time.monotonic_ns(), json.dumps({"reason": self.reason}, ensure_ascii=False).encode())
-        try:
-            _sync(self.fd)
-        except OSError:
-            pass
-        os.close(self.fd)
+        for step in (_sync, os.close):
+            try:
+                step(self.fd)
+            except OSError as exc:
+                self._sync_failed = self._sync_failed or type(exc).__name__
+        if self._sync_failed and not self.reason.startswith("写不进去"):
+            # 已经写好的都留着，但不能让人以为整段都存好了。
+            self.reason += f"，但有内容没能落盘（{self._sync_failed}），末尾可能不全"
         self._report("finished")
         say(f"录屏停了：{self.reason}。{self.frames} 帧，丢 {self.dropped} 帧")
 

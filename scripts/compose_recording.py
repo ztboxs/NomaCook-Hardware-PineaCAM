@@ -43,17 +43,12 @@ class Index:
 
     frames: list[tuple[int, int, int]] = field(default_factory=list)
     screens: list[tuple[int, int, int]] = field(default_factory=list)
-    first: int = 0
+    start: int = 0  # 两个视频共用的起点：最早的一条记录（开录时先交出去的那页界面，可能比录像的开头还早一点）
     last: int = 0
     dropped: int = 0
     screens_dropped: int = 0
     reason: str = ""  # 正常写了结尾才有
     lost: int = 0  # 末尾坏掉、没用上的字节
-
-    @property
-    def start(self) -> int:
-        """从第一帧画面开始；一帧都没有时从头开始。"""
-        return self.frames[0][0] if self.frames else self.first
 
     @property
     def seconds(self) -> float:
@@ -66,7 +61,7 @@ def index(file: BinaryIO) -> Index:
     good = 0
     for entry in tape.entries(file):
         good = entry.at + len(entry.body)
-        found.first = found.first or entry.t
+        found.start = min(found.start or entry.t, entry.t)
         found.last = max(found.last, entry.t)
         if entry.kind == tape.END:
             found.reason = json.loads(entry.body)["reason"]
@@ -122,7 +117,7 @@ def compose(picture: Image.Image | None, large: Image.Image, layer: Layer | None
 
 
 def render(file: BinaryIO, found: Index) -> Iterator[tuple[bytes, bytes]]:
-    """按 30 fps 逐帧给出 (screen, clean) 的 RGB 像素。"""
+    """按 30 fps 逐帧给出 (screen, clean) 的 RGB 像素。第一帧画面到之前，界面照常，纯画面是黑的。"""
 
     def body(place: tuple[int, int, int]) -> bytes:
         file.seek(place[1])
@@ -164,9 +159,8 @@ def encoder(ffmpeg: str, path: Path) -> subprocess.Popen:
 
 
 def summary(source: Path, found: Index) -> str:
-    gaps = [(b[0] - a[0]) / SECOND for a, b in zip(found.frames, found.frames[1:])]
-    if found.frames:
-        gaps.append((found.last - found.frames[-1][0]) / SECOND)
+    times = [found.start, *(frame[0] for frame in found.frames), found.last]
+    gaps = [(after - before) / SECOND for before, after in zip(times, times[1:])]
     ending = f"正常写完（{found.reason}）" if found.reason else "没有结尾（断电、被杀或还在录），合成到最后一条完整记录"
     if found.lost:
         ending += f"，末尾 {found.lost} 字节不完整，没用上"
@@ -175,7 +169,7 @@ def summary(source: Path, found: Index) -> str:
         f"录像：{source.name}",
         f"时长：{int(seconds) // 60} 分 {seconds % 60:.1f} 秒",
         f"画面：{len(found.frames)} 帧，平均每秒 {len(found.frames) / seconds if seconds else 0:.1f} 帧，丢 {found.dropped} 帧",
-        f"最长间隔：{max(gaps, default=0):.2f} 秒没有新画面",
+        f"最长间隔：{max(gaps):.2f} 秒没有新画面",
         f"界面：{len(found.screens)} 张，丢 {found.screens_dropped} 张",
         f"结尾：{ending}",
     ]) + "\n"

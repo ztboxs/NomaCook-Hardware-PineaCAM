@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import time
@@ -305,17 +306,25 @@ class App:
             self._restart(auto=True)  # 「正在自动重启」已经上屏
 
     def _check_recording(self) -> None:
-        """录屏开关。没写运行记录（只显示提示就退出）时不管它：不起没有记录的进程。"""
+        """录屏开关。没写运行记录（只显示提示就退出）时不管它：不起没有记录的进程。
+
+        录屏引起的写入失败（录像和运行记录在同一张卡上，会一起写满）只影响录屏。"""
         recording = self.recording
         if self.owner.data is None:
             return
         recording.poll()
         if recording.changed:
-            self._record()
+            others = self.harness.changed, self.camera.changed
+            try:
+                self._record()
+            except Exception as exc:
+                self.harness.changed, self.camera.changed = others  # 它们的变化还没写进去，照旧由它们自己写
+                recording.not_recorded(type(exc).__name__)
         if recording.waiting and self.drawn is not None and self.still is not None:
             recording.ui(self.still[1], self.controller.picture)  # 现在屏幕上的这一页
         if recording.problem:
-            self._report("录屏", recording.problem)
+            with contextlib.suppress(OSError, ValueError):  # 日志也可能在写满的卡上
+                self._report("录屏", recording.problem)
             recording.problem = ""
 
     def _ready(self) -> bool:
