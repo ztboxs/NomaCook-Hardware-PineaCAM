@@ -89,15 +89,17 @@ def read_head(conn: socket.socket) -> bytes:
     """收下整个请求头。时间和长度都按总数算：一个字节一个字节地发，也占不住位置。"""
     until = time.monotonic() + HEADER_WAIT
     head = b""
-    while b"\r\n\r\n" not in head:
+    while (end := head.find(b"\r\n\r\n")) < 0:
         left = until - time.monotonic()
-        if left <= 0 or len(head) > MAX_HEADER:
+        if left <= 0 or len(head) >= MAX_HEADER:
             raise ConnectionError
         conn.settimeout(left)
         chunk = conn.recv(4096)
         if not chunk:
             raise ConnectionError
         head += chunk
+    if end + 4 > MAX_HEADER:
+        raise ConnectionError
     conn.settimeout(SEND_WAIT)
     return head
 
@@ -250,26 +252,28 @@ def watch(room: str, line: Line, parent: int, stop: Stop) -> None:
     slot, latest, server = tape.Slot(room, tape.FRAME), Latest(), None
     lock = os.open(room + ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 握不住就是以前的还没停：不开
-        tape.begin(room, FPS)  # 准备好了：从现在起摄像头进程才往里交
-        while not line.cut(POLL) and not stop.asked and os.getppid() == parent:
-            if server is not None and not latest.watching:
-                continue
-            found = slot.take()
-            if found is None:
-                continue
-            meta, data = found
-            latest.put(encode(meta["width"], meta["height"], data))
-            if server is None:
-                stop.holding = True
-                server = Server(address, latest)
-                threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
-                line.ready(server.endpoint)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 握不住就是以前的还没停：不开，也不动它的目录
+        try:
+            tape.begin(room, FPS)  # 准备好了：从现在起摄像头进程才往里交
+            while not line.cut(POLL) and not stop.asked and os.getppid() == parent:
+                if server is not None and not latest.watching:
+                    continue
+                found = slot.take()
+                if found is None:
+                    continue
+                meta, data = found
+                latest.put(encode(meta["width"], meta["height"], data))
+                if server is None:
+                    stop.holding = True
+                    server = Server(address, latest)
+                    threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+                    line.ready(server.endpoint)
+        finally:
+            stop.holding = True
+            if server is not None:
+                server.finish()
+            tape.close(room)
     finally:
-        stop.holding = True
-        if server is not None:
-            server.finish()
-        tape.close(room)
         os.close(lock)
 
 

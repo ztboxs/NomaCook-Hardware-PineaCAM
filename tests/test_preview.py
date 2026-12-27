@@ -351,16 +351,23 @@ class NetworkTest(PreviewCase):
         self.assertEqual(self.names(), ["ready", "failed", "closed"])
 
     def test_unusable_answers_do_not_count_as_contact(self) -> None:
-        start = {"contract_version": "calibration.contract.v3", "lease_id": "a-1", "generation": 9, "operation": "start",
-                 "start_deadline": "", "limits": {}}  # fmt: skip
-        for answer in ({}, start):
-            with self.subTest(answer=answer), mock.patch.object(preview, "CONTACT_LOST", 0.5):
+        # 都一直有响应，后三种还和正在看的是同一次，只有一处不合法。
+        limits = {"max_clients": 1, "min_path_entropy_bits": 128, "control_watchdog_ms": 60000}
+        good = {"contract_version": "calibration.contract.v3", "operation": "start",
+                "start_deadline": "2026-12-27T10:00:00+08:00", "limits": limits}  # fmt: skip
+        for name, change in (("empty", None), ("limits", {"limits": {}}), ("zone", {"start_deadline": "2026-12-27T10:00:00+08:60"}),
+                             ("generation", {"generation": 2**64})):  # fmt: skip
+            # 比同一个任务两次送来的间隔（1 秒）长：算联系上的话，就不会停。
+            with self.subTest(name), mock.patch.object(preview, "CONTACT_LOST", 1.6):
                 self.calibration.answer = None
                 viewer = self.opened()
-                self.calibration.answer = answer
+                lease = {"lease_id": self.calibration.lease["id"], "generation": self.calibration.lease["generation"]}
+                count = len(self.calibration.polls)
+                self.calibration.answer = {} if change is None else {**good, **lease, **change}
                 with self.calibration.cv:
                     self.calibration.cv.notify_all()
-                self.assertTrue(viewer.told_to_stop(2.0))
+                self.assertTrue(viewer.told_to_stop(2.6))
+                self.assertGreater(len(self.calibration.polls), count + 5)
                 viewer.close()
                 self.calibration.answer = None
                 self.wait(self.released)
@@ -387,6 +394,19 @@ class NetworkTest(PreviewCase):
             self.opened()
         self.assertEqual(self.calibration.generation, 2)
 
+    def test_replaced_reports_are_forgotten(self) -> None:
+        with mock.patch.object(preview, "RETRY", 30):
+            for _ in range(3):  # 每次 closed 的回应都丢了，下一次抢在重试之前
+                viewer = self.opened()
+                self.calibration.lose = {"closed"}
+                self.calibration.cancel()
+                viewer.told_to_stop()
+                viewer.close()
+                self.wait(self.released)
+            self.opened()
+        lease = self.calibration.lease
+        self.assertEqual({key[:2] for key in self.agent._sent}, {(lease["id"], lease["generation"])})
+
     def test_odd_assignments_are_ignored(self) -> None:
         good = {"contract_version": "calibration.contract.v3", "lease_id": "a-1", "generation": 1, "operation": "stop",
                 "stop_reason": "app_close", "stop_deadline": "2026-01-01T00:00:00Z"}  # fmt: skip
@@ -394,6 +414,16 @@ class NetworkTest(PreviewCase):
         start = {**{key: good[key] for key in ("contract_version", "lease_id", "generation")}, "operation": "start",
                  "start_deadline": "2026-08-13T10:00:20.123456789+08:00", "limits": limits}  # fmt: skip
         self.assertEqual(preview.parse(start).operation, "start")
+        for zone in ("Z", "+00:00", "-00:59", "+23:59"):
+            self.assertEqual(preview.parse({**start, "start_deadline": "2026-08-13T10:00:20" + zone}).operation, "start")
+        for zone in ("+08:60", "+99:99", "+24:00", "-23:60", "+0\u0663:00", "+8:00", ""):
+            for value, name in ((start, "start_deadline"), (good, "stop_deadline")):
+                with self.subTest(zone, name=name), self.assertRaises(preview.BridgeError):
+                    preview.parse({**value, name: "2026-08-13T10:00:20" + zone})
+        self.assertEqual(preview.parse({**good, "generation": 2**64 - 1}).generation, 2**64 - 1)
+        for generation in (2**64, -1, 1.0, "1"):
+            with self.subTest(generation=generation), self.assertRaises(preview.BridgeError):
+                preview.parse({**good, "generation": generation})
         for change in ({"start_deadline": ""}, {"start_deadline": None}, {"start_deadline": "2026-13-01T00:00:00Z"},
                        {"start_deadline": "2026-08-13T10:00:20"}, {"limits": {}}, {"limits": None}, {"limits": []},
                        {"limits": {**limits, "max_clients": True}}, {"limits": {**limits, "max_clients": 2}},

@@ -65,7 +65,7 @@ FIELDS = {
 }
 LIMITS = {"max_clients": 1, "min_path_entropy_bits": 128, "control_watchdog_ms": 60000}
 STOP_REASONS = ("app_close", "app_cancel", "lease_expired", "start_timeout", "stream_failed", "control_timeout")
-MOMENT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,9})?(Z|[+-]\d\d:\d\d)")
+MOMENT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,9})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)", re.ASCII)
 PRIVATE = [ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 
 
@@ -127,7 +127,7 @@ def parse(value: dict[str, Any]) -> Assignment:
         or not isinstance(lease_id, str)
         or not LEASE_ID.fullmatch(lease_id)
         or type(generation) is not int
-        or generation <= 0
+        or not 1 <= generation < 2**64
         or not _moment(value[f"{operation}_deadline"])
         or (operation == "stop" and value["stop_reason"] not in STOP_REASONS)
         or (operation == "start" and not _limits(value["limits"]))
@@ -162,7 +162,7 @@ class PreviewAgent:
         self._job: Job | None = None
         self._found: Assignment | None = None
         self._released = ""  # 最近一次 Backend 收下了 closed 的租约
-        self._sent: dict[tuple[str, str], dict[str, Any]] = {}  # 报过的内容：重试时原样再报，时间不变
+        self._sent: dict[tuple[str, int, str], dict[str, Any]] = {}  # 报过的内容：重试时原样再报，时间不变
         self._settled = False  # 上次领到的任务办好了，poller 不用等，马上再去领
         self._asked_at = float("-inf")  # 会开预览的页面最近一次来读状态
         self._contact = time.monotonic()
@@ -293,7 +293,7 @@ class PreviewAgent:
     def _report(self, lease: Job | Assignment, what: str, **values: Any) -> bool:
         """报一次，同一件事重试时内容和第一次一样。收下了返回 True，明确不收（状态已经变了）返回 False；没送到就抛，之后再报。"""
         body = {"contract_version": CONTRACT, "generation": lease.generation, **values}
-        body = self._sent.setdefault((lease.lease_id, what), body)
+        body = self._sent.setdefault((lease.lease_id, lease.generation, what), body)
         try:
             self._call("POST", f"calibration-leases/{lease.lease_id}:{what}", body)
         except BridgeError as exc:
@@ -412,6 +412,7 @@ class PreviewAgent:
             return  # 正在开
         why = self._blocked()
         with self._cv:
+            self._sent = {}  # 以前那次没报完的不用再报了
             self._job = Job(found.lease_id, found.generation, 0 if why else secrets.randbelow(2**31 - 1) + 1)
             if why:
                 self._job.ending = STREAM

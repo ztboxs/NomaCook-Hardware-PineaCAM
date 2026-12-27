@@ -301,6 +301,51 @@ class ViewerTest(unittest.TestCase):
             self.assertEqual(self.line.recv(1), b"")
             self.assertEqual(late.wait(5), 1)
             self.assertIn("BlockingIOError", late.stderr.read())
+            self.assertTrue(Path(self.room).exists())  # 是握着锁的那个的，不能删
+
+    def test_lock_file_is_closed_either_way(self) -> None:
+        opened: list[int] = []
+        real = os.open
+
+        def record(path: str, *args: int) -> int:
+            fd = real(path, *args)
+            if path == self.room + ".lock":
+                opened.append(fd)
+            return fd
+
+        line = mock.Mock(address=lambda: "127.0.0.1", cut=lambda _wait: True)
+        with open(self.room + ".lock", "w") as held, mock.patch.object(viewer.recorder, "cv2_encoder"), \
+                mock.patch.object(viewer.os, "open", record):  # fmt: skip
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                viewer.watch(self.room, line, os.getppid(), viewer.Stop())
+            with self.assertRaises(OSError):
+                os.fstat(opened[-1])
+            self.assertTrue(Path(self.room).exists())
+            fcntl.flock(held, fcntl.LOCK_UN)
+            viewer.watch(self.room, line, os.getppid(), viewer.Stop())
+            with self.assertRaises(OSError):
+                os.fstat(opened[-1])
+        self.assertEqual(len(opened), 2)
+        self.assertFalse(Path(self.room).exists())
+
+    def test_request_head_limit_is_exact(self) -> None:
+        def read(size: int, chunk: int, more: bytes = b"") -> bytes:
+            data = [b"GET / HTTP/1.1\r\nX: ".ljust(size - 4, b"a") + b"\r\n\r\n" + more]
+
+            def recv(limit: int) -> bytes:
+                part, data[0] = data[0][: min(limit, chunk)], data[0][min(limit, chunk) :]
+                return part
+
+            return viewer.read_head(mock.Mock(recv=recv))
+
+        for chunk in (4096, 4000, 1000):
+            with self.subTest(chunk):
+                self.assertEqual(len(read(8192, chunk)), 8192)
+                self.assertTrue(read(8192, chunk, b"body"))  # 只算到结束符
+                for size in (8193, 9000):
+                    with self.assertRaises(ConnectionError):
+                        read(size, chunk)
 
     def test_sigterm_and_sigkill_close_the_port(self) -> None:
         for sig in (signal.SIGTERM, signal.SIGKILL):
