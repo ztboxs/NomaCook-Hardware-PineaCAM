@@ -13,13 +13,14 @@ import time
 from dataclasses import replace
 from typing import Any, Callable
 
-from . import preview
+from . import preview, tape
 from .bridge import BridgeLink
 from .controller import Controller
 from .harness import BUSY_NOTICE, FEEDER, Busy, Camera, Harness, Notice, Paths, camera_args, digest, preflight
 from .logs import LogFollower, remove_log
 from .home import Home
 from .owner import OwnerRecord, hold_lock, recover
+from .recording import Recording
 from .screens import CARDS, Button, Page, draw
 from .settings import Settings
 from .speaker import Speaker
@@ -44,6 +45,7 @@ class App:
         home: Home | None = None,
         camera: Camera | None = None,
         speaker: Speaker | None = None,
+        recording: Recording | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -52,6 +54,7 @@ class App:
         self.harness = harness or Harness(self.paths)
         self.camera = camera or Camera(self.paths)
         self.speaker = speaker or Speaker()
+        self.recording = recording or Recording(self.paths)
         self.link = link or BridgeLink()
         self.home = home or Home()
         self.clock = clock
@@ -238,10 +241,11 @@ class App:
         print(f"NomaCook：{title}。{detail}", file=sys.stderr, flush=True)
 
     def _record(self, **values) -> None:  # noqa: ANN003
-        """把 Harness、摄像头进程和跟踪到的进程写进运行记录，下次启动时用来核实归属。"""
-        self.harness.changed = self.camera.changed = False
+        """把 Harness、摄像头进程、录制进程和跟踪到的进程写进运行记录，下次启动时用来核实归属。"""
+        self.harness.changed = self.camera.changed = self.recording.changed = False
         (harness, helpers), (camera, more) = self.harness.record(), self.camera.record()
-        self.owner.update(**values, harness=harness, camera=camera, procs=helpers + more)
+        recorder, rest = self.recording.child.record()
+        self.owner.update(**values, harness=harness, camera=camera, recorder=recorder, procs=helpers + more + rest)
 
     def _apply(self, lines: list[str]) -> None:
         from .logs import parse_line
@@ -296,8 +300,23 @@ class App:
             self._show_picture()
         if self.dirty or now >= self.next_frame:
             self._draw(now)
+        self._check_recording()
         if not self.dirty and controller.auto_restart_due(now) and not self._should_exit():
             self._restart(auto=True)  # 「正在自动重启」已经上屏
+
+    def _check_recording(self) -> None:
+        """录屏开关。没写运行记录（只显示提示就退出）时不管它：不起没有记录的进程。"""
+        recording = self.recording
+        if self.owner.data is None:
+            return
+        recording.poll()
+        if recording.changed:
+            self._record()
+        if recording.waiting and self.drawn is not None and self.still is not None:
+            recording.ui(self.still[1], self.controller.picture)  # 现在屏幕上的这一页
+        if recording.problem:
+            self._report("录屏", recording.problem)
+            recording.problem = ""
 
     def _ready(self) -> bool:
         """现在在手机上点开始，能不能看、能不能说。"""
@@ -345,6 +364,7 @@ class App:
             return
         self.controller.show(page, buttons)
         self.drawn = page
+        self.recording.ui(canvas, self.controller.picture)
         if canvas.panes != self.panes:
             self.panes = canvas.panes
             if self.preview.frame is not None and not self.device.single and not exiting:
@@ -398,6 +418,7 @@ class App:
                 # 上次被强杀的摄像头进程留下的取景画面（只放内存，文件名是自己的）：先删，
                 # 恢复核实不了、提示「请重启」时也不留在内存里。
                 preview.remove(self.paths.preview)
+                tape.close(self.paths.record_room)
                 recover(self.paths, self.harness.term_wait, self.harness.GONE_WAIT)
                 preflight(self.paths)
                 self._claim()
@@ -458,10 +479,11 @@ class App:
         if self.device.is_open:
             # 没收干净时提示留在界面层上，底层先推黑：关界面层时不露出最后一帧画面。
             attempt(lambda: self.device.show_base(None, BLACK))
+        attempt(self.recording.ask)  # 先说一声，停别的时候它就在写结尾
         attempt(self.link.stop)
         attempt(self.speaker.stop)
         clean: list[bool] = []
-        for child in (self.harness, self.camera):
+        for child in (self.harness, self.camera, self.recording):
             attempt(lambda child=child: clean.append(child.stop()))
         attempt(self.device.close)
         if self.harness_started:
@@ -471,7 +493,7 @@ class App:
             attempt(lambda: preview.remove(self.paths.preview))
             attempt(lambda: preview.remove(self.paths.camera_door))
         released = [False]
-        if clean == [True, True]:
+        if clean == [True, True, True]:
             attempt(lambda: released.__setitem__(0, self.busy.release()))
         if released[0]:
             attempt(self.owner.remove)

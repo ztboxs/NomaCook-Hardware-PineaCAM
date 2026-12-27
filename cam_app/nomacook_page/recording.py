@@ -1,0 +1,163 @@
+"""录屏的页面这一侧：看开关、起停录制进程、把界面层交出去。
+
+开关是 /dev/shm/nomacook_record.on，由 scripts/record_cam.py 写和删；放在内存里，重启板子自动回到关闭。没开时
+页面只是每半秒看一眼它在不在：不起进程、不写文件、不拷贝画面，屏幕上也没有任何标记。
+
+一次开关只录一段：录满时长、空间不够或录制进程出了错，要重新 start 才会再录；重新打开 NomaCook 时开关还开着，
+就新起一段。这里的任何错误都只记一行，不往外抛：做菜优先。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from typing import Any, NamedTuple
+
+from . import tape
+from .canvas import Canvas
+from .harness import HERE, Child, Paths
+
+RECORDER = os.path.join(HERE, "recorder.py")
+EVERY = 0.5
+MINUTES, MAX_MINUTES = 90, 600
+
+
+class Switch(NamedTuple):
+    ident: str
+    minutes: int
+
+
+def read_switch(path: str) -> Switch | None:
+    """开着返回这次的编号和时长。只认自己（root）建的普通文件：链接、别人建的、别人能写的都当没开。"""
+    try:
+        # O_NONBLOCK：万一是个管道，也不会卡住页面。
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_nlink != 1:
+            return None
+        value = json.loads(os.read(fd, 1024))
+        ident, minutes = value["id"], value["minutes"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    finally:
+        os.close(fd)
+    if not (isinstance(ident, str) and ident.isalnum() and type(minutes) is int and 0 < minutes <= MAX_MINUTES):
+        return None
+    return Switch(ident, minutes)
+
+
+class Recorder(Child):
+    """录制进程（recorder.py）。它没有子进程，不用每秒去翻一遍 /proc。"""
+
+    switch = Switch("", MINUTES)
+
+    def command(self) -> list[str]:
+        paths = self.paths
+        return [sys.executable, RECORDER, paths.record_room, paths.record_status, paths.recordings,
+                self.switch.ident, str(self.switch.minutes)]  # fmt: skip
+
+    def start(self, switch: Switch) -> None:
+        self.switch = switch
+        self._spawn(stdout=subprocess.DEVNULL)
+
+    def track(self) -> None:
+        pass
+
+    def reap(self) -> bool:
+        """停了没有。只看不等：到时还没退出就强制，下一次再来看。"""
+        if self._status() is None:
+            if self.stopping and self.settled() and self.process is not None:
+                self.process.kill()
+            return False
+        return True
+
+
+class Recording:
+    def __init__(self, paths: Paths, child: Recorder | None = None) -> None:
+        self.paths = paths
+        self.child = child or Recorder(paths)
+        self.live = False  # 正在录：界面变了要交出去
+        self.waiting = False  # 刚开始录，屏幕上现在这一页还没交出去
+        self.changed = False  # 录制进程有变化，要写进运行记录
+        self.problem = ""  # 要写进 last_run.log 的一行
+        self._told = False  # 这一段里「有一张界面没录上」说过没有
+        self._used = ""  # 已经录过的那次开关
+        self._next = 0.0
+        self._seq = 0
+
+    def poll(self) -> None:
+        """主循环每圈调用，每半秒真正看一次。不等任何东西。"""
+        now = time.monotonic()
+        if now < self._next:
+            return
+        self._next = now + EVERY
+        try:
+            self._check(read_switch(self.paths.record_switch))
+        except Exception as exc:
+            self._give_up(f"录屏出错（{type(exc).__name__}）")
+
+    def _check(self, switch: Switch | None) -> None:
+        child = self.child
+        if child.process is not None:
+            if child.reap():
+                code, asked = child._status(), child.stopping
+                child.stop()
+                self._close()
+                self.changed = True
+                if code != 0 and not asked:
+                    self.problem = f"录制进程意外停了（退出码 {code}），做菜照常，要再录请重新 start"
+            elif not child.stopping and (switch is None or switch.ident != self._used):
+                self._close()
+                child.ask()
+        elif switch is not None and switch.ident != self._used and child.clean:
+            self._used = switch.ident
+            tape.close(self.paths.record_room)
+            os.mkdir(self.paths.record_room, 0o700)
+            child.start(switch)
+            self.live = self.waiting = self.changed = True
+            self._told = False
+
+    def _close(self) -> None:
+        self.live = self.waiting = False
+        tape.close(self.paths.record_room)
+
+    def _give_up(self, why: str) -> None:
+        self._close()
+        self.problem = why
+
+    def ui(self, canvas: Canvas, picture: bool) -> None:
+        """刚上屏的这一页。没在录时什么都不做。"""
+        if not self.live:
+            return
+        t = time.monotonic_ns()
+        self.waiting = False
+        self._seq += 1
+        try:
+            form, data = canvas.pixels()
+            meta: dict[str, Any] = {
+                "seq": self._seq, "t": t, "format": form, "width": canvas.width, "height": canvas.height,
+                "picture": bool(picture), "panes": canvas.panes,
+            }  # fmt: skip
+            tape.put(self.paths.record_room, tape.UI, meta, data)
+        except Exception as exc:  # 交不出去就少录这一张，序号会记下来
+            if not self._told:
+                self._told = True
+                self.problem = f"有界面没录上（{type(exc).__name__}）"
+
+    def ask(self) -> None:
+        self.live = False
+        self.child.ask()
+
+    def stop(self) -> bool:
+        """退出时：等它写好结尾，删掉交接目录。"""
+        self.live = False
+        clean = self.child.stop()
+        tape.close(self.paths.record_room)
+        return clean

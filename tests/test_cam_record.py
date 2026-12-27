@@ -1,0 +1,666 @@
+"""录屏：没开时什么都不多做；开停、丢帧、录制进程死掉、空间不够都不影响做菜；录像文件截断也能用；合成按真实时间。"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import io
+import json
+import os
+import random
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+for folder in ("cam_app", "tests", "scripts"):
+    sys.path.insert(0, str(ROOT / folder))
+
+import record_cam  # noqa: E402
+from nomacook_page import camera_host, preview, recorder, tape  # noqa: E402
+from nomacook_page import runner as runner_module  # noqa: E402
+from nomacook_page.canvas import RecordingCanvas  # noqa: E402
+from nomacook_page.harness import Camera, Harness, Notice  # noqa: E402
+from nomacook_page.home import Home  # noqa: E402
+from nomacook_page.owner import recover  # noqa: E402
+from nomacook_page.recording import RECORDER, Recorder, Recording, read_switch  # noqa: E402
+from nomacook_page.runner import App  # noqa: E402
+from test_cam_harness import FakeDevice, FakeLink, _gone, write_proc  # noqa: E402
+from test_cam_recovery import Case  # noqa: E402
+from test_cam_voice import IDLE, FakeSpeaker, cooking  # noqa: E402
+
+SECOND = 1_000_000_000
+
+# 真实的录制进程，只把压 JPEG 换掉（电脑上不一定有 Pillow）；FREE 是假的剩余空间。
+CHILD = (
+    "import os, sys; sys.path.insert(0, os.environ['CAM']); from nomacook_page import recorder; "
+    "recorder.jpeg_encoder = lambda: lambda w, h, data: bytes(data); "
+    "recorder.free_space = lambda folder: int(open(os.environ['FREE']).read()); "
+    "sys.exit(recorder.main(sys.argv[1:]))"
+)
+
+
+def read_tape(path: str | Path) -> list[tape.Entry]:
+    with open(path, "rb") as file:
+        return list(tape.entries(file))
+
+
+def pixels(value: int = 0) -> tuple[str, bytes]:
+    return "BGRA", bytes([value]) * (640 * 480 * 4)
+
+
+class SwitchTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.path = self.base / "on"
+
+    def write(self, value: object = None) -> None:
+        self.path.write_text(json.dumps(value or {"id": "a1", "minutes": 90}))
+        self.path.chmod(0o600)
+
+    def test_only_our_own_plain_file_counts(self) -> None:
+        self.assertIsNone(read_switch(str(self.path)))
+        self.write()
+        self.assertEqual(read_switch(str(self.path)), ("a1", 90))
+        self.path.chmod(0o666)
+        self.assertIsNone(read_switch(str(self.path)), "别人能写")
+        self.path.chmod(0o600)
+        with mock.patch("os.geteuid", return_value=os.geteuid() + 1):
+            self.assertIsNone(read_switch(str(self.path)), "别人建的")
+        link = self.base / "link"
+        link.symlink_to(self.path)
+        self.assertIsNone(read_switch(str(link)))
+        os.link(self.path, self.base / "hard")
+        self.assertIsNone(read_switch(str(self.path)), "硬链接")
+        self.path.unlink()
+        os.mkfifo(self.path, 0o600)
+        self.assertIsNone(read_switch(str(self.path)))  # 也不会卡住
+
+    def test_bad_content_means_off(self) -> None:
+        for value in ([1], {"id": "a"}, {"id": "../x", "minutes": 9}, {"id": "a", "minutes": 0}, {"id": "a", "minutes": True}):
+            with self.subTest(value=value):
+                self.write(value)
+                self.assertIsNone(read_switch(str(self.path)))
+
+
+class TapeTest(unittest.TestCase):
+    def test_cut_or_damaged_file_is_good_up_to_there(self) -> None:
+        bodies = [b"a" * 5, b"", b"c" * 9]
+        raw = b"".join(tape.entry(tape.PICTURE, n, n * 10, body) for n, body in enumerate(bodies))
+        ends = [tape.HEAD.size + 5, 2 * tape.HEAD.size + 5, 3 * tape.HEAD.size + 14]
+        for size in range(len(raw) + 1):
+            whole = sum(end <= size for end in ends)
+            for tail in (b"", b"\0" * 50):  # 断电后末尾常常是一段 0
+                got = list(tape.entries(io.BytesIO(raw[:size] + tail)))
+                self.assertEqual([entry.body for entry in got], bodies[:whole], (size, tail[:1]))
+        for at in range(ends[0], ends[1]):  # 第二条里任何一个字节坏了
+            bad = bytearray(raw)
+            bad[at] ^= 1
+            self.assertEqual(len(list(tape.entries(io.BytesIO(bytes(bad))))), 1, at)
+
+    def test_screen_stores_only_changed_rows(self) -> None:
+        rng = random.Random(1)
+        meta = {"format": "BGRA", "width": 16, "height": 12, "picture": True, "panes": []}
+        first = bytes(rng.randrange(256) for _ in range(16 * 12 * 4))
+        second = first[: 5 * 64] + bytes(64) + first[6 * 64 :]
+        wide = {**meta, "width": 32, "height": 6}
+        writer, reader, sizes = tape.Screen(), tape.Screen(), []
+        for about, data in ((meta, first), (meta, second), (meta, second), (wide, first), (meta, first)):
+            body = writer.encode(about, data)
+            sizes.append(len(body))
+            reader.decode(body)
+            self.assertEqual((bytes(reader.data), reader.meta), (data, about))
+        self.assertLess(max(sizes[1:3]), sizes[0] // 4)
+        self.assertGreater(min(sizes[3:]), sizes[0] // 2)  # 尺寸变了就整张存
+
+
+class HandoverTest(unittest.TestCase):
+    """摄像头进程这一侧：真实的 forward，喂固定的帧流。"""
+
+    W, H = 8, 6
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.room = str(self.base / "record")
+        self.frames = [bytes([n]) * (self.W * self.H * 3) for n in range(7)]
+        self.stream = b"".join(struct.pack("<I", len(frame)) + frame for frame in self.frames)
+
+    def forward(self, source=None) -> bytes:  # noqa: ANN001
+        ours, theirs = socket.socketpair()
+        read, write = os.pipe()
+        listener = socket.socket()
+        for item in (ours, theirs, listener):
+            self.addCleanup(item.close)
+        host = camera_host.Host(listener, [], os.getppid())
+        host.client = camera_host.Client(ours, write)
+        camera_host.forward(source or io.BytesIO(self.stream), host, self.W, self.H, str(self.base / "p.rgb"), self.room)
+        host.drop()
+        with os.fdopen(read, "rb") as file:
+            return file.read()
+
+    def test_off_means_no_copy_no_file(self) -> None:
+        with mock.patch.object(tape, "put", side_effect=AssertionError) as put:
+            self.assertEqual(self.forward(), self.stream)
+        put.assert_not_called()
+        self.assertEqual(os.listdir(self.base), ["p.rgb"])
+
+    def test_every_whole_frame_is_offered_and_only_the_latest_is_kept(self) -> None:
+        os.mkdir(self.room, 0o700)
+        seen: list[tuple] = []
+        real = tape.put
+
+        def put(room: str, name: str, meta: dict, data: bytes) -> None:
+            seen.append((meta["seq"], meta["width"], meta["height"], meta["t"], data))
+            real(room, name, meta, data)
+
+        before = time.monotonic_ns()
+        with mock.patch.object(tape, "put", put):
+            self.assertEqual(self.forward(), self.stream)  # 给 Harness 的一个字节都不差
+        self.assertEqual([(s[0], *s[1:3], s[4]) for s in seen], [(n, 8, 6, frame) for n, frame in enumerate(self.frames)])
+        times = [before, *(s[3] for s in seen), time.monotonic_ns()]
+        self.assertEqual(times, sorted(times))
+        self.assertEqual(os.listdir(self.room), ["frame"])  # 没人取也不攒
+        meta, data = tape.Slot(self.room, tape.FRAME).take()
+        self.assertEqual((meta["seq"], bytes(data)), (6, self.frames[6]))
+
+    def test_recorder_trouble_never_reaches_harness(self) -> None:
+        os.mkdir(self.room, 0o700)
+        with mock.patch.object(tape, "put", side_effect=OSError):
+            self.assertEqual(self.forward(), self.stream)
+
+    def test_someone_elses_directory_or_link_is_not_used(self) -> None:
+        real = self.base / "other"
+        real.mkdir()
+        os.symlink(real, self.room)
+        self.assertEqual(self.forward(), self.stream)
+        self.assertEqual(os.listdir(real), [])
+        tape.close(self.room)
+        self.assertTrue(os.path.islink(self.room))  # 也不删
+
+    def test_close_even_if_a_write_was_in_flight(self) -> None:
+        os.mkdir(self.room, 0o700)
+        tape.put(self.room, tape.UI, {}, b"x")
+        Path(self.room, "frame.1.tmp").write_bytes(b"half")
+        tape.close(self.room)
+        self.assertEqual(os.listdir(self.base), [])
+        tape.close(self.room)  # 不在也不出错
+
+
+class RecorderTest(unittest.TestCase):
+    """录制进程的逻辑，在本进程里跑。"""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.room = str(self.base / "record")
+        os.mkdir(self.room, 0o700)
+        self.folder = self.base / "recordings"
+        self.free = 100 << 30
+        self.sleep = lambda: None
+        for patch in (
+            mock.patch.object(recorder, "jpeg_encoder", lambda: lambda w, h, data: bytes(data)),
+            mock.patch.object(recorder, "free_space", lambda _folder: self.free),
+            mock.patch.object(recorder.time, "sleep", lambda _seconds: self.sleep()),
+            mock.patch.object(recorder, "say"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def frame(self, seq: int, t: int) -> None:
+        tape.put(self.room, tape.FRAME, {"seq": seq, "t": t, "width": 2, "height": 1}, bytes([seq]) * 6)
+
+    def run_with(self, *steps, minutes: int = 1) -> recorder.Recorder:  # noqa: ANN002
+        """录制进程每次没东西可取、要歇一下时走一步，走完就让它停。"""
+        worker = recorder.Recorder(self.room, str(self.base / "status"), str(self.folder), "a1", minutes)
+        left = list(steps)
+
+        def sleep() -> None:
+            if left:
+                left.pop(0)()
+            else:
+                worker.asked = True
+
+        self.sleep = sleep
+        self.code = worker.run()
+        return worker
+
+    def status(self) -> dict:
+        return json.loads((self.base / "status").read_text())
+
+    def test_dropped_frames_are_counted_not_queued(self) -> None:
+        def burst() -> None:
+            for seq in (2, 3, 4):
+                self.frame(seq, seq * 10)
+
+        # 最后一步：摄像头重开过，序号从头来，时间照样往前走，不算丢。
+        worker = self.run_with(lambda: self.frame(1, 10), burst, lambda: self.frame(5, 50), lambda: self.frame(0, 60))
+        got = [entry for entry in read_tape(worker.path) if entry.kind == tape.PICTURE]
+        self.assertEqual([(e.seq, e.t, e.body[0]) for e in got], [(1, 10, 1), (4, 40, 4), (5, 50, 5), (0, 60, 0)])
+        self.assertEqual((worker.frames, worker.dropped), (4, 2))
+        self.assertEqual((self.status()["dropped"], self.status()["state"]), (2, "finished"))
+
+    def test_files_are_private_and_never_follow_links(self) -> None:
+        self.folder.mkdir(mode=0o755)
+        worker = self.run_with()
+        self.assertEqual(stat.S_IMODE(self.folder.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(worker.path).st_mode), 0o600)
+        self.assertEqual([entry.kind for entry in read_tape(worker.path)], [tape.START, tape.END])
+        again = self.run_with()
+        self.assertNotEqual(again.path, worker.path)
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        self.folder = self.base / "link"
+        self.folder.symlink_to(elsewhere)
+        self.run_with()
+        self.assertEqual((self.code, self.status()["state"], os.listdir(elsewhere)), (1, "failed", []))
+
+    def test_low_space_stops_by_itself(self) -> None:
+        clock = [time.monotonic()]
+
+        def fill() -> None:
+            self.free = recorder.FREE_MIN - 1
+            clock[0] += 2
+
+        with mock.patch.object(recorder.time, "monotonic", lambda: clock[0]):
+            worker = self.run_with(lambda: self.frame(1, 10), fill, lambda: self.fail("没有停"))
+        self.assertEqual((self.code, worker.reason, worker.frames), (0, "剩余空间不够", 1))
+        self.assertEqual(json.loads(read_tape(worker.path)[-1].body), {"reason": "剩余空间不够"})
+        # 一开始就不够：不建文件。
+        before = os.listdir(self.folder)
+        self.run_with()
+        self.assertEqual((self.status()["reason"], os.listdir(self.folder)), ("剩余空间不够", before))
+
+    def test_longest_time(self) -> None:
+        clock = [100.0]
+        with mock.patch.object(recorder.time, "monotonic", lambda: clock[0]):
+            worker = self.run_with(lambda: clock.__setitem__(0, 100 + 119), lambda: clock.__setitem__(0, 100 + 120),
+                                   lambda: self.fail("没有停"), minutes=2)
+        self.assertEqual(worker.reason, "录满 2 分钟")
+
+    def test_full_card_leaves_only_whole_entries(self) -> None:
+        real = preview.write_all
+
+        def write_all(fd: int, data: bytes) -> None:
+            if data[4:5] == tape.PICTURE:
+                real(fd, data[:20])
+                raise OSError(28, "No space left on device")
+            real(fd, data)
+
+        with mock.patch.object(preview, "write_all", write_all):
+            real_put = tape.pack({"seq": 1, "t": 10, "width": 2, "height": 1}) + bytes(6)
+            worker = self.run_with(lambda: Path(self.room, "frame").write_bytes(real_put), lambda: self.fail("没有停"))
+        self.assertIn("写不进去", worker.reason)
+        self.assertEqual([entry.kind for entry in read_tape(worker.path)], [tape.START, tape.END])
+
+    def test_missing_pillow_is_reported(self) -> None:
+        with mock.patch.object(recorder, "jpeg_encoder", side_effect=ImportError):
+            self.run_with()
+        self.assertEqual((self.code, self.status()["state"]), (1, "failed"))
+        self.assertFalse(self.folder.exists())
+
+    def test_single_layer_is_visible_in_status(self) -> None:
+        meta = {"seq": 1, "t": 5, "format": "RGB", "width": 4, "height": 2, "picture": True, "panes": []}
+        self.run_with(lambda: tape.put(self.room, tape.UI, meta, bytes(24)))
+        self.assertTrue(self.status()["single"])
+        self.assertIn("单层显示", record_cam.describe(self.status()))
+
+    def test_never_imports_maix(self) -> None:
+        # 板上实测：另一个进程用 MaixPy 编码会重新配置芯片的公共内存池。
+        for name in ("recorder.py", "tape.py", "preview.py"):
+            tree = ast.parse((ROOT / "cam_app" / "nomacook_page" / name).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+                self.assertFalse([n for n in names if n.split(".")[0] in {"maix", "maix_device"}], name)
+
+
+class AppTest(Case):
+    """真实主循环、真实摄像头进程和录制进程；屏幕、Bridge、Harness 是假的。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.free = self.base / "free"
+        self.free.write_text(str(100 << 30))
+        for patch in (
+            mock.patch.dict(os.environ, {"CAM": str(ROOT / "cam_app"), "FREE": str(self.free)}),
+            mock.patch.object(RecordingCanvas, "pixels", lambda _canvas: pixels(), create=True),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.spawned: list[subprocess.Popen] = []
+
+    def spawn(self, argv: list[str], **options) -> subprocess.Popen:  # noqa: ANN003
+        """录制进程换成带假压缩的那一个，别的照旧；写进模拟的 /proc。"""
+        real = [sys.executable, "-c", CHILD, *argv[2:]] if RECORDER in argv else argv
+        process = subprocess.Popen(real, **options)
+        write_proc(self.proc, process.pid, "python3", os.getpid(), 7100, group=process.pid, session=process.pid, cmdline=argv)
+        if RECORDER in argv:
+            self.spawned.append(process)
+        return process
+
+    def turn_on(self, ident: str = "a1", minutes: int = 90) -> bool:
+        preview.atomic(self.paths.record_switch, json.dumps({"id": ident, "minutes": minutes}).encode())
+        return True
+
+    def turn_off(self) -> bool:
+        os.unlink(self.paths.record_switch)
+        return True
+
+    def play(self, *steps, status: dict = IDLE) -> App:  # noqa: ANN002
+        self.link = FakeLink(status)
+        self.device = FakeDevice(frames=10**6)
+        child = Recorder(self.paths, popen=self.spawn, term_wait=2.0, guard=False)
+        self.app = App(self.device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=self.link,
+                       home=Home(enabled=False), speaker=FakeSpeaker(), recording=Recording(self.paths, child),
+                       camera=Camera(self.paths, popen=self.spawn, term_wait=2.0, guard=False), sleep=lambda _s: time.sleep(0.005))
+        left = list(steps)
+
+        def until() -> bool:
+            if left and self.device.turns > 1 and left[0]():
+                left.pop(0)
+            return not left or time.monotonic() > deadline
+
+        deadline = time.monotonic() + 12
+        self.device.until = until
+        self.err = io.StringIO()
+        with contextlib.redirect_stderr(self.err):
+            self.app.run()
+        self.assertEqual(left, [], "没走完")
+        self.assertFalse(Path(self.paths.busy).exists())
+        self.assertFalse(Path(self.paths.owner).exists())
+        self.assertFalse(Path(self.paths.record_room).exists())
+        self.assertFalse(Path(self.paths.record_room + ".old").exists())
+        for process in self.spawned:
+            self.assertTrue(_gone(process.pid))
+        return self.app
+
+    def turns(self, count: int):  # noqa: ANN201
+        until: list[int] = []
+
+        def step() -> bool:
+            until[:] = until or [self.device.turns + count]
+            return self.device.turns >= until[0]
+
+        return step
+
+    def recorded(self, count: int, spawned: int = 1):  # noqa: ANN201
+        """第几次录制已经写了这么多帧。"""
+        def step() -> bool:
+            files = self.files()
+            return len(self.spawned) >= spawned and len(files) >= spawned and sum(
+                entry.kind == tape.PICTURE for entry in read_tape(files[spawned - 1])
+            ) >= count
+
+        return step
+
+    def files(self) -> list[Path]:
+        return sorted(Path(self.paths.recordings).glob("*.ncr"), key=lambda path: path.stat().st_ino)
+
+    def stopped(self) -> bool:
+        return self.app.recording.child.process is None
+
+    def test_off_starts_nothing_and_writes_nothing(self) -> None:
+        with mock.patch.object(RecordingCanvas, "pixels", side_effect=AssertionError), \
+                mock.patch.object(tape, "put", side_effect=AssertionError):
+            self.play(self.turns(150), status=cooking())
+        self.assertEqual(self.spawned, [])
+        self.assertEqual([path.name for path in self.base.iterdir() if "record" in path.name], [])
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_start_and_stop_while_running(self) -> None:
+        def on_record() -> bool:
+            owner = json.loads(Path(self.paths.owner).read_text())
+            self.assertEqual(owner["recorder"][0], self.spawned[0].pid)
+            self.assertIn(RECORDER, owner["recorder"][2])
+            self.assertEqual(stat.S_IMODE(os.stat(self.paths.record_room).st_mode), 0o700)
+            return True
+
+        def off_record() -> bool:
+            self.assertIsNone(json.loads(Path(self.paths.owner).read_text())["recorder"])
+            self.assertFalse(Path(self.paths.record_room).exists())
+            return True
+
+        self.play(self.turns(20), self.turn_on, self.recorded(5), on_record, self.turn_off, self.stopped, off_record,
+                  self.turns(20), lambda: self.turn_on("b2"), self.recorded(3, 2), status=cooking())
+        self.assertEqual(len(self.cameras()), 1)  # 摄像头、屏幕、语音都没动
+        self.assertEqual(self.device.trace.count("open"), 1)
+        self.assertEqual(self.starts(), 1)
+        self.assertEqual(len(self.spawned), 2)
+        for path in self.files():
+            entries = read_tape(path)
+            self.assertEqual((entries[0].kind, entries[-1].kind), (tape.START, tape.END))  # 第二段是退出时收的尾
+            self.assertEqual(json.loads(entries[-1].body)["reason"], "正常停止")
+            screens = [entry for entry in entries if entry.kind == tape.SCREEN]
+            self.assertGreaterEqual(len(screens), 1)  # 开录时屏幕没变，也有当时那一页
+
+    def test_screen_changes_are_recorded_with_their_glass(self) -> None:
+        self.play(self.turn_on, self.recorded(2), lambda: setattr(self.link, "status", cooking()) or True,
+                  lambda: self.app.controller.voice.link == "ready", self.turns(30), status=cooking(state="not_started"))
+        entries = [entry for entry in read_tape(self.files()[0]) if entry.kind == tape.SCREEN]
+        self.assertGreater(len(entries), 1)
+        self.assertEqual([entry.t for entry in entries], sorted(entry.t for entry in entries))
+        panes = [tape.unpack(entry.body)[0]["panes"] for entry in entries]
+        self.assertEqual(panes[-1], [list(pane) for pane in self.app.panes])
+        self.assertTrue(any(panes))
+
+    def test_killed_recorder_does_not_touch_cooking(self) -> None:
+        def kill() -> bool:
+            os.kill(self.spawned[0].pid, signal.SIGKILL)
+            return True
+
+        drawn: list[int] = []
+        self.play(self.turn_on, self.recorded(3), kill, self.stopped, lambda: drawn.append(self.app.preview.frame.seq) or True,
+                  self.turns(150), lambda: self.app.preview.frame.seq > drawn[0] and self.app.controller.voice.link == "ready",
+                  status=cooking())
+        self.assertEqual(len(self.spawned), 1)  # 不自己反复拉起
+        self.assertEqual((self.starts(), len(self.cameras())), (1, 1))
+        self.assertIn("录制进程意外停了", self.err.getvalue())
+        self.assertGreaterEqual(len(read_tape(self.files()[0])), 4)  # 已经录下的能用
+
+    def test_frozen_recorder_never_blocks_the_page(self) -> None:
+        slow: list[float] = []
+
+        def freeze() -> bool:
+            os.kill(self.spawned[0].pid, signal.SIGSTOP)  # 像卡在存储上：不取，也不理 SIGTERM
+            frame = self.app.frame
+
+            def timed() -> None:
+                began = time.monotonic()
+                frame()
+                slow.append(time.monotonic() - began)
+
+            self.app.frame = timed
+            return True
+
+        self.play(self.turn_on, self.recorded(3), freeze, self.turns(50), self.turn_off, self.stopped, self.turns(20), status=cooking())
+        self.assertLess(max(slow), 0.5)
+        self.assertEqual(self.spawned[0].returncode, -signal.SIGKILL)
+
+    def test_cannot_start_is_only_a_line_in_the_log(self) -> None:
+        with mock.patch.object(Recorder, "start", side_effect=OSError):
+            self.play(self.turn_on, self.turns(150), status=cooking())
+        self.assertEqual(self.err.getvalue().count("录屏出错（OSError）"), 1)
+        self.assertEqual(self.starts(), 1)
+
+    def test_low_space_ends_it_and_waits_for_a_new_start(self) -> None:
+        self.play(self.turn_on, self.recorded(2), lambda: self.free.write_text("1") > 0, self.stopped, self.turns(150))
+        self.assertEqual(len(self.spawned), 1)
+        self.assertNotIn("意外", self.err.getvalue())
+        self.assertEqual(json.loads(read_tape(self.files()[0])[-1].body)["reason"], "剩余空间不够")
+
+    def test_reopening_with_the_switch_on_starts_a_new_one(self) -> None:
+        self.turn_on()
+        for count in (1, 2):
+            self.play(self.recorded(2, count))
+            self.assertEqual(len(self.files()), count)
+
+    def test_nothing_starts_without_a_run_record(self) -> None:
+        # 只显示提示就退出的那条路：没有运行记录，不起进程。
+        self.turn_on()
+        os.unlink(self.paths.binding)
+        self.device = FakeDevice(frames=200)
+        with mock.patch.object(runner_module.App, "_shutdown"):
+            app = App(self.device, self.paths, link=FakeLink(IDLE), home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
+            app.run()
+        os.close(app.lock)
+        self.assertIsNone(app.recording.child.process)
+
+    def test_terminal_script(self) -> None:
+        said: list[str] = []
+        run = (
+            "import json, sys; sys.path[:0] = [{0!r}, {1!r}]; import record_cam; from nomacook_page.harness import Paths; "
+            "paths = Paths(**json.loads(sys.argv[2])); record_cam.free_space = lambda f: 100 << 30; "
+            "print(record_cam.start(paths, 90) if sys.argv[1] == 'start' else record_cam.stop(paths) if sys.argv[1] == 'stop' "
+            "else record_cam.show(paths))"
+        ).format(str(ROOT / "scripts"), str(ROOT / "cam_app"))
+
+        def terminal(command: str):  # noqa: ANN202
+            """像负责人那样在另一个终端里运行，页面这边照常转。"""
+            job: list[subprocess.Popen] = []
+
+            def step() -> bool:
+                if not job:
+                    job.append(subprocess.Popen([sys.executable, "-c", run, command, json.dumps(self.paths.__dict__)],
+                                                stdout=subprocess.PIPE, text=True))
+                if job[0].poll() is None:
+                    return False
+                said.append(job[0].stdout.read())
+                job[0].stdout.close()
+                return True
+
+            return step
+
+        self.play(terminal("status"), terminal("start"), terminal("start"), self.recorded(3), terminal("status"), terminal("stop"), terminal("stop"))
+        self.assertIn("还没录过", said[0])
+        self.assertIn("开始录了", said[1])
+        self.assertIn("已经开着", said[2])
+        self.assertIn("正在录", said[3])
+        self.assertIn(str(self.files()[0]), said[3])
+        self.assertIn("正常停止", said[4])
+        self.assertIn("本来就没开", said[5])
+
+
+class ScriptTest(Case):
+    def test_start_without_page_and_low_space(self) -> None:
+        with mock.patch.object(record_cam, "free_space", return_value=recorder.FREE_MIN - 1):
+            with self.assertRaises(SystemExit):
+                record_cam.start(self.paths, 90, 0)
+        self.assertFalse(Path(self.paths.record_switch).exists())
+        with mock.patch.object(record_cam, "free_space", return_value=recorder.FREE_MIN):
+            self.assertIn("打开后自动开始", record_cam.start(self.paths, 90, 0))
+        self.assertEqual(stat.S_IMODE(os.stat(self.paths.record_switch).st_mode), 0o600)
+        self.assertEqual(read_switch(self.paths.record_switch).minutes, 90)
+
+    def test_dead_recorder_and_restart_after_auto_stop(self) -> None:
+        status = {"id": "a1", "state": "recording", "reason": "", "file": "x.ncr", "bytes": 1, "seconds": 9.0, "updated": time.monotonic() - 60,
+                  "frames": 1, "dropped": 0, "screens": 1, "screens_dropped": 0, "single": False, "free": 1}  # fmt: skip
+        Path(self.paths.record_status).write_text(json.dumps(status))
+        self.assertIn("没有写结尾", record_cam.show(self.paths))
+        # 上一段自己停了、开关还开着：直接 start 就新起一段，不用先 stop。
+        preview.atomic(self.paths.record_switch, b'{"id": "a1", "minutes": 90}')
+        with mock.patch.object(record_cam, "free_space", return_value=recorder.FREE_MIN):
+            record_cam.start(self.paths, 90, 0)
+        self.assertNotEqual(read_switch(self.paths.record_switch).ident, "a1")
+
+
+class RecoveryTest(Case):
+    def test_left_over_recorder_is_verified_then_ended(self) -> None:
+        argv = [sys.executable, RECORDER, "room"]
+        ours = self.sleeper(start_new_session=True)
+        write_proc(self.proc, ours.pid, "python3", 1, 8100, group=ours.pid, session=ours.pid, cmdline=argv)
+        self.record(recorder=[ours.pid, "8100", "\0".join(argv) + "\0"])
+        threading.Thread(target=ours.wait).start()  # 收掉退出的子进程，不留僵尸
+        recover(self.paths, 1.0, 1.0)
+        self.assertEqual(ours.wait(2), -signal.SIGTERM)
+        # 命令行不是录制进程的：不动它。
+        other = self.sleeper(start_new_session=True)
+        write_proc(self.proc, other.pid, "python3", 1, 8101, group=other.pid, session=other.pid, cmdline=["python3", "x.py"])
+        self.record(recorder=[other.pid, "8101", "python3\0x.py\0"])
+        with self.assertRaises(Notice):
+            recover(self.paths, 0.2, 0.2)
+        self.assertIsNone(other.poll())
+
+
+class ComposeTest(unittest.TestCase):
+    """时间戳 → 30 fps。需要 Pillow。"""
+
+    def setUp(self) -> None:
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        import compose_recording
+
+        self.tool = compose_recording
+
+    def jpeg(self, color: tuple[int, int, int]) -> bytes:
+        return recorder.jpeg_encoder()(16, 12, memoryview(bytes(color) * (16 * 12)))
+
+    def film(self, frames, screens=(), end: float | None = None) -> io.BytesIO:  # noqa: ANN001
+        """frames：(秒, 序号, 颜色)；screens：(秒, 透明度, 有没有画面)。"""
+        base, screen = 50 * SECOND, tape.Screen()
+        raw = tape.entry(tape.START, 0, base, b"{}")
+        for number, (t, alpha, picture) in enumerate(screens):
+            meta = {"format": "BGRA", "width": 640, "height": 480, "picture": picture, "panes": []}
+            body = screen.encode(meta, bytes([0, 0, 255, alpha]) * (640 * 480))
+            raw += tape.entry(tape.SCREEN, number, base + int(t * SECOND), body)
+        for t, seq, color in frames:
+            raw += tape.entry(tape.PICTURE, seq, base + int(t * SECOND), self.jpeg(color))
+        if end is not None:
+            raw += tape.entry(tape.END, 0, base + int(end * SECOND), b'{"reason": "ok"}')
+        return io.BytesIO(raw)
+
+    def colors(self, film: io.BytesIO) -> tuple[list, list]:
+        found = self.tool.index(film)
+        middle = (480 * 1280 + 640) * 3
+        pairs = [(a[middle : middle + 3], b[middle : middle + 3]) for a, b in self.tool.render(film, found)]
+        near = [[tuple(round(v / 51) for v in pixel) for pixel in side] for side in zip(*pairs)]
+        return near[0], near[1]
+
+    def test_dropped_frames_hold_instead_of_speeding_up(self) -> None:
+        red, green = (255, 0, 0), (0, 255, 0)
+        film = self.film([(0, 0, red), (0.1, 1, green), (1.0, 14, red)], end=1.5)
+        found = self.tool.index(film)
+        self.assertEqual((found.dropped, found.seconds, found.lost), (12, 1.5, 0))
+        screen, clean = self.colors(film)
+        self.assertEqual(clean, [(5, 0, 0)] * 3 + [(0, 5, 0)] * 27 + [(5, 0, 0)] * 15)
+        self.assertEqual(screen, clean)
+        self.assertIn("最长间隔：0.90 秒", self.tool.summary(Path("x"), found))
+
+    def test_screen_layer_follows_its_own_clock(self) -> None:
+        film = self.film([(0, 0, (0, 0, 0))], [(0, 0, True), (0.2, 255, True), (0.5, 0, False)], end=1.0)
+        screen, clean = self.colors(film)
+        dark = tuple(round(v / 51) for v in self.tool.UNDER)
+        self.assertEqual(screen, [(0, 0, 0)] * 6 + [(5, 0, 0)] * 9 + [dark] * 15)
+        self.assertEqual(clean, [(0, 0, 0)] * 30)
+
+    def test_cut_file_is_composed_up_to_the_cut(self) -> None:
+        whole = self.film([(n / 15, n, (9, 9, 9)) for n in range(31)], end=3).getvalue()
+        film = io.BytesIO(whole[:-60])
+        found = self.tool.index(film)
+        self.assertEqual((len(found.frames), found.reason), (30 + (found.lost < 100), ""))
+        self.assertAlmostEqual(found.seconds, 2, delta=0.1)
+        self.assertIn("没有结尾", self.tool.summary(Path("x"), found))
+
+    def test_single_layer_page_is_shown_as_it_was(self) -> None:
+        film = self.film([(0, 0, (0, 0, 0))], end=0.1).getvalue()
+        meta = {"format": "RGB", "width": 640, "height": 480, "picture": True, "panes": []}
+        film += tape.entry(tape.SCREEN, 0, 50 * SECOND, tape.Screen().encode(meta, bytes([0, 0, 255]) * (640 * 480)))
+        self.assertEqual(set(self.colors(io.BytesIO(film))[0]), {(0, 0, 5)})
+
+
+if __name__ == "__main__":
+    unittest.main()

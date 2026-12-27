@@ -1,6 +1,6 @@
 """摄像头进程：NomaCook 打开期间一直开着，页面取景和 Harness 看画面都从它这里拿。
 
-    python3 camera_host.py <socket> <取景文件> <官方 feeder> [宽 高] [--fps N] [--hmirror] [--vflip]
+    python3 camera_host.py <socket> <取景文件> <录屏交接目录> <官方 feeder> [宽 高] [--fps N] [--hmirror] [--vflip]
 
 摄像头反复开关会触发驱动错误，严重时整机重启，所以打开 NomaCook 只开一次，点开始、做完、再做一单、语音重启
 都不关。它做这几件事：
@@ -14,9 +14,12 @@
    feeder 直接写给 Harness 时一样，不多一次转手。没有人连着时帧读出来就丢掉，画面不会给任何人。
 4. Harness 要的参数和现在开着的不一样：不凑合，把要的参数以 JSON 写到标准输出、以 WANT 退出，由页面先关屏
    再按新参数重开（摄像头必须先于屏幕打开）。
+5. 负责人开了录屏（交接目录在）时，每帧给完 Harness 以后，把整帧连同读到它的时刻放进交接目录，由录制进程取走
+   （见 tape.py、recorder.py）。只留最新一帧，不等录制进程。没开时每帧只看一眼目录在不在，不多做拷贝。
 
 退出：官方 feeder 退出、收到 SIGTERM/SIGINT/SIGHUP、或页面没了 → 收掉官方 feeder，删掉取景文件和 socket。
-Harness 或 feeder.py 没了只断开那一根管道，摄像头照常。画面只放内存，不打印、不落盘、不上传。只用标准库。
+Harness 或 feeder.py 没了只断开那一根管道，摄像头照常。画面在本进程里只放内存，不打印、不落盘、不上传；
+唯一的例外是开了录屏时录制进程会把它存到板子本机（见 recorder.py）。只用标准库。
 """
 
 from __future__ import annotations
@@ -33,10 +36,11 @@ import sys
 import time
 
 try:
-    from . import launch, preview
+    from . import launch, preview, tape
 except ImportError:  # 以脚本方式运行：同目录导入
     import launch  # type: ignore[no-redef]
     import preview  # type: ignore[no-redef]
+    import tape  # type: ignore[no-redef]
 
 EVERY = 3
 CHUNK = 1 << 20
@@ -219,8 +223,16 @@ class Host:
                 self.drop()  # Harness 关了管道
 
 
-def forward(src, host: Host, width: int, height: int, path: str) -> None:  # noqa: ANN001
-    """把 src 的帧流原样交给连着的 Harness，每 EVERY 帧写一张缩小的取景画面。src 结束才返回。"""
+def hand_to_recorder(room: str, seq: int, t: int, width: int, height: int, data: bytes) -> None:
+    try:
+        tape.put(room, tape.FRAME, {"seq": seq, "t": t, "width": width, "height": height}, data)
+    except OSError:
+        pass  # 刚停录，或内存满了：这帧不录，录制进程从序号看得出漏了
+
+
+def forward(src, host: Host, width: int, height: int, path: str, room: str) -> None:  # noqa: ANN001
+    """把 src 的帧流原样交给连着的 Harness，每 EVERY 帧写一张缩小的取景画面；录屏时每帧另交一份整帧。
+    src 结束才返回。"""
     expected = width * height * 3
     count = 0
     warned = False
@@ -231,18 +243,23 @@ def forward(src, host: Host, width: int, height: int, path: str) -> None:  # noq
         if len(head) < 4:
             return
         (length,) = struct.unpack("<I", head)
-        if length == expected and count % EVERY == 0:
+        sampled, recording = count % EVERY == 0, tape.ours(room)
+        if length == expected and (sampled or recording):
             data = src.read(length)
-            host.send(data)  # 先给 Harness，再写取景画面
+            t = time.monotonic_ns()
+            host.send(data)  # 先给 Harness，再写取景画面，最后才是录屏
             if len(data) < length:
                 return
-            small, w, h = preview.shrink(data, width, height)
-            try:
-                preview.write(path, preview.Frame(w, h, count, small))
-            except OSError as exc:
-                if not warned:
-                    say(f"取景画面写不进去：{type(exc).__name__}，只转发")
-                    warned = True
+            if sampled:
+                small, w, h = preview.shrink(data, width, height)
+                try:
+                    preview.write(path, preview.Frame(w, h, count, small))
+                except OSError as exc:
+                    if not warned:
+                        say(f"取景画面写不进去：{type(exc).__name__}，只转发")
+                        warned = True
+            if recording:
+                hand_to_recorder(room, count, t, width, height, data)
         else:
             # 长度不符（Harness 会跳过）或不取样的帧：分块转发，不整帧读进内存。
             remaining = length
@@ -270,7 +287,7 @@ def listen(path: str) -> socket.socket:
 
 def main(argv: list[str], *, proc: str = "/proc") -> int:
     parent = os.getppid()
-    door, path, official, *args = argv
+    door, path, room, official, *args = argv
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, _stop)
     with contextlib.suppress(OSError):
@@ -287,7 +304,7 @@ def main(argv: list[str], *, proc: str = "/proc") -> int:
     )
     ended, wanted = False, None
     try:
-        forward(child.stdout, host, width, height, path)
+        forward(child.stdout, host, width, height, path, room)
         ended = True
     except Wanted as exc:
         wanted = exc.args[0]

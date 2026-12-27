@@ -115,6 +115,9 @@ class MaixCanvas(Canvas):
 
         self._paint(draw)
 
+    def pixels(self) -> tuple[str, bytes]:
+        return "BGRA" if self.overlay else "RGB", bytes(self.img.to_bytes())
+
     def measure(self, s: str, size: int) -> int:
         if not s:
             return 0

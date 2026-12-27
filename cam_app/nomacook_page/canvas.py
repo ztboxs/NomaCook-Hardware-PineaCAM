@@ -77,6 +77,30 @@ def pane_boxes(panes: tuple[Pane, ...], width: int, height: int) -> list[tuple[i
     return found
 
 
+def frosted(picture, panes: tuple[Pane, ...], size: tuple[int, int]):  # noqa: ANN001, ANN201
+    """玻璃底下的画面，和板上一样在 256×192 的小图上模糊再放大。返回 (模糊的画面, 哪里是玻璃)，都是 size 大小的
+    PIL 图。电脑上渲染和合成录屏用。"""
+    from PIL import Image
+
+    small = picture.convert("RGB").resize((256, 192), Image.Resampling.BOX)
+    for x, y, w, h, _ in pane_boxes(panes, *small.size):
+        part = small.crop((x, y, x + w, y + h))
+        soft = part.resize((max(2, w // SOFTEN), max(2, h // SOFTEN)), Image.Resampling.BOX)
+        small.paste(soft.resize((w, h), Image.Resampling.BILINEAR), (x, y))
+    return small.resize(size, Image.Resampling.BILINEAR), pane_mask(panes, size)
+
+
+@lru_cache(maxsize=8)
+def pane_mask(panes: tuple[Pane, ...], size: tuple[int, int]):  # noqa: ANN201
+    from PIL import Image
+
+    mask = Image.new("L", (256, 192), 0)
+    for x, y, _, _, rows in pane_boxes(panes, *mask.size):
+        for left, top, wide, count in rows:
+            mask.paste(255, (x + left, y + top, x + left + wide, y + top + count))
+    return mask.resize(size, Image.Resampling.BILINEAR)
+
+
 class Canvas:
     width = WIDTH
     height = HEIGHT
@@ -100,6 +124,10 @@ class Canvas:
         raise NotImplementedError
 
     def measure(self, s: str, size: int) -> int:
+        raise NotImplementedError
+
+    def pixels(self) -> tuple[str, bytes]:
+        """录屏用：每个像素的通道顺序（"BGRA" 是透明的界面层，"RGB" 是画面已经并进来的单层图）和像素。"""
         raise NotImplementedError
 
     # 组合
@@ -210,6 +238,9 @@ class PillowCanvas(Canvas):
     def frost(self, x: int, y: int, w: int, h: int) -> None:
         self.draw.rectangle((x, y, x + w - 1, y + h - 1), fill=(255, 255, 255, FROST))
 
+    def pixels(self) -> tuple[str, bytes]:
+        return "BGRA", self.image.tobytes("raw", "BGRA")
+
     def composite(self, background=None):  # noqa: ANN001, ANN201
         """叠到底图（RGB 的 PIL 图，即取景画面）上；没有底图时叠到深色底上。玻璃底下的画面和板上一样，
         在 256×192 的小图上模糊再放大。"""
@@ -217,16 +248,8 @@ class PillowCanvas(Canvas):
 
         base = Image.new("RGBA", (WIDTH, HEIGHT), UNDER) if background is None else background.convert("RGBA")
         if background is not None and self.panes:
-            small = background.convert("RGB").resize((256, 192), Image.Resampling.BOX)
-            mask = Image.new("L", small.size, 0)
-            for x, y, w, h, rows in pane_boxes(self.panes, *small.size):
-                part = small.crop((x, y, x + w, y + h))
-                soft = part.resize((max(2, w // SOFTEN), max(2, h // SOFTEN)), Image.Resampling.BOX)
-                small.paste(soft.resize((w, h), Image.Resampling.BILINEAR), (x, y))
-                for left, top, wide, count in rows:
-                    mask.paste(255, (x + left, y + top, x + left + wide, y + top + count))
-            size = (WIDTH, HEIGHT)
-            base.paste(small.resize(size, Image.Resampling.BILINEAR), (0, 0), mask.resize(size, Image.Resampling.BILINEAR))
+            soft, mask = frosted(background, self.panes, (WIDTH, HEIGHT))
+            base.paste(soft, (0, 0), mask)
         return Image.alpha_composite(base, self.image).convert("RGB")
 
     def save(self, path: str, background=None) -> None:  # noqa: ANN001
