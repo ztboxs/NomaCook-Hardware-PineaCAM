@@ -311,8 +311,13 @@ class Check:
     def recording(self) -> None:
         """开录屏时多出来的耗时：摄像头进程交一帧、页面交一页界面、录制进程压缩。只在内存里，不建录像文件。"""
         width, height = 512, 384
-        # 一半渐变一半杂点，比真实画面难压一些。
-        data = bytes(range(256)) * (width * height * 3 // 512) + os.urandom(width * height * 3 // 2)
+        try:
+            from sample_kitchen import camera_frame
+
+            data = camera_frame(width, height)  # 接近真实画面；随机噪声比真实画面难压得多，量出来偏大
+        except ImportError:
+            self.notes.append("录屏：没有 PIL，录不了")
+            return
         page = self.canvas()
         page.glass(24, 100, 592, 200, 24)
         page.center_text(320, 160, "02:30", INK, 88)
@@ -329,15 +334,10 @@ class Check:
             meta = {"format": form, "width": WIDTH, "height": HEIGHT}
             ui = spend(5, lambda: tape.put(room, tape.UI, meta, page.pixels()[1]))
         whole = spend(3, lambda: tape.Screen().encode(meta, pixels))
-        try:
-            encode = recorder.jpeg_encoder()
-        except ImportError:
-            self.notes.append("录屏：没有 PIL，录不了")
-            return
-        jpeg = spend(10, lambda: encode(width, height, memoryview(data)))
+        jpeg = "，".join(f"{name} {cost:.2f} ms" for name, cost in recorder.compare_encoders(width, height, data, 10).items())
         self.notes.append(
             f"录屏：摄像头进程交一帧 {frame:.2f} ms，页面交一页 {ui:.2f} ms（只在开录屏时有）；"
-            f"录制进程压一帧 JPEG {jpeg:.2f} ms（要小于 66 ms 才跟得上 15 fps），压整页界面 {whole:.2f} ms"
+            f"录制进程压一帧 JPEG：{jpeg}（start 选快的），压整页界面 {whole:.2f} ms"
         )
 
     def panels(self) -> None:

@@ -14,8 +14,9 @@
    feeder 直接写给 Harness 时一样，不多一次转手。没有人连着时帧读出来就丢掉，画面不会给任何人。
 4. Harness 要的参数和现在开着的不一样：不凑合，把要的参数以 JSON 写到标准输出、以 WANT 退出，由页面先关屏
    再按新参数重开（摄像头必须先于屏幕打开）。
-5. 负责人开了录屏（交接目录在）时，每帧给完 Harness 以后，把整帧连同读到它的时刻放进交接目录，由录制进程取走
-   （见 tape.py、recorder.py）。只留最新一帧，不等录制进程。没开时每帧只看一眼目录在不在，不多做拷贝。
+5. 负责人开了录屏（交接目录在）时，按要录的帧率（默认 15）用时间挑帧，挑中的给完 Harness 以后，把整帧连同它的时刻
+   放进交接目录，由录制进程取走（见 tape.py、recorder.py）。只留最新一帧，不等录制进程。没挑中的和没开录屏时
+   一样只是转发，不多做拷贝。没开时每帧只看一眼目录在不在。
 
 退出：官方 feeder 退出、收到 SIGTERM/SIGINT/SIGHUP、或页面没了 → 收掉官方 feeder，删掉取景文件和 socket。
 Harness 或 feeder.py 没了只断开那一根管道，摄像头照常。画面在本进程里只放内存，不打印、不落盘、不上传；
@@ -234,7 +235,8 @@ def forward(src, host: Host, width: int, height: int, path: str, room: str) -> N
     """把 src 的帧流原样交给连着的 Harness，每 EVERY 帧写一张缩小的取景画面；录屏时每帧另交一份整帧。
     src 结束才返回。"""
     expected = width * height * 3
-    count = 0
+    count = offered = 0
+    pace = tape.Pace(room)
     warned = False
     while True:
         host.welcome()
@@ -243,10 +245,10 @@ def forward(src, host: Host, width: int, height: int, path: str, room: str) -> N
         if len(head) < 4:
             return
         (length,) = struct.unpack("<I", head)
-        sampled, recording = count % EVERY == 0, tape.ours(room)
+        t = time.monotonic_ns()
+        sampled, recording = count % EVERY == 0, length == expected and pace.due(t)
         if length == expected and (sampled or recording):
             data = src.read(length)
-            t = time.monotonic_ns()
             host.send(data)  # 先给 Harness，再写取景画面，最后才是录屏
             if len(data) < length:
                 return
@@ -259,7 +261,8 @@ def forward(src, host: Host, width: int, height: int, path: str, room: str) -> N
                         say(f"取景画面写不进去：{type(exc).__name__}，只转发")
                         warned = True
             if recording:
-                hand_to_recorder(room, count, t, width, height, data)
+                offered += 1  # 只给该录的编号：没挑中的不算丢
+                hand_to_recorder(room, offered, t, width, height, data)
         else:
             # 长度不符（Harness 会跳过）或不取样的帧：分块转发，不整帧读进内存。
             remaining = length

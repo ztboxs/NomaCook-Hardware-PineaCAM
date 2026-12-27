@@ -1,7 +1,7 @@
 id: nomacook
 name: NomaCook
 name[zh]: NomaCook
-version: 0.8.0
+version: 0.8.1
 icon: icon.png
 author: NomaCook
 desc: Cooking companion screen for NomaCook on PineaCAM

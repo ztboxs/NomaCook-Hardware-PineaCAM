@@ -1,7 +1,8 @@
 """录屏用的两种格式：/dev/shm 里的交接文件，和落盘的录像文件。只用标准库，电脑上合成时也用这一份。
 
-**交接目录**（默认 /dev/shm/nomacook_record，权限 700）：页面开录时建、停录时删，它在不在就是现在录不录。里面
-只有两个文件，各只留最新的一份，后来的盖掉前面的，不排队：frame 是摄像头进程写的整帧，ui 是页面写的界面层。
+**交接目录**（默认 /dev/shm/nomacook_record，权限 700）：页面开录时建、停录时删。录制进程准备好取了，才在里面写
+rate（每秒要几帧）；有了它，摄像头进程和页面才开始往里交，录制进程启动的那一两秒不白拷贝。交的只有两个文件，
+各只留最新的一份，后来的盖掉前面的，不排队：frame 是摄像头进程写的整帧，ui 是页面写的界面层。
 
 **录像文件**（.ncr）：一条接一条往后追加，每条是 [头][内容]，头里有种类、序号、单调时钟的时间和校验。断电或
 强杀只会坏最后那一点：读到长度不够或校验不对的地方为止，前面的都能用。
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import struct
 import time
@@ -22,7 +24,8 @@ try:
 except ImportError:  # 以脚本方式运行：同目录导入
     import preview  # type: ignore[no-redef]
 
-FRAME, UI = "frame", "ui"
+FRAME, UI, RATE = "frame", "ui", "rate"
+SECOND = 1_000_000_000
 MAX_SLOT = 16 << 20
 
 MAGIC = b"NCRT"
@@ -46,13 +49,61 @@ def unpack(raw: bytes) -> tuple[dict[str, Any], memoryview]:
 # 交接目录
 
 
-def ours(room: str) -> bool:
-    """交接目录在，是真目录，而且是自己建的。"""
+def identity(room: str) -> int | None:
+    """交接目录在，是真目录，而且是自己建的：返回它的 inode。否则返回 None。"""
     try:
         st = os.lstat(room)
     except OSError:
-        return False
-    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()
+        return None
+    return st.st_ino if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() else None
+
+
+def ours(room: str) -> bool:
+    return identity(room) is not None
+
+
+def begin(room: str, fps: int) -> None:
+    """录制进程：准备好了，可以交了。"""
+    preview.atomic(os.path.join(room, RATE), str(fps).encode())
+
+
+def rate(room: str) -> int | None:
+    """每秒要几帧；录制进程还没准备好时是 None。"""
+    try:
+        with open(os.path.join(room, RATE), "rb") as file:
+            return int(file.read(8)) or None
+    except (OSError, ValueError):
+        return None
+
+
+class Pace:
+    """摄像头进程：这一帧要不要录。
+
+    按时间挑，不按「每几帧取一帧」：摄像头的帧率不固定（板上实测平均约 35，前后波动大）。按固定的
+    节拍，每拍取到点后的第一帧，平均正好是要的帧率，每张离自己的拍子不超过摄像头的一帧。"""
+
+    def __init__(self, room: str) -> None:
+        self.room = room
+        self._room_id: int | None = None
+        self._gap = 0
+        self._next = 0
+
+    def due(self, t: int) -> bool:
+        found = identity(self.room)
+        if found is None:
+            self._room_id = None
+            return False
+        if found != self._room_id:
+            fps = rate(self.room)
+            if fps is None:
+                return False
+            self._room_id, self._gap, self._next = found, SECOND // fps, t
+        if t < self._next - self._gap // 8:  # 早到一点点就算到点：两边帧率相同时，抖动不会让它隔帧漏掉
+            return False
+        self._next += self._gap
+        if self._next <= t:  # 摄像头停顿过：从现在重新打拍子，不连着补
+            self._next = t + self._gap
+        return True
 
 
 def put(room: str, name: str, meta: dict[str, Any], data: bytes) -> None:
@@ -107,8 +158,8 @@ def close(room: str) -> bool:
         around = os.listdir(parent)
     except OSError:
         around = []
-    for other in around:  # 包括以前没删完的
-        if other.startswith(name + ".") and other.endswith(".old"):
+    for other in around:  # 包括以前没删完的；只认上面起的名字，别人放的不动
+        if re.fullmatch(re.escape(name) + r"\.\d+-\d+\.old", other):
             _empty(os.path.join(parent, other))
     return not ours(room)
 

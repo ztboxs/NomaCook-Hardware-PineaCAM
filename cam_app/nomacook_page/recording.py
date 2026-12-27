@@ -20,19 +20,23 @@ from typing import Any, NamedTuple
 from . import tape
 from .canvas import Canvas
 from .harness import HERE, Child, Paths
+from .recorder import ENCODERS
 
 RECORDER = os.path.join(HERE, "recorder.py")
 EVERY = 0.5
 MINUTES, MAX_MINUTES = 90, 600
+FPS, MIN_FPS, MAX_FPS = 15, 5, 30
 
 
 class Switch(NamedTuple):
     ident: str
     minutes: int
+    fps: int = FPS
+    encoder: str = "pil"
 
 
 def read_switch(path: str) -> Switch | None:
-    """开着返回这次的编号和时长。只认自己（root）建的普通文件：链接、别人建的、别人能写的都当没开。"""
+    """开着返回这次的编号、时长、帧率和用哪个压 JPEG。只认自己（root）建的普通文件：链接、别人建的、别人能写的都当没开。"""
     try:
         # O_NONBLOCK：万一是个管道，也不会卡住页面。
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -43,14 +47,18 @@ def read_switch(path: str) -> Switch | None:
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022 or st.st_nlink != 1:
             return None
         value = json.loads(os.read(fd, 1024))
-        ident, minutes = value["id"], value["minutes"]
-    except (OSError, ValueError, KeyError, TypeError):
+        switch = Switch(value["id"], value["minutes"], value.get("fps", FPS), value.get("encoder", "pil"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
     finally:
         os.close(fd)
-    if not (isinstance(ident, str) and ident.isalnum() and type(minutes) is int and 0 < minutes <= MAX_MINUTES):
-        return None
-    return Switch(ident, minutes)
+    good = (
+        isinstance(switch.ident, str) and switch.ident.isalnum()
+        and type(switch.minutes) is int and 0 < switch.minutes <= MAX_MINUTES
+        and type(switch.fps) is int and MIN_FPS <= switch.fps <= MAX_FPS
+        and isinstance(switch.encoder, str) and switch.encoder in ENCODERS
+    )  # fmt: skip
+    return switch if good else None
 
 
 class Recorder(Child):
@@ -59,9 +67,9 @@ class Recorder(Child):
     switch = Switch("", MINUTES)
 
     def command(self) -> list[str]:
-        paths = self.paths
+        paths, switch = self.paths, self.switch
         return [sys.executable, RECORDER, paths.record_room, paths.record_status, paths.recordings,
-                self.switch.ident, str(self.switch.minutes)]  # fmt: skip
+                switch.ident, str(switch.minutes), str(switch.fps), switch.encoder]  # fmt: skip
 
     def start(self, switch: Switch) -> None:
         self.switch = switch
@@ -83,8 +91,8 @@ class Recording:
     def __init__(self, paths: Paths, child: Recorder | None = None) -> None:
         self.paths = paths
         self.child = child or Recorder(paths)
-        self.live = False  # 正在录：界面变了要交出去
-        self.waiting = False  # 刚开始录，屏幕上现在这一页还没交出去
+        self.live = False  # 起了录制进程
+        self.waiting = False  # 等录制进程准备好；好了先交屏幕上现在这一页，之后界面变了就交
         self.changed = False  # 录制进程有变化，要写进运行记录
         self.problem = ""  # 要写进 last_run.log 的一行
         self._told = False  # 这一段里「有一张界面没录上」说过没有
@@ -145,8 +153,8 @@ class Recording:
             self.problem = "；".join(filter(None, [self.problem, f"运行记录没有更新（{why}），做菜照常"]))
 
     def ui(self, canvas: Canvas, picture: bool) -> None:
-        """刚上屏的这一页。没在录时什么都不做。"""
-        if not self.live:
+        """刚上屏的这一页。没在录、或录制进程还没准备好时什么都不做。"""
+        if not self.live or (self.waiting and tape.rate(self.paths.record_room) is None):
             return
         t = time.monotonic_ns()
         self.waiting = False

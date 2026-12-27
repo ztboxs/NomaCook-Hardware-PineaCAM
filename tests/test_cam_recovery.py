@@ -377,7 +377,7 @@ class LockTest(Case):
         before = Path(self.paths.owner).read_text()
         # B 正在录屏：交接目录里有最新一帧，还有刚挪开、没删完的一个。
         room = Path(self.paths.record_room)
-        frames = [room / "frame", room.with_name(room.name + ".1.old") / "frame"]
+        frames = [room / "frame", room.with_name(room.name + ".1-2.old") / "frame"]
         for frame in frames:
             frame.parent.mkdir(mode=0o700)
             frame.write_bytes(b"picture")

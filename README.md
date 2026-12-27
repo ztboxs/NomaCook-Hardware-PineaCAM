@@ -408,7 +408,7 @@ python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook
 - NomaCook 正在运行时 `install`、`uninstall` 都拒绝，什么都不改：先退出 NomaCook。新旧两版的 feeder 在同一个路径，运行中换掉文件，摄像头会被打开两次，严重时整机重启。旧版的安装脚本不会拒绝，所以页面每次启动 Harness 前还会核对自己的 `feeder.py` 和打开时是不是同一份，不是就不启动，提示「NomaCook 已经换了版本，请退出再打开」。
 - `/maixapp/apps/nomacook/` 已存在时安装脚本停止，不覆盖。更新时先撤回再安装。
 - 撤回：`python3 scripts/install_cam_app.py uninstall`，应用目录移到 `/root/nomacook_app_backup/` 下，不删除。
-- **从 0.7.0 更新到 0.8.0（加录屏），只重装页面**：退出 NomaCook，更新 `/opt/nomacook-src` 的代码，`install_cam_app.py uninstall`，再 `install`。Bridge 没有变（仍是 0.5.0），不用重装；NomaCook 专用配置不用重新生成。
+- **从 0.7.0 或 0.8.0 更新到 0.8.1（录屏），只重装页面**：退出 NomaCook，更新 `/opt/nomacook-src` 的代码，`install_cam_app.py uninstall`，再 `install`。Bridge 没有变（仍是 0.5.0），不用重装；NomaCook 专用配置不用重新生成。
 - **从 0.6.0 更新，按这个顺序，Bridge 和页面都要装**：
   1. 退出 NomaCook，更新 `/opt/nomacook-src` 的代码。
   2. 装 Bridge：重新 `pip install`，`systemctl restart nomacook-cam-bridge`。
@@ -429,7 +429,7 @@ python3 scripts/install_cam_app.py install       # 装到 /maixapp/apps/nomacook
 
 ```bash
 cd /opt/nomacook-src
-python3 scripts/record_cam.py start                # 最长 90 分钟；--minutes 120 可以改
+python3 scripts/record_cam.py start                # 最长 90 分钟、每秒 15 帧；--minutes 120、--fps 20（5–30）可以改
 python3 scripts/record_cam.py status               # 时长、大小、实际帧率、丢帧、剩余空间
 python3 scripts/record_cam.py stop                 # 停下并写好结尾
 ls -lh /root/nomacook_recordings/
@@ -442,7 +442,7 @@ scp root@<CAM 的地址>:/root/nomacook_recordings/nomacook-20261227-153000.ncr 
 python scripts/compose_recording.py nomacook-20261227-153000.ncr      # 输出到 nomacook-20261227-153000/
 ```
 
-- `screen.mp4`：画面加界面，和 CAM 屏幕一致，磨砂玻璃的模糊和半透明都在。取景用摄像头原尺寸，帧率也按摄像头的（约 15 fps），所以比屏幕上清楚、流畅。
+- `screen.mp4`：画面加界面，和 CAM 屏幕一致，磨砂玻璃的模糊和半透明都在。取景用摄像头原尺寸，每秒 15 帧（可调），所以比屏幕上清楚、流畅。
 - `clean.mp4`：没有界面的纯画面，和 `screen.mp4` 一样长，可以逐帧对齐。开录后第一帧画面到之前是黑的，`screen.mp4` 这时照常显示界面。
 - `summary.txt`：时长、实际帧率、丢帧数、最长间隔。
 
@@ -457,11 +457,13 @@ rm /root/nomacook_recordings/nomacook-20261227-153000.ncr
 规则：
 
 - **开关**是 `/dev/shm/nomacook_record.on`，在内存里，重启板子自动回到关闭。只认 root 自己建的普通文件：软链接、硬链接、别人建的或别人能写的都当没开。没开时页面每半秒看一眼它、摄像头进程每帧看一眼交接目录在不在，此外不起进程、不写文件、不拷贝画面。
+- **帧率**：摄像头实际出帧不固定（板上实测平均约 35 fps，前后波动大），所以按时间挑帧：每 1/15 秒取到点后的第一帧，平均正好 15 fps，每张离自己的节拍不超过摄像头的一帧。没挑中的只照常转发给 Harness，不多拷贝，也不算丢帧；「丢帧」只指该录而没录上的。
 - **一次 start 录一段。** 退出 NomaCook 时正常收尾；再打开时开关还开着，就新起一段。录满时长、剩余空间低于 5 GiB 会自己停；这两种和录制进程意外停了以后不会自动再录，要重新 `start`。
-- **做菜优先。** 压缩和写卡都在单独的录制进程 `recorder.py`（nice 19）里。摄像头进程先把帧给 Harness，再把最新一帧放进 `/dev/shm/nomacook_record/`；页面在界面变化时把界面层也放进去。各只留最新一份，后来的盖掉前面的：录制进程跟不上就丢帧，按序号计数，谁也不等它。它出错、卡住、被杀，或因为录屏要更新运行记录时卡写满了，做菜照常，只在 `last_run.log` 里记一行；开录时登记不进运行记录就不录。
-- 录制进程用 PIL 软件压 JPEG，**不 `import maix`**：板上实测，另一个进程用 MaixPy 编码会报 `AX_POOL_SetConfig fail`，可能影响正在用的摄像头和屏幕。
+- **做菜优先。** 压缩和写卡都在单独的录制进程 `recorder.py`（nice 19）里；它准备好了，才开始往里交画面。摄像头进程先把帧给 Harness，再把最新一帧放进 `/dev/shm/nomacook_record/`；页面在界面变化时把界面层也放进去。各只留最新一份，后来的盖掉前面的：录制进程跟不上就丢帧，按序号计数，谁也不等它。它出错、卡住、被杀，或因为录屏要更新运行记录时卡写满了，做菜照常，只在 `last_run.log` 里记一行；开录时登记不进运行记录就不录。
+- 录制进程里只有一个线程碰 SD 卡，取帧和压缩不等它：卡落盘卡住时，压好的数据先在内存里攒着，最多 4 MiB（约 5 秒），再多就丢帧。
+- 录制进程用 PIL 或 cv2 软件压 JPEG（质量 85），`start` 时在板上各压几帧、选快的，**不 `import maix`**：板上实测，另一个进程用 MaixPy 编码会报 `AX_POOL_SetConfig fail`，可能影响正在用的摄像头和屏幕。
 - **「画面不落盘」只在这里破例**：录像只存在板子的 `/root/nomacook_recordings/`（目录 700、文件 600），不上传，不进日志，不要放进 Git（`.ncr`、`.mp4` 已忽略）。没开录屏时画面仍然不落盘。
-- 录像文件一条接一条往后追加，每条带校验，每 3 秒落盘一次：断电或强杀最多丢最后几秒，前面的照样能合成。停的时候有内容没能落盘，`status` 会说明「末尾可能不全」。按约 60 KB 一帧估算，90 分钟约 5 GB。
+- 录像文件一条接一条往后追加，每条带校验，每 3 秒落盘一次：断电或强杀最多丢最后几秒，前面的照样能合成。停的时候有内容没能落盘，`status` 会说明「末尾可能不全」。按约 50 KB 一帧、15 fps 估算，90 分钟约 4 GB。
 - 板子处于单层显示（界面叠加层用不了）时，`status` 会说明：`screen.mp4` 和当时的屏幕一样，每 0.5 秒才换一次画面、没有模糊；`clean.mp4` 不受影响。
 
 ### 排障
