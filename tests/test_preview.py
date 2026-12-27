@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import http.client
 import json
 import logging
 import select
 import threading
 import time
+from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 from cam_bridge import preview
@@ -54,6 +57,10 @@ class PreviewCase(BridgeCase):
             self.addCleanup(patch.stop)
         patch = mock.patch.object(preview, "lan_address", return_value="127.0.0.1")
         self.address = patch.start()
+        self.addCleanup(patch.stop)
+        self.lock = Path(self.token).parent / "view.lock"
+        patch = mock.patch.object(preview, "VIEW_LOCK", str(self.lock), create=True)
+        patch.start()
         self.addCleanup(patch.stop)
         self.calibration = self.backend.calibration
         self.backend.session = Session()
@@ -292,7 +299,72 @@ class NetworkTest(PreviewCase):
         self.wait(self.released)
         self.wait(lambda: self.agent._job is None)
         self.assertEqual(self.calibration.lease["status"], "failed")
+        closed = [body for name, body in self.calibration.reports if name == "closed"]
+        self.assertGreater(len(closed), 1)
+        self.assertTrue(all(body == closed[0] for body in closed))
         self.opened()  # 不挡下一次
+
+    def test_stop_does_not_wait_for_the_ready_reply(self) -> None:
+        # Backend 收下了 ready，回应迟迟不到；这时手机取消。
+        self.agent.config = replace(self.agent.config, timeout_seconds=6.0)
+        self.calibration.slow = {"ready": 4.0}
+        self.calibration.create()
+        viewer = self.viewer()
+        viewer.post("ready", endpoint=URL)
+        self.wait(lambda: self.status() == "ready")
+        began = time.monotonic()
+        self.calibration.cancel()
+        self.assertTrue(viewer.told_to_stop(2.0))
+        self.assertEqual(self.agent.wanted, 0)
+        viewer.close()
+        self.wait(self.released, 1.0)
+        self.assertLess(time.monotonic() - began, 3.0)  # 停和 closed 都没有等那个回应
+        time.sleep(max(0.0, began + 4.3 - time.monotonic()))
+        self.assertEqual(self.agent.wanted, 0)  # 迟到的回应不能让它活过来
+        self.assertEqual((self.names(), self.status()), (["ready", "closed"], "cancelled"))
+
+    def test_cooking_does_not_wait_for_the_ready_reply(self) -> None:
+        self.agent.config = replace(self.agent.config, timeout_seconds=6.0)
+        self.calibration.slow = {"ready": 4.0}
+        self.calibration.create()
+        viewer = self.viewer()
+        viewer.post("ready", endpoint=URL)
+        self.wait(lambda: self.status() == "ready")
+        self.backend.session.status = "cooking"
+        self.assertTrue(viewer.told_to_stop(1.5))
+
+    def test_late_ready_reply_does_not_bring_it_back(self) -> None:
+        self.calibration.slow = {"ready": 1.2}
+        self.calibration.create()
+        viewer = self.viewer()
+        viewer.post("ready", endpoint=URL)
+        self.wait(lambda: self.status() == "ready")
+        began = time.monotonic()
+        self.backend.session.status = "cooking"
+        self.assertTrue(viewer.told_to_stop(1.0))
+        while time.monotonic() < began + 1.6:  # 预览进程还没退，回应到了：一刻也不能又变成要
+            self.assertEqual(self.agent.wanted, 0)
+            time.sleep(0.001)
+        self.assertEqual(self.names(), ["ready"])
+        viewer.close()
+        self.wait(self.released)
+        self.assertEqual(self.names(), ["ready", "failed", "closed"])
+
+    def test_unusable_answers_do_not_count_as_contact(self) -> None:
+        start = {"contract_version": "calibration.contract.v3", "lease_id": "a-1", "generation": 9, "operation": "start",
+                 "start_deadline": "", "limits": {}}  # fmt: skip
+        for answer in ({}, start):
+            with self.subTest(answer=answer), mock.patch.object(preview, "CONTACT_LOST", 0.5):
+                self.calibration.answer = None
+                viewer = self.opened()
+                self.calibration.answer = answer
+                with self.calibration.cv:
+                    self.calibration.cv.notify_all()
+                self.assertTrue(viewer.told_to_stop(2.0))
+                viewer.close()
+                self.calibration.answer = None
+                self.wait(self.released)
+                self.assertEqual(self.calibration.lease["code"], "CALIBRATION_CONTROL_UNAVAILABLE")
 
     def test_ready_accepted_but_the_reply_was_lost(self) -> None:
         self.calibration.lose = {"ready"}
@@ -300,6 +372,8 @@ class NetworkTest(PreviewCase):
         self.wait(lambda: self.names() == ["ready", "ready"])  # 没收到回应，再报一次，被拒：其实已经收下了
         self.assertFalse(viewer.told_to_stop(0.5))
         self.assertEqual((self.names(), self.status()), (["ready", "ready"], "ready"))
+        first, second = (body for _name, body in self.calibration.reports)
+        self.assertEqual(first, second)  # 重试的内容一字不差，时间也是第一次的
 
     def test_new_lease_while_the_old_report_is_still_owed(self) -> None:
         # closed 收下了但回应丢了，手机已经开了下一次。
@@ -316,6 +390,20 @@ class NetworkTest(PreviewCase):
     def test_odd_assignments_are_ignored(self) -> None:
         good = {"contract_version": "calibration.contract.v3", "lease_id": "a-1", "generation": 1, "operation": "stop",
                 "stop_reason": "app_close", "stop_deadline": "2026-01-01T00:00:00Z"}  # fmt: skip
+        limits = {"max_clients": 1, "min_path_entropy_bits": 128, "control_watchdog_ms": 60000}
+        start = {**{key: good[key] for key in ("contract_version", "lease_id", "generation")}, "operation": "start",
+                 "start_deadline": "2026-08-13T10:00:20.123456789+08:00", "limits": limits}  # fmt: skip
+        self.assertEqual(preview.parse(start).operation, "start")
+        for change in ({"start_deadline": ""}, {"start_deadline": None}, {"start_deadline": "2026-13-01T00:00:00Z"},
+                       {"start_deadline": "2026-08-13T10:00:20"}, {"limits": {}}, {"limits": None}, {"limits": []},
+                       {"limits": {**limits, "max_clients": True}}, {"limits": {**limits, "max_clients": 2}},
+                       {"limits": {**limits, "min_path_entropy_bits": 256}}, {"limits": {**limits, "extra": 1}}):  # fmt: skip
+            with self.subTest(change), self.assertRaises(preview.BridgeError):
+                preview.parse({**start, **change})
+        for change in ({"stop_reason": "because"}, {"stop_reason": ""}, {"stop_reason": []}, {"stop_deadline": "soon"},
+                       {"stop_deadline": 5}):  # fmt: skip
+            with self.subTest(change), self.assertRaises(preview.BridgeError):
+                preview.parse({**good, **change})
         self.assertEqual(preview.parse(good).lease_id, "a-1")
         for change in ({"extra": 1}, {"lease_id": "../x"}, {"lease_id": "a:closed"}, {"generation": 0}, {"generation": True},
                        {"operation": "start"}, {"operation": []}, {"contract_version": "calibration.contract.v2"}):  # fmt: skip
@@ -349,6 +437,19 @@ class LeftoverTest(PreviewCase):
         self.calibration.create()
         self.calibration.lease.update(status="ready", pending="")
         self.calibration.expire()
+        self.wait(self.released)
+        self.assertEqual(self.names(), ["closed"])
+
+    def test_leftover_stop_waits_for_the_old_viewer(self) -> None:
+        # Bridge 重启过：上次的预览进程还握着锁，端口就还开着。
+        with open(self.lock, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.calibration.create()
+            self.calibration.lease.update(status="ready", pending="")
+            self.calibration.cancel()
+            count = len(self.calibration.polls)
+            self.wait(lambda: len(self.calibration.polls) > count + 1)
+            self.assertEqual(self.names(), [])
         self.wait(self.released)
         self.assertEqual(self.names(), ["closed"])
 

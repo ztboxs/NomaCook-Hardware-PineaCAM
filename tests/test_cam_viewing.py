@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -229,7 +230,10 @@ class ViewerTest(unittest.TestCase):
     def request(self) -> tuple[str, dict]:
         raw = b""
         while b"\r\n\r\n" not in raw:
-            raw += self.line.recv(4096)
+            chunk = self.line.recv(4096)
+            if not chunk:
+                raise EOFError
+            raw += chunk
         head, body = raw.split(b"\r\n\r\n", 1)
         length = int(re.search(rb"Content-Length: (\d+)", head)[1])
         while len(body) < length:
@@ -279,9 +283,29 @@ class ViewerTest(unittest.TestCase):
         self.assertEqual(self.line.recv(1), b"")
         self.assertIsNone(tape.rate(self.room))  # 摄像头进程没开始交
 
+    def test_one_viewer_at_a_time_and_the_room_is_cleared_before_leaving(self) -> None:
+        process, endpoint = self.opened()
+        with open(self.room + ".lock") as lock:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.line.shutdown(socket.SHUT_WR)
+            self.assertEqual(self.line.recv(1), b"")
+            # 连接断的时候，端口、交接目录、锁都已经收好了。
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(refused(endpoint))
+            self.assertFalse(Path(self.room).exists())
+            self.assertEqual(process.wait(5), 0)
+            # 锁还被占着：不开端口，也不报 ready。
+            os.mkdir(self.room, 0o700)
+            late = self.start()
+            self.assertEqual(self.line.recv(1), b"")
+            self.assertEqual(late.wait(5), 1)
+            self.assertIn("BlockingIOError", late.stderr.read())
+
     def test_sigterm_and_sigkill_close_the_port(self) -> None:
         for sig in (signal.SIGTERM, signal.SIGKILL):
             with self.subTest(sig):
+                Path(self.room).mkdir(0o700, exist_ok=True)  # 预览进程退出时会收掉，页面每次都新建
                 process, endpoint = self.opened()
                 phone = Phone(endpoint)
                 phone.frame()
@@ -323,6 +347,31 @@ class ViewerTest(unittest.TestCase):
         until = time.monotonic() + 8
         while (phone := Phone(endpoint)).status != 200:
             self.assertLess(time.monotonic(), until)
+        phone.frame()
+
+    def test_trickling_requests_do_not_keep_a_phone_out(self) -> None:
+        _process, endpoint = self.opened()
+        url = urlsplit(endpoint)
+        slow = [socket.create_connection((url.hostname, url.port)) for _ in range(viewer.MAX_CONNECTIONS)]
+        for sock in slow:
+            self.addCleanup(sock.close)
+        until = time.monotonic() + viewer.HEADER_WAIT + 0.8
+        while time.monotonic() < until:
+            for sock in slow:
+                with contextlib.suppress(OSError):
+                    sock.sendall(b"G")
+            time.sleep(0.2)
+        phone = Phone(endpoint)
+        self.assertEqual(phone.status, 200)
+        phone.frame()
+        # 请求头太长的也断开，不影响正在看的。
+        long = socket.create_connection((url.hostname, url.port))
+        self.addCleanup(long.close)
+        long.settimeout(1.0)
+        with contextlib.suppress(OSError):
+            long.sendall(b"GET / HTTP/1.1\r\n" + b"X-A: 1\r\n" * 2000)
+        with contextlib.suppress(ConnectionError):
+            self.assertEqual(long.recv(1), b"")
         phone.frame()
 
     def test_without_a_phone_nothing_is_compressed(self) -> None:
@@ -373,6 +422,9 @@ class AppTest(Case):
             patch.start()
             self.addCleanup(patch.stop)
         patch = mock.patch.object(agent_module, "lan_address", return_value="127.0.0.1")
+        patch.start()
+        self.addCleanup(patch.stop)
+        patch = mock.patch.object(agent_module, "VIEW_LOCK", self.paths.view_room + ".lock", create=True)
         patch.start()
         self.addCleanup(patch.stop)
         server = build_server(Config(self.backend.url, token / "token", listen_port=0, timeout_seconds=2.0))
@@ -538,6 +590,43 @@ class AppTest(Case):
             time.sleep(0.02)
         self.assertTrue(self.closed())
         self.assertEqual(self.names(), ["ready", "failed", "closed"])
+
+    def test_bridge_restarted_while_the_old_viewer_still_listens(self) -> None:
+        def restart() -> bool:
+            os.kill(self.viewers[0].pid, signal.SIGSTOP)  # 卡住：没理会断开，端口还开着
+            self.agent.stop()
+            self.calibration.cancel()
+            config = self.agent.config
+            new = build_server(Config(config.backend_url, config.token_path, listen_port=0, timeout_seconds=2.0))
+            self.addCleanup(new.server_close)
+            agent = new.service.preview  # type: ignore[attr-defined]
+            agent.start()
+            self.addCleanup(agent.stop)
+            count = len(self.calibration.polls)
+            until = time.monotonic() + 4
+            while len(self.calibration.polls) < count + 3 and not self.released() and time.monotonic() < until:
+                time.sleep(0.01)
+            self.assertFalse(refused(self.endpoint))
+            self.assertFalse(self.released(), "端口还开着就报了 closed")
+            os.kill(self.viewers[0].pid, signal.SIGCONT)
+            return True
+
+        self.play(self.able, self.create, self.watching, self.remember, restart, self.closed)
+        self.assertEqual(self.names(), ["ready", "closed"])
+
+    def test_no_more_frames_are_copied_once_closed_even_if_the_page_hangs(self) -> None:
+        def hang() -> bool:
+            self.calibration.cancel()
+            until = time.monotonic() + 4  # 这里不返回，页面主循环就停在这里
+            while not self.released() and time.monotonic() < until:
+                time.sleep(0.005)
+            self.assertTrue(self.released())
+            self.assertFalse(Path(self.paths.view_room).exists())
+            time.sleep(0.4)
+            self.assertFalse(Path(self.paths.view_room).exists())
+            return True
+
+        self.play(self.able, self.create, self.watching, self.remember, hang, self.closed, self.reaped)
 
     def test_killed_viewer_is_not_started_again(self) -> None:
         def kill() -> bool:

@@ -8,14 +8,20 @@
   报地址（/preview/ready）。这条连接是两边的「命」：Bridge 不要了就关掉自己这半边，它看到就停；它没了，不管是
   正常退出还是被强杀，连接都会断，Bridge 才报 closed。没报到过的进程一定没开过端口。
 
-两个线程：poller 只管长轮询，agent 只管处理。都不和心跳、状态、工具调用共用连接或锁。
+预览进程从开端口前到全部断开后还握着一把文件锁（VIEW_LOCK）。Bridge 重启后看不到以前那条连接，所以报 closed 之前
+一律先看这把锁放开了没有。
+
+线程：poller 只管长轮询，agent 只管处理，报 ready 另起一个。预览开着的时候 agent 不碰网络，要停马上就停。都不和心跳、
+状态、工具调用共用连接或锁。
 日志只写发生了什么，不写租约编号、地址、路径。
 """
 
 from __future__ import annotations
 
+import fcntl
 import ipaddress
 import logging
+import os
 import re
 import secrets
 import socket
@@ -46,6 +52,9 @@ START_WAIT = 8.0
 CONTACT_LOST = 60.0
 TICK = 0.25
 
+# 预览进程握着的锁，就是页面的交接目录名加 .lock（见 cam_app/nomacook_page/viewer.py）。
+VIEW_LOCK = "/dev/shm/nomacook_view.lock"
+
 STREAM = "CALIBRATION_STREAM_UNAVAILABLE"
 CONTROL = "CALIBRATION_CONTROL_UNAVAILABLE"
 
@@ -54,6 +63,9 @@ FIELDS = {
     "start": {"contract_version", "lease_id", "generation", "operation", "start_deadline", "limits"},
     "stop": {"contract_version", "lease_id", "generation", "operation", "stop_reason", "stop_deadline"},
 }
+LIMITS = {"max_clients": 1, "min_path_entropy_bits": 128, "control_watchdog_ms": 60000}
+STOP_REASONS = ("app_close", "app_cancel", "lease_expired", "start_timeout", "stream_failed", "control_timeout")
+MOMENT = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,9})?(Z|[+-]\d\d:\d\d)")
 PRIVATE = [ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 
 
@@ -70,11 +82,38 @@ def lan_address(backend_url: str) -> str | None:
     return str(address) if any(address in net for net in PRIVATE) else None
 
 
+def viewer_gone() -> bool:
+    """没有预览进程还握着锁：端口都关了，连接都断了。锁文件不在，就是开机以来没开过预览。"""
+    try:
+        fd = os.open(VIEW_LOCK, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _moment(value: Any) -> bool:
+    found = MOMENT.fullmatch(value) if isinstance(value, str) else None
+    try:
+        return found is not None and bool(datetime.fromisoformat(found[1]))
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True)
 class Assignment:
     lease_id: str
     generation: int
     operation: str
+
+
+def _limits(value: Any) -> bool:
+    return isinstance(value, dict) and value == LIMITS and all(type(number) is int for number in value.values())
 
 
 def parse(value: dict[str, Any]) -> Assignment:
@@ -89,6 +128,9 @@ def parse(value: dict[str, Any]) -> Assignment:
         or not LEASE_ID.fullmatch(lease_id)
         or type(generation) is not int
         or generation <= 0
+        or not _moment(value[f"{operation}_deadline"])
+        or (operation == "stop" and value["stop_reason"] not in STOP_REASONS)
+        or (operation == "start" and not _limits(value["limits"]))
     ):
         raise BridgeError("RESPONSE_INVALID", "预览任务无法识别。", 502, True)
     return Assignment(lease_id, generation, operation)
@@ -120,6 +162,7 @@ class PreviewAgent:
         self._job: Job | None = None
         self._found: Assignment | None = None
         self._released = ""  # 最近一次 Backend 收下了 closed 的租约
+        self._sent: dict[tuple[str, str], dict[str, Any]] = {}  # 报过的内容：重试时原样再报，时间不变
         self._settled = False  # 上次领到的任务办好了，poller 不用等，马上再去领
         self._asked_at = float("-inf")  # 会开预览的页面最近一次来读状态
         self._contact = time.monotonic()
@@ -195,9 +238,10 @@ class PreviewAgent:
     def offer(self, number: int, endpoint: str, conn: socket.socket) -> None:
         with self._cv:
             job = self._job
-            if job is not None and job.number == number and job.conn is conn:
-                job.endpoint = endpoint
-                self._cv.notify_all()
+            if job is None or job.number != number or job.conn is not conn or job.endpoint:
+                return
+            job.endpoint = endpoint
+        threading.Thread(target=self._say_ready, args=(job,), name="preview-ready", daemon=True).start()
 
     def left(self, conn: socket.socket) -> None:
         with self._cv:
@@ -231,7 +275,9 @@ class PreviewAgent:
 
     # Backend
 
-    def _call(self, method: str, path: str, body: dict[str, Any] | None = None, wait: float = 0.0) -> dict[str, Any]:
+    def _call(
+        self, method: str, path: str, body: dict[str, Any] | None = None, wait: float = 0.0
+    ) -> dict[str, Any] | None:
         return call(
             self.config.backend_url, method, "/api/hardware/v1/" + path, body,
             authorization=f"Bearer {self.config.read_token()}",
@@ -240,13 +286,14 @@ class PreviewAgent:
 
     def _current(self, wait: int = 0) -> Assignment | None:
         value = self._call("GET", f"calibration-assignments/current?wait_seconds={wait}", wait=wait)
-        found = parse(value) if value else None
+        found = None if value is None else parse(value)
         self._contact = time.monotonic()
         return found
 
     def _report(self, lease: Job | Assignment, what: str, **values: Any) -> bool:
-        """报一次。收下了返回 True，明确不收（状态已经变了）返回 False；没送到就抛，之后再报。"""
+        """报一次，同一件事重试时内容和第一次一样。收下了返回 True，明确不收（状态已经变了）返回 False；没送到就抛，之后再报。"""
         body = {"contract_version": CONTRACT, "generation": lease.generation, **values}
+        body = self._sent.setdefault((lease.lease_id, what), body)
         try:
             self._call("POST", f"calibration-leases/{lease.lease_id}:{what}", body)
         except BridgeError as exc:
@@ -256,10 +303,37 @@ class PreviewAgent:
         return True
 
     def _closed(self, lease: Job | Assignment) -> bool:
+        """先确认 viewer_gone 再调。"""
         accepted = self._report(lease, "closed", preview_server_stopped=True, camera_owner_released=True, closed_at=_now())
         if accepted:
             self._released = lease.lease_id
+        self._sent = {}
         return accepted
+
+    def _say_ready(self, job: Job) -> None:
+        """单独的线程：回应慢的时候不耽误停。已经要停了，晚到的回应不算数。"""
+        again = False
+        while job.ending is None and not self._stop:
+            try:
+                accepted = self._report(job, "ready", started_at=_now(), stream_endpoint=job.endpoint)
+                if not accepted and again:
+                    # 上一次可能收下了、只是回应丢了：没有待办的任务，就是已经 ready。
+                    accepted = self._current() is None
+            except Exception as exc:  # 文字可能带地址，只记错误码或类型
+                self._note(exc.code if isinstance(exc, BridgeError) else type(exc).__name__)
+                again = True
+                self._pause(TICK)
+                continue
+            with self._cv:
+                if job.ending is not None:
+                    return
+                job.ready = accepted
+            if accepted:
+                LOG.info("preview ready after %.1f s", time.monotonic() - job.since)
+                self._settle()
+            else:
+                self._end(job, STREAM, "backend no longer wants it")
+            return
 
     # 领任务
 
@@ -309,16 +383,14 @@ class PreviewAgent:
         job = self._job
         if job is None or time.monotonic() < job.retry_at:
             return False
-        if job.ending is not None:
-            return job.gone or job.conn is None
-        return job.gone or (bool(job.endpoint) and not job.ready)
+        return job.gone or (job.ending is not None and job.conn is None)
 
     def _take(self, found: Assignment) -> None:
         if found.lease_id == self._released:
             self._settle()  # 报 failed 后长轮询又送来它的停止任务，而 closed 已经收下了
             return
         job = self._job
-        if job is not None and job.lease_id != found.lease_id:
+        if job is not None and (job.lease_id, job.generation) != (found.lease_id, found.generation):
             if found.generation < job.generation:
                 return  # 迟到的旧任务
             job.superseded = True
@@ -329,8 +401,8 @@ class PreviewAgent:
             job = None
         if found.operation == "stop":
             if job is None:
-                # 上次遗留的：没有报到过的进程，就没有开着的端口。
-                if self._closed(found):
+                # 上次遗留的。Bridge 重启过的话，那个预览进程可能还没停：不报，poller 会再把这个任务送来。
+                if viewer_gone() and self._closed(found):
                     LOG.info("preview leftover closed")
                     self._settle()
                 return
@@ -356,25 +428,9 @@ class PreviewAgent:
             self._end(job, CONTROL, "backend unreachable")
         elif not job.ready and now - job.since > START_WAIT:
             self._end(job, STREAM, "no picture in time")
-        elif job.endpoint and not job.ready and now >= job.retry_at:
-            try:
-                accepted = self._report(job, "ready", started_at=_now(), stream_endpoint=job.endpoint)
-                if not accepted and job.retry_at:
-                    # 上一次可能收下了、只是回应丢了：没有待办的任务，就是已经 ready。
-                    accepted = self._current() is None
-            except BridgeError as exc:
-                self._note(exc.code)
-                job.retry_at = now + TICK
-                return
-            if accepted:
-                LOG.info("preview ready after %.1f s", time.monotonic() - job.since)
-                job.ready = True
-                self._settle()
-            else:
-                self._end(job, STREAM, "backend no longer wants it")
 
     def _end(self, job: Job, code: str, why: str) -> None:
-        """让预览进程停，不等。"""
+        """让预览进程停，不等，也不碰网络。"""
         with self._cv:
             if job.ending is None:
                 LOG.info("preview stopping: %s", why)
@@ -387,6 +443,9 @@ class PreviewAgent:
         """预览进程真的没了，才报。"""
         self._hang_up(job)
         if job.conn is not None and not job.gone:
+            return
+        if not viewer_gone():
+            job.retry_at = time.monotonic() + TICK
             return
         try:
             accepted = job.superseded or self._report_end(job)

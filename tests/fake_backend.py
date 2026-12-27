@@ -374,6 +374,8 @@ class Calibration:
         self.polls: list[int] = []
         self.down = False
         self.lose: set[str] = set()  # 这几种回报收下了，但回应丢了
+        self.slow: dict[str, float] = {}  # 这几种回报收下了，但过这么多秒才回应
+        self.answer: dict | None = None  # 领任务时一律回这个
         self.allow_loopback = True  # 测试里地址是 127.0.0.1；真的 Backend 不收
         self.start_seconds = 10.0
 
@@ -417,7 +419,7 @@ class Calibration:
 
     def _pending(self) -> bool:
         self._reap()
-        return self.down or bool(self.lease and self.lease["pending"])
+        return self.down or self.answer is not None or bool(self.lease and self.lease["pending"])
 
     def assignment(self, wait: int) -> dict | None:
         with self.cv:
@@ -426,6 +428,8 @@ class Calibration:
                 self.cv.wait_for(self._pending, wait)
             if self.down:
                 raise Reject(503, "DATABASE_UNAVAILABLE")
+            if self.answer is not None:
+                return self.answer
             lease = self.lease
             if not (lease and lease["pending"]):
                 return None
@@ -616,7 +620,13 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8")
         lease = self.path.removeprefix("/api/hardware/v1/calibration-leases/")
         if lease != self.path:
-            self._calibration(lambda calibration: calibration.report(*lease.split(":"), json.loads(raw)))
+            def report(calibration: Calibration) -> dict:
+                lease_id, what = lease.split(":")
+                value = calibration.report(lease_id, what, json.loads(raw))
+                time.sleep(calibration.slow.get(what, 0))
+                return value
+
+            self._calibration(report)
             return
         if self.path.startswith(("/api/app/", "/api/hardware/v1/device")):
             self._device(raw)

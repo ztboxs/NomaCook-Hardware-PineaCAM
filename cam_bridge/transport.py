@@ -86,10 +86,10 @@ def call(
     timeout: float = 10.0,
     explain: dict[str, str] | None = None,
     empty_ok: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """登记、绑定、在线上报和手机预览用的单次请求。
 
-    empty_ok：204（没有内容）算成功，返回空的。错误信息只用固定文字和错误码，不带 Backend 返回的内容，可以直接显示或写入日志。
+    empty_ok：204（没有内容）算成功，返回 None，和空对象分得开。错误信息只用固定文字和错误码，不带 Backend 返回的内容，可以直接显示或写入日志。
     """
     headers = {"Accept": "application/json"}
     if authorization:
@@ -109,7 +109,7 @@ def call(
     payload = decode(raw) or {}
     result, error = payload.get("data"), payload.get("error")
     if status == 204 and empty_ok:
-        return {}
+        return None
     if 200 <= status < 300:
         if isinstance(result, dict):
             return result

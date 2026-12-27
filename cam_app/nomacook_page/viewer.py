@@ -4,7 +4,11 @@
 
 顺序是定死的（见 cam_bridge/preview.py）：先连上本机 Bridge 报到，拿到该监听的局域网地址；等第一张 JPEG 压好，
 再开端口；最后在同一条连接上把地址报给 Bridge。这条连接断了，或收到 SIGTERM、页面没了，就关端口、断开手机、退出。
-端口开着的时候这条连接一定在，所以 Bridge 看到它断了，就知道地址已经关了。
+端口开着的时候这条连接一定在，所以 Bridge 看到它断了，就知道地址已经关了。断开之前还要收掉交接目录：摄像头进程找不到
+它就不再拷贝画面，不用等页面来收。
+
+从开端口前到全部断开后，一直握着 <交接目录>.lock 这把锁（被强杀时内核会放开）。Bridge 重启后没有以前那条连接，靠它知道
+以前的预览进程还在不在。锁文件是空的，留着不删：删了重建就不是同一把锁了。
 
 画面来自摄像头进程（见 camera_host.py、tape.py 的交接目录），约 10 fps，原尺寸、不裁切、不翻转、不叠界面。只留最新
 一张：手机慢就跳帧，不排队，也不等它。没有手机连着时不压缩。只用 cv2 压 JPEG，**不 import maix**（会动到摄像头用的
@@ -14,7 +18,9 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import http.client
+import io
 import json
 import os
 import secrets
@@ -36,7 +42,8 @@ except ImportError:  # 以脚本方式运行：同目录导入
 FPS = 10
 POLL = 0.01
 BOUNDARY = "nomacook"
-HEADER_WAIT = 2.0  # 连上来这么久还没说清要什么，就断开
+HEADER_WAIT = 2.0  # 整个请求头要在这么久之内发完
+MAX_HEADER = 8 << 10  # 也不能比这长
 SEND_WAIT = 3.0  # 手机这么久收不下一张，就当它不在了
 TURN_WAIT = 0.5  # 上一个客户端刚断开时，等它让出位置
 BUFFER = 64 << 10  # 发送缓冲只放得下一两张，网慢时旧画面不会攒在里面
@@ -78,10 +85,30 @@ class Latest:
             self.cv.notify_all()
 
 
+def read_head(conn: socket.socket) -> bytes:
+    """收下整个请求头。时间和长度都按总数算：一个字节一个字节地发，也占不住位置。"""
+    until = time.monotonic() + HEADER_WAIT
+    head = b""
+    while b"\r\n\r\n" not in head:
+        left = until - time.monotonic()
+        if left <= 0 or len(head) > MAX_HEADER:
+            raise ConnectionError
+        conn.settimeout(left)
+        chunk = conn.recv(4096)
+        if not chunk:
+            raise ConnectionError
+        head += chunk
+    conn.settimeout(SEND_WAIT)
+    return head
+
+
 class Handler(BaseHTTPRequestHandler):
     server: "Server"
-    timeout = HEADER_WAIT
     server_version, sys_version = "NomaCook", ""
+
+    def handle(self) -> None:
+        self.rfile = io.BytesIO(read_head(self.connection))
+        super().handle()
 
     def log_message(self, *_args: object) -> None:
         pass  # 请求行里有随机路径
@@ -116,7 +143,6 @@ class Handler(BaseHTTPRequestHandler):
     def _stream(self, latest: Latest) -> None:
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, BUFFER)
-        self.connection.settimeout(SEND_WAIT)
         self.send_response(200)
         self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={BOUNDARY}")
         self.send_header("Cache-Control", "no-store")
@@ -222,7 +248,9 @@ def watch(room: str, line: Line, parent: int, stop: Stop) -> None:
     if address is None:
         return
     slot, latest, server = tape.Slot(room, tape.FRAME), Latest(), None
+    lock = os.open(room + ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # 握不住就是以前的还没停：不开
         tape.begin(room, FPS)  # 准备好了：从现在起摄像头进程才往里交
         while not line.cut(POLL) and not stop.asked and os.getppid() == parent:
             if server is not None and not latest.watching:
@@ -238,8 +266,11 @@ def watch(room: str, line: Line, parent: int, stop: Stop) -> None:
                 threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
                 line.ready(server.endpoint)
     finally:
+        stop.holding = True
         if server is not None:
             server.finish()
+        tape.close(room)
+        os.close(lock)
 
 
 class Stop:
