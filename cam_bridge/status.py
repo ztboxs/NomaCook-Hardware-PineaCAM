@@ -139,6 +139,12 @@ class StatusMonitor:
         with self._lock:
             return self._page_ready if self._page_open() else None
 
+    def cooking(self) -> bool:
+        """做菜进行中或暂停。"""
+        with self._lock:
+            view = self._view
+        return view is not None and page_state(view.state.status) in {"in_progress", "paused"}
+
     # 线程
 
     def start(self) -> None:

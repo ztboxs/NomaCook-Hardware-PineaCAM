@@ -164,6 +164,7 @@ class Fixture(unittest.TestCase):
             record_room=str(base / "record"),
             record_status=str(base / "record.json"),
             recordings=str(base / "recordings"),
+            view_room=str(base / "view"),
         )
         # 本测试进程就是“页面”：写进模拟的 /proc，运行记录里才有可核实的启动时间。
         write_proc(base / "proc", os.getpid(), "python3", os.getppid(), 4242,
@@ -532,6 +533,7 @@ class FakeLink:
         self.results: queue.Queue = queue.Queue()
         self.touched: list[tuple[str, str]] = []
         self.started = self.stopped = False
+        self.preview = 0
         self._numbers = {"refresh_started": 1, "refresh_ok": 0}
         self._sent: tuple[dict | None, dict | None] = None, None
 

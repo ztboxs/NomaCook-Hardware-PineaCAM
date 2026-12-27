@@ -54,6 +54,7 @@ class BridgeLink:
         # (页面给这次点按的编号, 结果)
         self.results: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue()
         self._ready_at = float("-inf")
+        self.preview = 0  # Bridge 现在要开着的那次手机预览，0 是不要
         self._thread = threading.Thread(target=self._run, name="bridge-status", daemon=True)
 
     def start(self) -> None:
@@ -76,19 +77,26 @@ class BridgeLink:
         self._ready_at = time.monotonic() if value else float("-inf")
 
     def _run(self) -> None:
+        """每 interval 秒读一次。没在做菜时 Bridge 会压住差不多这么久再回，要开、要停手机预览就马上回：
+        这时立即接着读，下一次变化也能马上知道。"""
         while not self._stop.is_set():
+            began, known = time.monotonic(), self.preview
             self.poll()
-            self._wake.wait(self.interval)
+            if self.preview == known:
+                self._wake.wait(max(0.0, self.interval - (time.monotonic() - began)))
             self._wake.clear()
 
     def poll(self) -> None:
         try:
-            status = _get(f"{self.base}/status?page={'ready' if self.ready else 'waiting'}", TIMEOUT)
+            page = "ready" if self.ready else "waiting"
+            status = _get(f"{self.base}/status?page={page}&preview={self.preview}", TIMEOUT)
         except Exception:
             with self._lock:
                 if self._failed_since is None:
                     self._failed_since = time.monotonic()
             return
+        number = status.pop("preview", 0)  # 旧版 Bridge 没有
+        self.preview = number if type(number) is int else 0
         with self._lock:
             self._status = status
             self._fetched_at = self._last_ok = time.monotonic()

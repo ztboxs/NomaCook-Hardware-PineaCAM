@@ -103,6 +103,7 @@ class LinkTest(BridgeCase):
 
     def test_readiness_runs_out_when_the_main_loop_hangs(self) -> None:
         # 后台线程还在每 0.1 秒读一次，但主循环不再续期。
+        self.wait(lambda: (self.link.snapshot()[0] or {}).get("session"))  # 在做菜：Bridge 不压住 /status
         with mock.patch.object(bridge, "READY_LEASE", 0.5, create=True):
             self.link.ready = True
             self.wait(lambda: self.monitor.page_ready() is True)

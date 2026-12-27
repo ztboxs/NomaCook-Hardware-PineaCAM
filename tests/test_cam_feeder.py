@@ -120,7 +120,7 @@ class CameraProcessTest(unittest.TestCase):
     def host(self, *argv: str, path: str | None = None, **options) -> subprocess.Popen:  # noqa: ANN003
         """argv 默认是小画面。返回时摄像头已经开着。"""
         opened = len(self.opened())
-        process = self.spawn(["-c", HOST, self.door, path or self.preview, self.room, str(self.official), *(argv or ARGS)], **options)
+        process = self.spawn(["-c", HOST, self.door, path or self.preview, self.room, self.room + ".view", str(self.official), *(argv or ARGS)], **options)
         self.wait(lambda: len(self.opened()) > opened)
         return process
 
@@ -219,7 +219,7 @@ class CameraProcessTest(unittest.TestCase):
             time.sleep(60)
             """
         )
-        page = self.spawn(["-c", holder, self.door, self.preview, self.room, str(self.official), *ARGS])
+        page = self.spawn(["-c", holder, self.door, self.preview, self.room, self.room + ".view", str(self.official), *ARGS])
         self.wait(lambda: os.path.exists(self.preview))
         reader = self.feeder()
         self.frames(reader.stdout, 3)

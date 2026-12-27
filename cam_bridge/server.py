@@ -18,6 +18,7 @@ from .config import Config
 from .errors import BridgeError
 from .heartbeat import Heartbeat
 from .identity import create_claim, register
+from .preview import PreviewAgent
 from .schema import TOOL_SCHEMAS, validate_tool_input
 from .status import StatusMonitor
 from .timer_wait import TimerWaiter
@@ -35,6 +36,7 @@ class BridgeService:
         self.client = client
         self.monitor = monitor or StatusMonitor(client)
         self.waiter = waiter or TimerWaiter(self.monitor)
+        self.preview = PreviewAgent(client.config, self.monitor)
         # 屏幕一次只提交一个按钮，连点不会排队提交。
         self._touch_lock = threading.Lock()
 
@@ -80,12 +82,20 @@ class BridgeService:
 
 
 class RequestHandler(BaseHTTPRequestHandler):
-    server_version = "NomaCookCAMBridge/0.5"
+    server_version = "NomaCookCAMBridge/0.6"
     protocol_version = "HTTP/1.1"
 
     @property
     def service(self) -> BridgeService:
         return self.server.service  # type: ignore[attr-defined]
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except ConnectionError:
+            pass
+        finally:
+            self.service.preview.left(self.connection)  # 预览进程的连接断了；别的连接不受影响
 
     def log_message(self, fmt: str, *args: object) -> None:
         LOG.info("http %s", fmt % args)
@@ -116,10 +126,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._write(200, {"ok": True, "service": "nomacook-cam-bridge"})
             return
         if path == "/status":
-            page = parse_qs(urlsplit(self.path).query).get("page")
+            query = parse_qs(urlsplit(self.path).query)
+            page, preview = query.get("page"), query.get("preview")
             if page:  # 只有 NomaCook 页面带这个参数；别人来看一眼不算页面开着
                 self.service.monitor.page_seen(page[0] == "ready")
-            self._write(200, self.service.monitor.status())
+                if preview and preview[0].isdecimal():  # 旧版页面不带：不会开预览
+                    self.service.preview.page_asks(int(preview[0]))
+            self._write(200, {**self.service.monitor.status(), "preview": self.service.preview.wanted})
             return
         self._write(404, {"ok": False, "error_code": "RESOURCE_NOT_FOUND", "speech": "没有找到这个工具。"})
 
@@ -159,8 +172,25 @@ class RequestHandler(BaseHTTPRequestHandler):
             LOG.exception("touch request failed")
             self._write(200, {"ok": False, "error_code": "MEDIA_UNAVAILABLE", "message": "做菜服务暂时不可用。"})
 
+    def _preview(self, step: str) -> None:
+        """预览进程报到、报地址，见 preview.py。ready 不回：这条连接留着，断了就是该停了。"""
+        try:
+            body = self._body()
+        except (BridgeError, ValueError):
+            body = {}
+        number, endpoint = body.get("id"), body.get("endpoint")
+        if step == "ready" and type(number) is int and isinstance(endpoint, str):
+            self.service.preview.offer(number, endpoint, self.connection)
+            return
+        address = self.service.preview.hello(number, self.connection) if step == "hello" and type(number) is int else None
+        self.close_connection = address is None
+        self._write(409 if address is None else 200, {"ok": address is not None, "address": address})
+
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path
+        if path.startswith("/preview/"):
+            self._preview(path.removeprefix("/preview/"))
+            return
         if path.startswith("/touch/"):
             self._touch(path.removeprefix("/touch/"))
             return
@@ -221,6 +251,7 @@ def _serve(config: Config) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     server = build_server(config)
     monitor = server.service.monitor  # type: ignore[attr-defined]
+    preview = server.service.preview  # type: ignore[attr-defined]
     heartbeat = Heartbeat(config, page_ready=monitor.page_ready)
     LOG.info("listening on %s:%d", config.listen_host, server.server_port)
     try:
@@ -228,10 +259,12 @@ def _serve(config: Config) -> None:
         signal.signal(signal.SIGTERM, signal.default_int_handler)
         heartbeat.start()
         monitor.start()
+        preview.start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        preview.stop()
         monitor.stop()
         heartbeat.stop()
         server.server_close()

@@ -25,6 +25,7 @@ from .recording import Recording
 from .screens import CARDS, Button, Page, draw
 from .settings import Settings
 from .speaker import Speaker
+from .viewing import Viewing
 
 FRAME = 0.5  # 至少每 0.5 秒看一次界面内容变没变，变了才重画；倒计时和闪烁另按 next_change 准时看
 TICK = 0.03
@@ -47,6 +48,7 @@ class App:
         camera: Camera | None = None,
         speaker: Speaker | None = None,
         recording: Recording | None = None,
+        viewing: Viewing | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -56,6 +58,7 @@ class App:
         self.camera = camera or Camera(self.paths)
         self.speaker = speaker or Speaker()
         self.recording = recording or Recording(self.paths)
+        self.viewing = viewing or Viewing(self.paths)
         self.link = link or BridgeLink()
         self.home = home or Home()
         self.clock = clock
@@ -171,6 +174,7 @@ class App:
             self.dirty = True
             return
         self.speaker.stop()  # 喇叭独占：试听的那一声先放开
+        self.viewing.ask()  # 手机预览到这里为止。不等它：语音启动不能变慢
         if self.camera_down:
             self._open_camera()
             if self.exit_requested:
@@ -242,11 +246,14 @@ class App:
         print(f"NomaCook：{title}。{detail}", file=sys.stderr, flush=True)
 
     def _record(self, **values) -> None:  # noqa: ANN003
-        """把 Harness、摄像头进程、录制进程和跟踪到的进程写进运行记录，下次启动时用来核实归属。"""
-        self.harness.changed = self.camera.changed = self.recording.changed = False
-        (harness, helpers), (camera, more) = self.harness.record(), self.camera.record()
-        recorder, rest = self.recording.child.record()
-        self.owner.update(**values, harness=harness, camera=camera, recorder=recorder, procs=helpers + more + rest)
+        """把 Harness、摄像头进程、录制进程、手机预览进程和跟踪到的进程写进运行记录，下次启动时用来核实归属。"""
+        self.harness.changed = self.camera.changed = self.recording.changed = self.viewing.changed = False
+        procs: list = []
+        for name, child in (("harness", self.harness), ("camera", self.camera),
+                            ("recorder", self.recording.child), ("viewer", self.viewing.child)):  # fmt: skip
+            values[name], helpers = child.record()
+            procs += helpers
+        self.owner.update(**values, procs=procs)
 
     def _apply(self, lines: list[str]) -> None:
         from .logs import parse_line
@@ -302,6 +309,7 @@ class App:
         if self.dirty or now >= self.next_frame:
             self._draw(now)
         self._check_recording()
+        self._check_viewing()
         if not self.dirty and controller.auto_restart_due(now) and not self._should_exit():
             self._restart(auto=True)  # 「正在自动重启」已经上屏
 
@@ -313,19 +321,34 @@ class App:
         if self.owner.data is None:
             return
         recording.poll()
-        if recording.changed:
-            others = self.harness.changed, self.camera.changed
-            try:
-                self._record()
-            except Exception as exc:
-                self.harness.changed, self.camera.changed = others  # 它们的变化还没写进去，照旧由它们自己写
-                recording.not_recorded(type(exc).__name__)
+        self._record_extra(recording)
         if recording.waiting and self.drawn is not None and self.still is not None:
             recording.ui(self.still[1], self.controller.picture)  # 现在屏幕上的这一页
-        if recording.problem:
+        self._report_extra("录屏", recording)
+
+    def _check_viewing(self) -> None:
+        """手机预览。和录屏一样：没写运行记录时不起进程，它的失败不影响做菜。"""
+        if self.owner.data is None:
+            return
+        self.viewing.poll(self.link.preview)
+        self._record_extra(self.viewing)
+        self._report_extra("手机预览", self.viewing)
+
+    def _record_extra(self, part: Recording | Viewing) -> None:
+        if not part.changed:
+            return
+        others = self.harness.changed, self.camera.changed
+        try:
+            self._record()
+        except Exception as exc:
+            self.harness.changed, self.camera.changed = others  # 它们的变化还没写进去，照旧由它们自己写
+            part.not_recorded(type(exc).__name__)
+
+    def _report_extra(self, title: str, part: Recording | Viewing) -> None:
+        if part.problem:
             with contextlib.suppress(OSError, ValueError):  # 日志也可能在写满的卡上
-                self._report("录屏", recording.problem)
-            recording.problem = ""
+                self._report(title, part.problem)
+            part.problem = ""
 
     def _ready(self) -> bool:
         """现在在手机上点开始，能不能看、能不能说。"""
@@ -428,6 +451,7 @@ class App:
                 # 恢复核实不了、提示「请重启」时也不留在内存里。
                 preview.remove(self.paths.preview)
                 tape.close(self.paths.record_room)
+                tape.close(self.paths.view_room)
                 recover(self.paths, self.harness.term_wait, self.harness.GONE_WAIT)
                 preflight(self.paths)
                 self._claim()
@@ -489,10 +513,11 @@ class App:
             # 没收干净时提示留在界面层上，底层先推黑：关界面层时不露出最后一帧画面。
             attempt(lambda: self.device.show_base(None, BLACK))
         attempt(self.recording.ask)  # 先说一声，停别的时候它就在写结尾
+        attempt(self.viewing.ask)
         attempt(self.link.stop)
         attempt(self.speaker.stop)
         clean: list[bool] = []
-        for child in (self.harness, self.camera, self.recording):
+        for child in (self.harness, self.camera, self.recording, self.viewing):
             attempt(lambda child=child: clean.append(child.stop()))
         attempt(self.device.close)
         if self.harness_started:
@@ -502,7 +527,7 @@ class App:
             attempt(lambda: preview.remove(self.paths.preview))
             attempt(lambda: preview.remove(self.paths.camera_door))
         released = [False]
-        if clean == [True, True, True]:
+        if clean == [True] * 4:
             attempt(lambda: released.__setitem__(0, self.busy.release()))
         if released[0]:
             attempt(self.owner.remove)

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import threading
 import time
@@ -14,6 +15,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures" / "backend_ea98a3d.json").read_text(encoding="utf-8")
@@ -343,6 +345,143 @@ class FakeDevice:
         raise Reject(403, "DEVICE_FORBIDDEN")
 
 
+def private_endpoint(url: str) -> bool:
+    """243d54f endpoint.go 的规则（只写了 IPv4）。"""
+    parts = urlsplit(url)
+    if parts.scheme != "http" or parts.username or parts.query or parts.fragment or not parts.path:
+        return False
+    try:
+        address = ipaddress.ip_address(parts.hostname or "")
+    except ValueError:
+        return False
+    return len(parts.path.strip("/").split("/")[-1]) >= 32 and address.is_private and not address.is_loopback
+
+
+class Calibration:
+    """手机预览的租约。状态转换对照 Backend 243d54f 的 internal/commonserver/calibration/repository_sql.go。
+
+    create、cancel、status 是手机那一侧，测试直接调；CAM 那一侧走 HTTP。"""
+
+    FAILURES = {"CALIBRATION_DEVICE_OFFLINE", "CALIBRATION_START_TIMEOUT", "CALIBRATION_STREAM_UNAVAILABLE",
+                "CALIBRATION_LEASE_EXPIRED", "CALIBRATION_CLOSE_UNCONFIRMED", "CALIBRATION_CONTROL_UNAVAILABLE"}  # fmt: skip
+    TERMINAL = {"closed", "cancelled", "expired", "failed"}
+
+    def __init__(self) -> None:
+        self.cv = threading.Condition()
+        self.lease: dict | None = None
+        self.generation = 0
+        self.reports: list[tuple[str, dict]] = []  # 收到的回报，被拒的也在
+        self.polls: list[int] = []
+        self.down = False
+        self.lose: set[str] = set()  # 这几种回报收下了，但回应丢了
+        self.allow_loopback = True  # 测试里地址是 127.0.0.1；真的 Backend 不收
+        self.start_seconds = 10.0
+
+    def create(self) -> dict:
+        with self.cv:
+            old = self.lease
+            if old is not None and old["status"] not in self.TERMINAL:
+                return old
+            if old is not None and not old["released"]:
+                raise Reject(409, "CALIBRATION_CLOSE_UNCONFIRMED")
+            self.generation += 1
+            self.lease = {
+                "id": str(uuid.uuid4()), "generation": self.generation, "status": "requested", "pending": "start",
+                "released": False, "endpoint": "", "code": "", "reason": "", "deadline": time.monotonic() + self.start_seconds,
+            }  # fmt: skip
+            self.cv.notify_all()
+            return self.lease
+
+    def cancel(self) -> None:
+        with self.cv:
+            lease = self.lease
+            if lease["status"] == "requested":
+                lease.update(status="cancelled", released=True, pending="")
+            elif lease["status"] not in self.TERMINAL:
+                lease.update(status="closing", pending="stop", reason="app_cancel")
+            self.cv.notify_all()
+
+    def expire(self) -> None:
+        with self.cv:
+            self.lease.update(status="expired", pending="stop", reason="lease_expired")
+            self.cv.notify_all()
+
+    def _reap(self) -> None:
+        lease = self.lease
+        if lease is None or time.monotonic() <= lease["deadline"]:
+            return
+        if lease["status"] == "requested":
+            lease.update(status="failed", code="CALIBRATION_DEVICE_OFFLINE", released=True, pending="")
+        elif lease["status"] == "starting":
+            lease.update(status="failed", code="CALIBRATION_START_TIMEOUT", pending="stop", reason="start_timeout")
+
+    def _pending(self) -> bool:
+        self._reap()
+        return self.down or bool(self.lease and self.lease["pending"])
+
+    def assignment(self, wait: int) -> dict | None:
+        with self.cv:
+            self.polls.append(wait)
+            if not self._pending():
+                self.cv.wait_for(self._pending, wait)
+            if self.down:
+                raise Reject(503, "DATABASE_UNAVAILABLE")
+            lease = self.lease
+            if not (lease and lease["pending"]):
+                return None
+            if lease["status"] == "requested":
+                lease["status"] = "starting"
+            value = {"contract_version": "calibration.contract.v3", "lease_id": lease["id"],
+                     "generation": lease["generation"], "operation": lease["pending"]}  # fmt: skip
+            due = go_time(datetime.now(timezone.utc) + timedelta(seconds=10))
+            if lease["pending"] == "start":
+                limits = {"max_clients": 1, "min_path_entropy_bits": 128, "control_watchdog_ms": 60000}
+                return {**value, "start_deadline": due, "limits": limits}
+            return {**value, "stop_reason": lease["reason"], "stop_deadline": due}
+
+    def report(self, lease_id: str, what: str, body: dict) -> dict:
+        fields = {
+            "ready": {"contract_version", "generation", "started_at", "stream_endpoint"},
+            "failed": {"contract_version", "generation", "code"},
+            "closed": {"contract_version", "generation", "preview_server_stopped", "camera_owner_released", "closed_at"},
+        }
+        with self.cv:
+            if self.down:
+                raise Reject(503, "DATABASE_UNAVAILABLE")
+            self.reports.append((what, body))
+            self._reap()
+            lease = self.lease
+            bad = Reject(409, "CALIBRATION_INVALID")
+            if set(body) != fields.get(what) or body["contract_version"] != "calibration.contract.v3":
+                raise Reject(400, "CALIBRATION_INVALID")
+            if lease is None or lease["id"] != lease_id or lease["generation"] != body["generation"]:
+                raise bad
+            if what == "ready":
+                url = body["stream_endpoint"]
+                local = self.allow_loopback and url.startswith("http://127.0.0.1:")
+                if lease["status"] != "starting" or not (local or private_endpoint(url)):
+                    raise bad
+                lease.update(status="ready", pending="", endpoint=url)
+            elif what == "failed":
+                if lease["status"] in self.TERMINAL | {"requested"} or body["code"] not in self.FAILURES:
+                    raise bad
+                lease.update(status="failed", code=body["code"], pending="stop", reason="stream_failed")
+            else:
+                if body["preview_server_stopped"] is not True or body["camera_owner_released"] is not True:
+                    raise bad
+                if not lease["released"]:
+                    if lease["status"] not in self.TERMINAL | {"closing"}:
+                        raise bad
+                    lease.update(released=True, pending="")
+                    if lease["status"] == "closing":
+                        lease["status"] = "cancelled"
+            self.cv.notify_all()
+            if what in self.lose:
+                self.lose.discard(what)
+                raise Reject(504, "GATEWAY_TIMEOUT")
+            return {"lease_id": lease["id"], "status": lease["status"]}
+
+
 class FakeBackend:
     """fault 在动作已经生效之后破坏响应；reject 在动作生效之前拒绝。"""
 
@@ -363,6 +502,7 @@ class FakeBackend:
         self.active = 0
         self.delay = 0.0
         self.device = FakeDevice()
+        self.calibration = Calibration()
         self.lock = threading.Lock()
         backend = self
 
@@ -397,8 +537,26 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args: object) -> None:
         pass
 
+    def _calibration(self, step) -> None:  # noqa: ANN001
+        if self.headers.get("Authorization") != "Bearer test-device-token":
+            self._json(401, {"error": {"code": "DEVICE_UNAUTHENTICATED", "message": "synthetic"}})
+            return
+        try:
+            value = step(self.backend.calibration)
+        except Reject as exc:
+            self._json(exc.status, {"request_id": "r", "data": None, "error": {"code": exc.code, "message": "synthetic"}})
+            return
+        if value is None:
+            self._send(204, b"")
+        else:
+            self._json(200, {"request_id": "r", "data": value, "error": None})
+
     def do_GET(self) -> None:  # noqa: N802
         backend = self.backend
+        path, _, query = self.path.partition("?wait_seconds=")
+        if path == "/api/hardware/v1/calibration-assignments/current":
+            self._calibration(lambda calibration: calibration.assignment(int(query or 0)))
+            return
         backend.calls.append((self.path, None, dict(self.headers)))
         time.sleep(backend.delay)
         session = backend.session
@@ -456,6 +614,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         backend = self.backend
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8")
+        lease = self.path.removeprefix("/api/hardware/v1/calibration-leases/")
+        if lease != self.path:
+            self._calibration(lambda calibration: calibration.report(*lease.split(":"), json.loads(raw)))
+            return
         if self.path.startswith(("/api/app/", "/api/hardware/v1/device")):
             self._device(raw)
             return
