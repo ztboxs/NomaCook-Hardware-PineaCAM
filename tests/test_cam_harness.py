@@ -85,6 +85,30 @@ FAKE_HARNESS = textwrap.dedent(
 )
 
 
+CONFIG = {
+    "device": {"cameraFeederPath": "/maixapp/apps/nomacook/nomacook_page/feeder.py"},
+    "video": {"width": 8, "height": 6},
+}
+
+# 假的官方 feeder：8×6 的小画面，一直输出；camera_mode 是 silent 时一直没有画面，crash 时马上退出。
+FAKE_CAMERA = textwrap.dedent(
+    """\
+    import os, struct, sys, time
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "cameras.log"), "a") as f:
+        f.write(" ".join(sys.argv[1:]) + "\\n")
+    mode = open(os.path.join(here, "camera_mode")).read().strip()
+    if mode == "crash":
+        sys.exit(1)
+    width, height = int(sys.argv[1]), int(sys.argv[2])
+    while True:
+        if mode != "silent":
+            os.write(1, struct.pack("<I", width * height * 3) + bytes(width * height * 3))
+        time.sleep(0.01)
+    """
+)
+
+
 def write_proc(
     proc: Path,
     pid: int,
@@ -119,7 +143,9 @@ class Fixture(unittest.TestCase):
         binary.chmod(0o755)
         (app_dir / "mode").write_text("normal")
         (base / "binding.json").write_text("{}")
-        (base / "config.json").write_text("{}")
+        (app_dir / "feeder_camera.py").write_text(FAKE_CAMERA)
+        (app_dir / "camera_mode").write_text("normal")
+        (base / "config.json").write_text(json.dumps(CONFIG))
         (base / "modelbest" / "run").mkdir(parents=True)
         (base / "proc").mkdir()
         self.paths = Paths(
@@ -132,6 +158,8 @@ class Fixture(unittest.TestCase):
             lock=str(base / "nomacook.lock"),
             proc=str(base / "proc"),
             preview=str(base / "preview.rgb"),
+            camera_door=str(base / "camera.sock"),
+            settings=str(base / "settings.json"),
         )
         # 本测试进程就是“页面”：写进模拟的 /proc，运行记录里才有可核实的启动时间。
         write_proc(base / "proc", os.getpid(), "python3", os.getppid(), 4242,
@@ -147,6 +175,11 @@ class Fixture(unittest.TestCase):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
         return sleeper.pid
+
+    def cameras(self) -> list[str]:
+        """每次打开摄像头用的参数。"""
+        path = Path(self.paths.app_dir) / "cameras.log"
+        return path.read_text().splitlines() if path.exists() else []
 
     def mode(self, value: str) -> None:
         (Path(self.paths.app_dir) / "mode").write_text(value)
@@ -187,11 +220,19 @@ class PreflightTest(Fixture):
         self.addCleanup(binding.chmod, 0o600)
         preflight(self.paths)
 
+    def test_config_without_our_feeder_is_refused(self) -> None:
+        # 不是我们的 feeder：Harness 会自己再开一次摄像头，和摄像头进程抢。
+        for text in ("x", "{}", '{"device": []}', '{"device": {"cameraFeederPath": "/maixapp/x/feeder_camera.py"}}'):
+            with self.subTest(text=text), self.assertRaises(Notice) as caught:
+                (self.base / "config.json").write_text(text)
+                preflight(self.paths)
+            self.assertEqual(caught.exception.title, "NomaCook 语音配置是旧的")
+
     def test_missing_config_or_binary(self) -> None:
         (self.base / "config.json").unlink()
         with self.assertRaises(Notice):
             preflight(self.paths)
-        (self.base / "config.json").write_text("{}")
+        (self.base / "config.json").write_text(json.dumps(CONFIG))
         (Path(self.paths.app_dir) / "o5-harness-rs").chmod(0o644)
         with self.assertRaises(Notice):
             preflight(self.paths)
@@ -487,6 +528,8 @@ class FakeLink:
         self.results: queue.Queue = queue.Queue()
         self.touched: list[tuple[str, str]] = []
         self.started = self.stopped = False
+        self._numbers = {"refresh_started": 1, "refresh_ok": 0}
+        self._sent: tuple[dict | None, dict | None] = None, None
 
     def start(self) -> None:
         self.started = True
@@ -498,7 +541,15 @@ class FakeLink:
         pass
 
     def snapshot(self) -> tuple[dict | None, float, float | None]:
-        return self.status, time.monotonic(), None
+        """像 Bridge 一样带上拉取编号：第一次看到的是打开之前拉的，之后每次都拉成功（断网时不变）。"""
+        if self.status is None:
+            return None, time.monotonic(), None
+        first = self._sent[0] is None
+        if self._sent[0] is not self.status or self._numbers["refresh_ok"] == 0:
+            if not first and self.status.get("backend_reachable"):
+                self._numbers = {"refresh_started": 2, "refresh_ok": 2}
+            self._sent = self.status, {**self._numbers, **self.status}
+        return self._sent[1], time.monotonic(), None
 
     def touch(self, button: str, view_ref: str, op: int) -> None:
         self.touched.append((button, view_ref))
@@ -507,6 +558,7 @@ class FakeLink:
 
 SESSION = {
     "ok": True,
+    "version": "0.5.0",
     "backend_reachable": True,
     "refresh_age_seconds": 0.1,
     "active": True,
@@ -610,7 +662,7 @@ class RunnerTest(Fixture):
         def until() -> bool:
             if self.starts() == 1 and app.controller.harness_exit is not None:
                 self.mode("normal")
-            return device.opened >= 2 and app.controller.voice.link == "ready" and device.turns > 5
+            return self.starts() == 2 and app.controller.voice.link == "ready" and device.turns > 5
 
         device.until = until
         app.run()
@@ -618,9 +670,9 @@ class RunnerTest(Fixture):
         self.assertTrue(app.controller.auto_restart_used)
         self.assertFalse(app.controller.restart_used)  # 手动的那次还留着
         self.assertIsNone(app.controller.harness_exit)
-        # 重启前屏幕上说了在自动重启；先关屏幕，等 Harness 接上摄像头后再打开。
+        # 重启前屏幕上说了在自动重启；摄像头和屏幕都不动，画面不断。
         self.assertTrue(any("正在自动重启" in c.all_text() for c in device.canvases))
-        self.assertEqual(device.events, ["open", "close", "open", "close"])
+        self.assertEqual(device.events, ["open", "close"])
         self.assertEqual(link.touched, [])  # 重启不替用户提交任何动作
         self.assertIsNone(app.harness.process)
         self.assertFalse(Path(self.paths.busy).exists())
@@ -656,14 +708,14 @@ class RunnerTest(Fixture):
             with self.subTest(how):
                 (Path(self.paths.app_dir) / "starts.log").unlink(missing_ok=True)
                 self.mode("normal")
-                idle = {**SESSION, "active": False, "session": None}
                 device = FakeDevice(frames=20_000)
-                app, _ = self.app(device, idle)
+                app, _ = self.app(device)
                 real_exited = app.harness.exited
                 gone: list[int] = []
+                touches: list[int] = []
 
                 def exited(app=app, device=device, gone=gone, real_exited=real_exited, how=how):  # noqa: ANN001, ANN202
-                    if not gone and app.controller.voice.link == "ready" and device.turns > 3:
+                    if not gone and app.controller.voice.link == "ready" and len(touches) >= 2:
                         app.harness.process.kill()
                         while real_exited() is None:
                             time.sleep(0.01)
@@ -672,8 +724,12 @@ class RunnerTest(Fixture):
                             app.request_exit()
                     return real_exited()
 
-                def read_touch(gone=gone, how=how) -> tuple[int, int, bool]:  # noqa: ANN001
-                    return (580, 40, True) if gone and how == "tap" else (0, 0, False)
+                def read_touch(app=app, device=device, gone=gone, touches=touches, how=how):  # noqa: ANN001, ANN202
+                    # 做菜中退出要点两次：先点一次、松开，语音退出的那一帧正好点第二次。
+                    if app.controller.voice.link != "ready" and not gone or device.turns <= 3:
+                        return 0, 0, False
+                    touches.append(1)
+                    return 580, 40, how == "tap" and (len(touches) == 1 or bool(gone))
 
                 app.harness.exited = exited  # type: ignore[method-assign]
                 device.read_touch = read_touch  # type: ignore[method-assign]
@@ -711,21 +767,31 @@ class RunnerTest(Fixture):
                 self.assertFalse(Path(self.paths.owner).exists())
 
     def test_exit_while_waiting_for_camera_does_not_open_screen(self) -> None:
-        self.mode("quiet")
+        (Path(self.paths.app_dir) / "camera_mode").write_text("silent")
         device = FakeDevice(frames=20_000)
-        app, link = self.app(device)
-        device.until = lambda: self.starts() == 1
+        app, _ = self.app(device)
+        device.until = lambda: len(self.cameras()) == 1
         app.run()
         self.assertEqual(device.trace, [])
-        self.assertFalse(link.started)
-        self.assertIsNone(app.harness.process)
+        self.assertEqual(self.starts(), 0)
+        self.assertIsNone(app.camera.process)
         self.assertFalse(Path(self.paths.busy).exists())
 
     def test_auto_restart_waits_until_network_is_back(self) -> None:
         self.mode("crash")
         device = FakeDevice(frames=20_000)
-        app, link = self.app(device, {**SESSION, "backend_reachable": False, "refresh_age_seconds": 30})
+        app, link = self.app(device)
         seen: list[int] = []
+        real_start = app.harness.start
+
+        def start() -> None:
+            real_start()
+            if self.starts_asked == 0:  # 语音刚启动就断网
+                link.status = {**SESSION, "backend_reachable": False, "refresh_age_seconds": 30}
+            self.starts_asked += 1
+
+        self.starts_asked = 0
+        app.harness.start = start  # type: ignore[method-assign]
 
         def until() -> bool:
             if app.controller.harness_exit is not None and len(seen) < 50:
@@ -733,7 +799,7 @@ class RunnerTest(Fixture):
                 if len(seen) == 50:
                     self.mode("normal")
                     link.status = SESSION
-            return device.opened >= 2 and app.controller.voice.link == "ready"
+            return self.starts() == 2 and app.controller.voice.link == "ready"
 
         device.until = until
         app.run()
@@ -747,7 +813,7 @@ class RunnerTest(Fixture):
         app.controller.auto_restart_used = manual  # 手动：当作自动的那次已经用过
         # 重启被拦下后显示提示屏，画出来就结束；真的重启了也立刻结束，交给断言判断。
         device.until = lambda: (app.controller.notice is not None and app.dirty is False) or (
-            device.opened >= 2
+            self.starts() >= 2
         )
         real_restart = app._restart
 
@@ -805,7 +871,7 @@ class RunnerTest(Fixture):
 
     def test_restart_checks_binding_and_config_again(self) -> None:
         for manual in self.each_restart():
-            (self.base / "config.json").write_text("{}")
+            (self.base / "config.json").write_text(json.dumps(CONFIG))
             app, device = self.crash_then_restart(lambda: (self.base / "config.json").unlink(), manual)
             self.assertEqual(self.starts(), 1)
             self.assertTrue(any("还没有 NomaCook 语音配置" in c.all_text() for c in device.canvases))

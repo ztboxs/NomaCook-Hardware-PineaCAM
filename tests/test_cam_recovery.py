@@ -489,7 +489,7 @@ class OwnershipTest(Case):
             last = helper
         harness.track()
         self.addCleanup(lambda: (last.kill(), last.wait()))
-        self.assertEqual([entry[0] for entry in harness.record()["procs"]], [last.pid])
+        self.assertEqual([entry[0] for entry in harness.record()[1]], [last.pid])
 
     def test_track_follows_exec_of_tracked_helper(self) -> None:
         # nice 换成 python3、launch.py 换成官方 feeder：进程号和启动时间不变，命令行变了。
@@ -511,7 +511,7 @@ class OwnershipTest(Case):
         write_proc(self.proc, helper.pid, "python3", root, 9300, group=root, session=root, cmdline=feeder_cmd)
         harness.track()
         self.assertTrue(harness.changed)
-        self.assertEqual(harness.record()["procs"], [[helper.pid, "9300", "\0".join(feeder_cmd) + "\0"]])
+        self.assertEqual(harness.record()[1], [[helper.pid, "9300", "\0".join(feeder_cmd) + "\0"]])
 
     def test_refused_page_leaves_old_record(self) -> None:
         # 新页面复用了旧页面的进程号（启动时间不同），被拒绝启动：不删旧记录。
@@ -583,7 +583,7 @@ class OccupiedTest(Case):
         self.assertIn("屏幕", err)
         self.assertIn("请先在 O5 Harness 里扫码绑定", err)
 
-    def test_open_failure_after_harness_start_cleans_up(self) -> None:
+    def test_open_failure_after_camera_start_cleans_up(self) -> None:
         device = FakeDevice(frames=60)
 
         def broken_open() -> None:
@@ -592,45 +592,44 @@ class OccupiedTest(Case):
         device.open = broken_open  # type: ignore[method-assign]
         device, err = self.run_quietly(device)
         self.assertIn("屏幕", err)
-        self.assertEqual(self.starts(), 1)
-        self.assertFalse(self.link.started)  # 第 6 轮建议 2：直接收尾，不再开始读 Bridge
+        self.assertEqual(self.starts(), 0)  # 直接收尾，不启动语音
         self.assertFalse(Path(self.paths.busy).exists())
         self.assertFalse(Path(self.paths.owner).exists())
         self.assertFalse(Path(self.paths.log).exists())
 
-    def test_open_failure_on_restart_goes_straight_to_cleanup(self) -> None:
-        # 重启（自动、手动）时第二次开屏失败：不再取画布画图，直接收尾。
-        for manual in (False, True):
-            with self.subTest(manual=manual):
-                self.mode("crash")
-                device = FakeDevice(frames=20_000)
-                app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False),
-                          link=FakeLink(SESSION), home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
-                app.controller.auto_restart_used = manual
-                failed_at: list[int] = []
-                real_open = device.open
+    def test_open_failure_when_camera_is_opened_again_goes_straight_to_cleanup(self) -> None:
+        # 摄像头停过，启动语音前重开它，第二次开屏失败：不再取画布画图，不启动语音，直接收尾。
+        import contextlib
+        import io
 
-                def open_(device=device, real_open=real_open, failed_at=failed_at) -> None:  # noqa: ANN001
-                    if device.opened:
-                        failed_at.append(len(device.canvases))
-                        raise RuntimeError("Open display failed")
-                    real_open()
+        (Path(self.paths.app_dir) / "camera_mode").write_text("crash")
+        device = FakeDevice(frames=20_000)
+        link = FakeLink({**SESSION, "active": False, "session": None})
+        app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False),
+                  link=link, home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
+        failed_at: list[int] = []
+        real_open = device.open
 
-                def read_touch(app=app, device=device) -> tuple[int, int, bool]:  # noqa: ANN001
-                    device.down = "restart" in [b.name for b in app.controller.buttons] and not device.down
-                    return (400, 400, True) if device.down else (0, 0, False)
+        def open_() -> None:
+            if device.opened:
+                failed_at.append(len(device.canvases))
+                raise RuntimeError("Open display failed")
+            real_open()
 
-                device.open = open_  # type: ignore[method-assign]
-                device.read_touch = read_touch  # type: ignore[method-assign]
-                import contextlib
-                import io
+        def until() -> bool:
+            if app.camera_down and device.turns > 3:
+                link.status = SESSION
+            return False
 
-                with contextlib.redirect_stderr(io.StringIO()):
-                    app.run()
-                self.assertEqual(failed_at, [len(device.canvases)])  # 失败之后没有再取画布
-                self.assertGreater(device.frames, 0)
-                self.assertIsNone(app.harness.process)
-                self.assertFalse(Path(self.paths.busy).exists())
+        device.open = open_  # type: ignore[method-assign]
+        device.until = until
+        with contextlib.redirect_stderr(io.StringIO()):
+            app.run()
+        self.assertEqual(failed_at, [len(device.canvases)])  # 失败之后没有再取画布
+        self.assertGreater(device.frames, 0)
+        self.assertEqual(self.starts(), 0)
+        self.assertEqual(len(self.cameras()), 2)
+        self.assertFalse(Path(self.paths.busy).exists())
 
     def test_maix_device_partial_open_releases_display(self) -> None:
         from nomacook_page.maix_device import MaixDevice
@@ -781,19 +780,23 @@ class PreviewPageTest(Case):
         self.assertFalse(app.dirty)
 
     def test_startup_and_exit_remove_preview_and_blank_base(self) -> None:
+        (Path(self.paths.app_dir) / "camera_mode").write_text("silent")  # 画面由下面自己写
+        patch = mock.patch.object(runner_module, "CAMERA_WAIT", 0.2)
+        patch.start()
+        self.addCleanup(patch.stop)
         Path(self.paths.preview).write_bytes(b"left over from a killed feeder")
         device = FakeDevice(frames=20_000)
         seen: list[bool] = []
         app = App(device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
                   home=Home(enabled=False), sleep=lambda _s: time.sleep(0.005))
         app.harness.GONE_WAIT = 0.5
-        real_start = app.harness.start
+        real_start = app.camera.start
 
-        def start() -> None:
+        def start(args: list[str]) -> None:
             seen.append(os.path.exists(self.paths.preview))
-            real_start()
+            real_start(args)
 
-        app.harness.start = start  # type: ignore[method-assign]
+        app.camera.start = start  # type: ignore[method-assign]
 
         def until() -> bool:
             if device.turns == 2:
@@ -802,7 +805,7 @@ class PreviewPageTest(Case):
 
         device.until = until
         app.run()
-        self.assertEqual(seen, [False])  # 上次留下的在启动 Harness 前就删了
+        self.assertEqual(seen, [False])  # 上次留下的在打开摄像头前就删了
         self.assertIn(9, device.bases)
         self.assertEqual(device.bases[-1], (0, 0, 0))  # 退出：底层也推黑，关掉界面层不会露出画面
         self.assertFalse(os.path.exists(self.paths.preview))
@@ -819,6 +822,7 @@ class RedrawTest(Case):
         self.device = FakeDevice()
         self.app = App(self.device, self.paths, harness=Harness(self.paths, term_wait=0.5, guard=False), link=FakeLink(SESSION),
                        home=Home(enabled=False), clock=lambda: self.now[0], sleep=lambda _s: None)
+        self.app.controller.voice_started()  # 语音当作已经在运行
         self.app.controller.voice.link, self.app.controller.voice.ever_ready = "ready", True
         self.session: dict = {}
         self.status: dict = {}
@@ -1123,9 +1127,9 @@ class ExitScreenTest(Case):
         self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
         self.assertEqual(device.bases[-1], (0, 0, 0))
 
-    def test_unclean_before_first_frame_still_shows_notice(self) -> None:
+    def test_unclean_right_after_voice_start_still_shows_notice(self) -> None:
         # 第 8 轮建议：Harness 在摄像头就绪前退出、辅助进程没收干净，同时收到退出请求，还没画过一帧。
-        for when in ("cleanup", "after_open"):
+        for when in ("cleanup", "after_exit"):
             with self.subTest(when):
                 self.mode("crash_early")
                 device = FakeDevice(frames=20_000)
@@ -1141,10 +1145,13 @@ class ExitScreenTest(Case):
                     return code
 
                 app.harness.exited = exited  # type: ignore[method-assign]
-                if when == "after_open":
-                    device.until = lambda device=device: device.is_open
+                if when == "after_exit":
+                    device.until = lambda app=app: app.controller.harness_exit is not None
                 app.run()
-                self.assertEqual(device.trace, ["open", "frame", "harness.stop", "close"])
+                # 先是正常页面（屏幕先于语音打开，画几帧看时机），最后一帧是提示；不黑屏。
+                self.assertEqual(device.trace[0], "open")
+                self.assertEqual(device.trace[-3:], ["frame", "harness.stop", "close"])
+                self.assertNotIn("black", device.trace)
                 self.assertIn("后台还有语音程序没退出", device.canvases[-1].all_text())
 
     def signal_inside(self, where: str) -> tuple[FakeDevice, int]:

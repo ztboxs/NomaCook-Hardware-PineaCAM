@@ -7,6 +7,7 @@ import json
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from cam_bridge.backend import BackendClient
 from cam_bridge.config import Config
@@ -173,6 +174,27 @@ class StatusContentTest(StatusCase):
                 self.assertEqual(status["ended"]["state"], expected)
                 self.assertEqual(status["ended"]["stage_count"], 3)
 
+    def test_ref_ties_ended_to_the_session_it_was(self) -> None:
+        # 页面靠它认是不是同一单；是摘要，不是会话 ID。
+        first = self.status()["session"]["ref"]
+        self.assertEqual(self.status()["session"]["ref"], first)
+        self.assertNotIn(self.backend.session.id, first)
+        restarted = self.make_service().monitor  # Bridge 重启：还是同一单，代号不变
+        restarted.refresh()
+        self.assertEqual(restarted.status()["session"]["ref"], first)
+        self.backend.session._finish({})
+        self.assertEqual(self.status()["ended"]["ref"], first)
+
+    def test_refresh_numbers_tell_when_a_read_began(self) -> None:
+        # 页面靠它认「打开之后」成功读到过没有：编号在开始拉的时候给，失败的不算。
+        self.assertEqual([self.monitor.status()[k] for k in ("refresh_started", "refresh_ok")], [0, 0])
+        self.status()
+        self.backend.snapshot_status = 503
+        status = self.status()
+        self.assertEqual([status[k] for k in ("refresh_started", "refresh_ok")], [2, 1])
+        self.backend.snapshot_status = 200
+        self.assertEqual(self.status()["refresh_ok"], 3)
+
     def test_ended_without_final_snapshot_says_ended(self) -> None:
         self.status()
         self.backend.session._finish({})
@@ -251,6 +273,21 @@ class PollingTest(StatusCase):
         settled = self.assignment_reads()
         time.sleep(0.6)
         self.assertEqual(self.assignment_reads(), settled)
+
+    def test_open_page_finds_new_session_quickly(self) -> None:
+        # 没有会话时页面开着：最多 2 秒发现新的一单；页面关了回到 15 秒。
+        now = [100.0]
+        self.backend.session = None
+        self.monitor.refresh()
+        self.assertEqual((self.monitor.interval(), self.monitor.page_ready()), (15.0, None))
+        with mock.patch("cam_bridge.status.time.monotonic", lambda: now[0]):
+            self.monitor.page_seen(True)
+            self.assertEqual((self.monitor.interval(), self.monitor.page_ready()), (2.0, True))
+            self.assertEqual(self.monitor.status()["poll_seconds"], 2.0)
+            self.monitor.page_seen(False)
+            self.assertIs(self.monitor.page_ready(), False)
+            now[0] += 6.0
+            self.assertEqual((self.monitor.interval(), self.monitor.page_ready()), (15.0, None))
 
     def test_bad_snapshot_does_not_stop_polling(self) -> None:
         monitor = StatusMonitor(self.service.client, active_interval=0.05, idle_interval=0.05)

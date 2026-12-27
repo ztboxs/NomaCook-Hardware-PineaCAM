@@ -1,4 +1,4 @@
-"""摄像头转发 feeder 和取景画面文件：逐字节转发、参数透传、原子写、各种退出时的清理、页面读取。"""
+"""摄像头进程、Harness 的 feeder 和取景画面文件：逐字节转发、参数透传、原子写、各种退出时的清理、页面读取。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import io
 import json
 import os
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -21,45 +22,49 @@ ROOT = Path(__file__).resolve().parent.parent
 CAM = ROOT / "cam_app"
 sys.path.insert(0, str(CAM))
 
-from nomacook_page import feeder, preview  # noqa: E402
+from nomacook_page import camera_host, feeder, preview  # noqa: E402
 
 W, H = 8, 6
 SIZE = W * H * 3
+ARGS = [str(W), str(H)]
 
-# 假的官方 feeder：记下参数和进程号，按 FAKE_MODE 输出帧后退出或一直输出。
+# 假的官方 feeder：记下参数和进程号，一直输出帧；FAKE_END 这个文件出现后再输出 3 帧和一段怪尾巴就退出。
 FAKE = textwrap.dedent(
     """
     import json, os, struct, sys, time
-    with open(os.environ["FAKE_ARGS"], "w") as f:
-        json.dump({"argv": sys.argv[1:], "pid": os.getpid()}, f)
+    with open(os.environ["FAKE_ARGS"], "a") as f:
+        f.write(json.dumps({"argv": sys.argv[1:], "pid": os.getpid()}) + "\\n")
     out = os.fdopen(1, "wb", buffering=0)
-    size = int(os.environ["FAKE_SIZE"])
-    mode = os.environ["FAKE_MODE"]
-    n = 0
-    while True:
-        data = bytes((n * 7 + i) % 256 for i in range(size))
+    size = int(sys.argv[1]) * int(sys.argv[2]) * 3
+    pattern = bytes(range(256)) * (size // 256 + 2)
+    n, left = 0, None
+    while left != 0:
+        data = pattern[n % 256 : n % 256 + size]
         out.write(struct.pack("<I", size) + data)
         n += 1
-        if mode == "exit" and n == 7:
-            out.write(struct.pack("<I", 10) + b"x" * 10)  # 长度不符的帧也原样转发
-            out.write(b"\\x05\\x00")  # 半个头
-            sys.exit(int(os.environ.get("FAKE_CODE", "0")))
-        if mode == "forever":
-            time.sleep(0.01)
+        if left is None and os.path.exists(os.environ["FAKE_END"]):
+            left = 4
+        left = left and left - 1
+        time.sleep(0.003)
+    out.write(struct.pack("<I", 10) + b"x" * 10)  # 长度不符的帧也原样转发
+    out.write(b"\\x05\\x00")  # 半个头
+    sys.exit(int(os.environ.get("FAKE_CODE", "0")))
     """
 )
+TAIL = struct.pack("<I", 10) + b"x" * 10 + b"\x05\x00"
 
-RUN = (
-    "import os, sys; sys.path.insert(0, os.environ['CAM']); from nomacook_page import feeder; "
-    "sys.exit(feeder.main(sys.argv[1:], official=os.environ['FAKE_OFFICIAL'], path=os.environ['FAKE_PREVIEW'], proc=os.environ['FAKE_PROC']))"
+HOST = (
+    "import os, sys; sys.path.insert(0, os.environ['CAM']); from nomacook_page import camera_host; "
+    "sys.exit(camera_host.main(sys.argv[1:], proc=os.environ['FAKE_PROC']))"
 )
+FEEDER = str(CAM / "nomacook_page" / "feeder.py")
 
 
 def expected_stream(frames: int = 7) -> bytes:
     out = b""
     for n in range(frames):
         out += struct.pack("<I", SIZE) + bytes((n * 7 + i) % 256 for i in range(SIZE))
-    return out + struct.pack("<I", 10) + b"x" * 10 + b"\x05\x00"
+    return out + TAIL
 
 
 def gone(pid: int, wait: float = 5.0) -> bool:
@@ -73,33 +78,32 @@ def gone(pid: int, wait: float = 5.0) -> bool:
     return False
 
 
-class FeederProcessTest(unittest.TestCase):
-    """真实子进程：Harness 一侧用管道读本 feeder 的输出。"""
+class CameraProcessTest(unittest.TestCase):
+    """真实子进程：页面启动摄像头进程，Harness 启动 feeder.py 并从它的标准输出读帧。"""
 
     def setUp(self) -> None:
+        # Unix socket 的路径有长度上限，不能放太深的临时目录。
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         base = Path(self.dir.name)
-        (base / "fake_feeder_camera.py").write_text(FAKE)
-        self.args = base / "args.json"
+        self.official = base / "fake_feeder_camera.py"
+        self.official.write_text(FAKE)
+        self.args = base / "args.jsonl"
+        self.end = base / "end"
         self.preview = str(base / "nomacook_preview.rgb")
+        self.door = str(base / "camera.sock")
         self.env = {
             **os.environ,
             "CAM": str(CAM),
-            "FAKE_OFFICIAL": str(base / "fake_feeder_camera.py"),
-            "FAKE_PREVIEW": self.preview,
             "FAKE_ARGS": str(self.args),
-            "FAKE_SIZE": str(SIZE),
-            "FAKE_PROC": str(base / "proc"),  # 默认不存在：整理不了也照常转发
+            "FAKE_END": str(self.end),
+            "FAKE_PROC": str(base / "proc"),  # 默认不存在：整理不了也照常打开
+            feeder.DOOR_ENV: self.door,
         }
 
-    def start(self, mode: str, *argv: str, **env: str) -> subprocess.Popen:
-        process = subprocess.Popen(
-            [sys.executable, "-c", RUN, *argv],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            env={**self.env, "FAKE_MODE": mode, **env},
-        )
+    def spawn(self, argv: list[str], **options) -> subprocess.Popen:  # noqa: ANN003
+        options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "env": self.env, **options}
+        process = subprocess.Popen([sys.executable, *argv], **options)
         self.addCleanup(self._reap, process)
         return process
 
@@ -108,157 +112,180 @@ class FeederProcessTest(unittest.TestCase):
         if process.poll() is None:
             process.kill()
         process.wait()
-        if process.stdout:
-            process.stdout.close()
+        for pipe in (process.stdout, process.stderr):
+            if pipe:
+                pipe.close()
 
-    def child_pid(self) -> int:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                return json.loads(self.args.read_text())["pid"]
-            except (OSError, ValueError):
-                time.sleep(0.02)
-        self.fail("fake feeder did not start")
+    def host(self, *argv: str, path: str | None = None, **options) -> subprocess.Popen:  # noqa: ANN003
+        """argv 默认是小画面。返回时摄像头已经开着。"""
+        opened = len(self.opened())
+        process = self.spawn(["-c", HOST, self.door, path or self.preview, str(self.official), *(argv or ARGS)], **options)
+        self.wait(lambda: len(self.opened()) > opened)
+        return process
 
-    def wait_preview(self) -> None:
-        deadline = time.monotonic() + 5
-        while not os.path.exists(self.preview):
-            self.assertLess(time.monotonic(), deadline, "no preview written")
+    def feeder(self, *argv: str, **options) -> subprocess.Popen:  # noqa: ANN003
+        return self.spawn([FEEDER, *(argv or ARGS)], **options)
+
+    def opened(self) -> list[dict]:
+        try:
+            return [json.loads(line) for line in self.args.read_text().splitlines()]
+        except (OSError, ValueError):
+            return []
+
+    def wait(self, check, timeout: float = 10.0) -> None:  # noqa: ANN001
+        deadline = time.monotonic() + timeout
+        while not check():
+            self.assertLess(time.monotonic(), deadline, "timed out")
             time.sleep(0.02)
 
+    def frames(self, stream, count: int, size: int = SIZE) -> list[int]:  # noqa: ANN001
+        """读 count 帧，内容逐字节核对，返回每帧的序号（对 256 取余）。"""
+        numbers = []
+        for _ in range(count):
+            self.assertEqual(stream.read(4), struct.pack("<I", size))
+            data = stream.read(size)
+            numbers.append(data[0])
+            self.assertEqual(data, (bytes(range(256)) * (size // 256 + 2))[data[0] : data[0] + size])
+        return numbers
+
+    def assert_in_order(self, numbers: list[int]) -> None:
+        self.assertEqual(numbers, [(numbers[0] + i) % 256 for i in range(len(numbers))])
+
     def test_forwards_byte_for_byte_and_passes_arguments(self) -> None:
-        process = self.start("exit", str(W), str(H), "--fps", "15", "--hmirror")
-        out, _ = process.communicate(timeout=20)
-        self.assertEqual(out, expected_stream())
-        self.assertEqual(json.loads(self.args.read_text())["argv"], [str(W), str(H), "--fps", "15", "--hmirror"])
-        self.assertEqual(process.returncode, 0)
-        self.assertFalse(os.path.exists(self.preview))  # 官方 feeder 退出：跟着退出并删掉取景画面
-        self.assertFalse([name for name in os.listdir(self.dir.name) if name.endswith(".tmp")])
+        argv = [str(W), str(H), "--fps", "15", "--hmirror"]
+        host = self.host(*argv)
+        self.wait(lambda: os.path.exists(self.preview))  # 没有人连着时取景画面照样有
+        reader = self.feeder(*argv)
+        self.assert_in_order(self.frames(reader.stdout, 20))  # 从一帧的开头开始，一帧不少、一个字节不差
+        self.end.touch()
+        rest = reader.stdout.read()
+        self.assertTrue(rest.endswith(TAIL))
+        self.assert_in_order(self.frames(io.BytesIO(rest[: -len(TAIL)]), (len(rest) - len(TAIL)) // (SIZE + 4)))
+        self.assertEqual([item["argv"] for item in self.opened()], [argv])
+        self.assertEqual(host.wait(10), 0)  # 官方 feeder 退出：跟着退出，删掉取景画面和 socket
+        self.assertEqual(reader.wait(10), 1)
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ["args.jsonl", "end", "fake_feeder_camera.py"])
+
+    def test_slow_harness_holds_the_camera_like_before(self) -> None:
+        # Harness 一时不读：摄像头进程等着，不丢帧、不乱序，和官方 feeder 直接写给它时一样。
+        argv = ["160", "120"]
+        self.host(*argv)
+        reader = self.feeder(*argv)
+        size = 160 * 120 * 3
+        first = self.frames(reader.stdout, 2, size)
+        time.sleep(0.5)
+        self.assert_in_order(first + self.frames(reader.stdout, 30, size))
+
+    def test_camera_stays_open_across_harness_restarts(self) -> None:
+        host = self.host()
+        for how in ("kill", "close"):
+            with self.subTest(how):
+                reader = self.feeder()
+                self.frames(reader.stdout, 5)
+                if how == "kill":
+                    reader.kill()  # Harness 停 feeder 用的是 SIGKILL
+                    reader.stdout.read()  # 读得到结尾：摄像头进程马上关掉了它手里的管道
+                else:
+                    reader.stdout.close()  # Harness 自己没了：读端随它关掉
+                reader.wait(10)
+        self.assertIsNone(host.poll())
+        self.assertEqual(len(self.opened()), 1)  # 摄像头只打开过一次
+        self.frames(self.feeder().stdout, 5)
+
+    def test_other_arguments_are_reported_and_feeder_waits_for_the_new_camera(self) -> None:
+        host = self.host()
+        wanted = ["16", "8", "--fps", "10"]
+        reader = self.feeder(*wanted)
+        self.assertEqual(host.wait(10), camera_host.WANT)
+        self.assertEqual(json.loads(host.stdout.read()), wanted)
+        self.assertTrue(gone(self.opened()[0]["pid"]))  # 旧的摄像头先关干净
+        self.assertIsNone(reader.poll())
+        self.host(*wanted)
+        self.frames(reader.stdout, 5, 16 * 8 * 3)
 
     def test_official_failure_is_passed_on(self) -> None:
-        process = self.start("exit", str(W), str(H), FAKE_CODE="3")
-        out, _ = process.communicate(timeout=20)
-        self.assertEqual(out, expected_stream())
-        self.assertEqual(process.returncode, 1)
+        self.env["FAKE_CODE"] = "3"
+        host = self.host()
+        self.end.touch()
+        self.assertEqual(host.wait(10), 1)
 
-    def test_harness_closing_pipe_stops_both(self) -> None:
-        process = self.start("forever", str(W), str(H))
-        pid = self.child_pid()
-        self.wait_preview()
-        process.stdout.read(SIZE)
-        process.stdout.close()  # Harness 停 feeder 前先关了读端
-        self.assertEqual(process.wait(timeout=10), 0)
-        self.assertTrue(gone(pid), "official feeder left running")
-        self.assertFalse(os.path.exists(self.preview))
-
-    def test_harness_killed_stops_both(self) -> None:
-        # Harness 被 SIGKILL：它是管道读端唯一的持有人，读端随它关掉，转发 feeder 下一次写就出错退出，
-        # 收掉官方 feeder。转发 feeder 自己不设父进程死亡信号，靠的就是这条路。
+    def test_page_gone_closes_the_camera(self) -> None:
+        # 页面被强杀：Linux 上内核发 SIGTERM，这里靠它自己发现父进程变了。
         holder = textwrap.dedent(
             f"""
-            import os, subprocess, sys, time
-            p = subprocess.Popen([sys.executable, "-c", {RUN!r}, "{W}", "{H}"], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE)
-            open(os.environ["FEEDER_PID"], "w").write(str(p.pid))
-            p.stdout.read({SIZE})
+            import subprocess, sys, time
+            subprocess.Popen([sys.executable, "-c", {HOST!r}, *sys.argv[1:]], stdin=subprocess.DEVNULL)
             time.sleep(60)
             """
         )
-        pid_file = os.path.join(self.dir.name, "feeder.pid")
-        harness = subprocess.Popen([sys.executable, "-c", holder], env={**self.env, "FAKE_MODE": "forever", "FEEDER_PID": pid_file})
-        self.addCleanup(lambda: (harness.poll() is None and harness.kill(), harness.wait()))
-        official = self.child_pid()
-        self.wait_preview()
-        deadline = time.monotonic() + 5
-        while not os.path.exists(pid_file) or not Path(pid_file).read_text():
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.02)
-        feeder_pid = int(Path(pid_file).read_text())
-        harness.kill()
-        harness.wait()
-        self.assertTrue(gone(feeder_pid), "forwarding feeder left running")
-        self.assertTrue(gone(official), "official feeder left running")
+        page = self.spawn(["-c", holder, self.door, self.preview, str(self.official), *ARGS])
+        self.wait(lambda: os.path.exists(self.preview))
+        reader = self.feeder()
+        self.frames(reader.stdout, 3)
+        page.kill()
+        reader.stdout.read()
+        self.assertEqual(reader.wait(10), 1)
+        self.assertTrue(gone(self.opened()[0]["pid"]), "official feeder left running")
+        self.wait(lambda: not os.path.exists(self.door) and not os.path.exists(self.preview))
+
+    def test_sigterm_closes_the_camera(self) -> None:
+        host = self.host()
+        self.wait(lambda: os.path.exists(self.preview))
+        host.send_signal(signal.SIGTERM)
+        self.assertEqual(host.wait(10), 128 + signal.SIGTERM)
+        self.assertTrue(gone(self.opened()[0]["pid"]), "official feeder left running")
         self.assertFalse(os.path.exists(self.preview))
-
-    def test_log_number_not_inherited_does_not_touch_frame_stream(self) -> None:
-        # 板上 Harness 若关掉多余描述符，环境变量里的号码在 feeder 里就是空的；这个号码可能正好
-        # 是 feeder 给帧流挪的备用描述符（这里是 3）。提示不能写进送给 Harness 的帧流。
-        for number in ("3", "4", "1", "0"):
-            with self.subTest(number=number):
-                process = self.start("exit", str(W), str(H), FAKE_PREVIEW="/nonexistent-dir/preview.rgb",
-                                     **{feeder.STDERR_ENV: number})
-                out, _ = process.communicate(timeout=20)
-                self.assertEqual(out, expected_stream())
-                self.assertEqual(process.returncode, 0)
-
-    def test_notices_go_to_the_page_stderr(self) -> None:
-        # Harness 的 stderr 指向 /dev/null；页面经环境变量交给它一个指向自己 stderr 的描述符，
-        # 转发 feeder 的提示写到那里（板上就是 last_run.log）。只有提示，没有画面。
-        with tempfile.TemporaryFile() as err:
-            process = subprocess.Popen(
-                [sys.executable, "-c", RUN, str(W), str(H)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                pass_fds=(err.fileno(),),
-                env={**self.env, "FAKE_MODE": "exit", "FAKE_PREVIEW": "/nonexistent-dir/preview.rgb",
-                     feeder.STDERR_ENV: str(err.fileno())},
-            )
-            process.communicate(timeout=20)
-            err.seek(0)
-            text = err.read().decode()
-        self.assertIn("[nomacook_feeder] 转发 8x6", text)
-        self.assertIn("取景画面写不进去：FileNotFoundError", text)
-        self.assertLess(len(text), 400)
-
-    def test_sigterm_stops_both(self) -> None:
-        process = self.start("forever", str(W), str(H))
-        pid = self.child_pid()
-        self.wait_preview()
-        process.send_signal(signal.SIGTERM)
-        process.stdout.read()  # 读空，不让写端堵住
-        self.assertEqual(process.wait(timeout=10), 128 + signal.SIGTERM)
-        self.assertTrue(gone(pid), "official feeder left running")
-        self.assertFalse(os.path.exists(self.preview))
+        self.assertFalse(os.path.exists(self.door))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "父进程死亡信号只在 Linux 上有")
-    def test_sigkill_of_feeder_takes_official_with_it(self) -> None:
-        process = self.start("forever", str(W), str(H))
-        pid = self.child_pid()
-        self.wait_preview()
-        process.kill()  # Harness 停 feeder 用的是 SIGKILL
-        process.wait(timeout=10)
-        self.assertTrue(gone(pid), "official feeder left running")
+    def test_sigkill_takes_official_with_it(self) -> None:
+        host = self.host()
+        host.kill()
+        host.wait(10)
+        self.assertTrue(gone(self.opened()[0]["pid"]), "official feeder left running")
 
-    @unittest.skipIf(os.path.exists(feeder.OFFICIAL), "板上有官方 feeder")
-    def test_runs_as_script_like_harness_starts_it(self) -> None:
-        # Harness 用 `python3 feeder.py 宽 高` 启动：同目录导入要能用；没有官方 feeder 时如实失败退出，不输出帧。
-        process = subprocess.run(
-            [sys.executable, str(CAM / "nomacook_page" / "feeder.py"), str(W), str(H)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=20,
-        )
-        self.assertEqual(process.stdout, b"")
-        self.assertEqual(process.returncode, 1)
-        self.assertNotIn(b"ImportError", process.stderr)
+    def test_only_the_owner_can_connect_and_garbage_is_ignored(self) -> None:
+        self.host()
+        self.wait(lambda: os.path.exists(self.door))
+        self.assertEqual(stat.S_IMODE(os.stat(self.door).st_mode), 0o600)
+        with socket.socket(socket.AF_UNIX) as stranger:
+            stranger.connect(self.door)
+            stranger.sendall(b"hello")
+            self.assertEqual(stranger.recv(1), b"")  # 被断开
+        self.frames(self.feeder().stdout, 3)
 
+    def test_feeder_without_camera_gives_up_without_output(self) -> None:
+        with tempfile.TemporaryFile() as err:
+            code = (
+                "import os, sys; sys.path.insert(0, os.environ['CAM']); from nomacook_page import feeder; "
+                "sys.exit(feeder.main(sys.argv[1:], wait=0.2))"
+            )
+            # 描述符没传下来、号码又正好和挪开的帧流相同时，提示也不能写进帧流。
+            for number in ("3", "4", "1", "0", str(err.fileno())):
+                with self.subTest(number=number):
+                    passed = (err.fileno(),) if number == str(err.fileno()) else ()
+                    process = self.spawn(["-c", code, *ARGS], env={**self.env, feeder.STDERR_ENV: number},
+                                         stderr=subprocess.DEVNULL, pass_fds=passed)
+                    self.assertEqual(process.stdout.read(), b"")
+                    self.assertEqual(process.wait(10), 1)
+            err.seek(0)
+            self.assertEqual(err.read().decode().count("[nomacook_feeder] 连不上摄像头进程"), 1)
 
     def test_memory_is_compacted_before_official_feeder_starts(self) -> None:
         proc = fake_proc(Path(self.dir.name) / "proc", 200)
-        (Path(self.dir.name) / "fake_feeder_camera.py").write_text(
+        self.official.write_text(
             "import os\nassert open(os.environ['FAKE_PROC'] + '/sys/vm/compact_memory').read() == '1\\n'\n" + FAKE
         )
-        process = subprocess.Popen(
-            [sys.executable, "-c", RUN, str(W), str(H)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env={**self.env, "FAKE_MODE": "exit", "FAKE_PROC": str(proc)},
-        )
-        out, err = process.communicate(timeout=20)
-        self.assertEqual((out, process.returncode), (expected_stream(), 0))  # 日志不混进帧流
-        self.assertEqual(err.decode().count("整理内存"), 1)
+        self.assertTrue(proc.exists())
+        host = self.host(path="/nonexistent-dir/preview.rgb", stderr=subprocess.PIPE)
+        self.end.touch()
+        out, err = host.communicate(timeout=20)
+        self.assertEqual((out, host.returncode), (b"", 0))
+        text = err.decode()
+        self.assertEqual(text.count("整理内存"), 1)
+        self.assertIn("[nomacook_camera] 打开摄像头 8x6", text)
+        self.assertEqual(text.count("取景画面写不进去：FileNotFoundError"), 1)
+        self.assertLess(len(text), 400)
 
 
 def buddy(blocks: int) -> str:
@@ -290,7 +317,7 @@ class MakeRoomTest(unittest.TestCase):
         """after：每次整理之后的块数。返回那一行日志。"""
         fake_proc(self.proc, before)
         results = list(after)
-        real = feeder._poke
+        real = camera_host._poke
 
         def poke(proc: str, name: str) -> None:
             real(proc, name)
@@ -298,17 +325,17 @@ class MakeRoomTest(unittest.TestCase):
             if name == "compact_memory" and results:
                 (self.proc / "buddyinfo").write_text(buddy(results.pop(0)))
 
-        with mock.patch.object(feeder, "_poke", poke):
+        with mock.patch.object(camera_host, "_poke", poke):
             return self.make_room()
 
     def make_room(self) -> str:
-        with mock.patch.object(feeder, "say") as say:
-            feeder.make_room(str(self.proc))
+        with mock.patch.object(camera_host, "say") as say:
+            camera_host.make_room(str(self.proc))
         say.assert_called_once()
         return say.call_args.args[0]
 
     def test_enough_after_one_pass_keeps_the_cache(self) -> None:
-        line = self.run_with(0, feeder.ENOUGH_BLOCKS)
+        line = self.run_with(0, camera_host.ENOUGH_BLOCKS)
         self.assertEqual(self.writes, [("compact_memory", "1\n")])
         self.assertRegex(line, r"0→128，没丢页面缓存，\d+ 毫秒$")
 
@@ -322,7 +349,7 @@ class MakeRoomTest(unittest.TestCase):
         (self.proc / "buddyinfo").write_text(
             "Node 0, zone DMA 9 9 9 9 1 1 0 0 0 0 1\nNode 0, zone Normal 9 9 9 9 2 0 0 0 0 0 0\n"
         )
-        self.assertEqual(feeder.free_blocks(str(self.proc)), 1 + 2 + 64 + 2)
+        self.assertEqual(camera_host.free_blocks(str(self.proc)), 1 + 2 + 64 + 2)
 
     def test_failures_never_raise_and_log_one_line(self) -> None:
         self.assertIn("FileNotFoundError", self.make_room())  # 整个 proc 都没有
@@ -336,7 +363,7 @@ class MakeRoomTest(unittest.TestCase):
                 self.assertRegex(self.make_room(), "没做完：.*Error")
         # 读得到但写不了（没权限）。
         (self.proc / "buddyinfo").write_text(buddy(3))
-        with mock.patch.object(feeder, "_poke", side_effect=PermissionError):
+        with mock.patch.object(camera_host, "_poke", side_effect=PermissionError):
             self.assertRegex(self.make_room(), r"64 KiB 以上空闲块 3，没丢页面缓存，\d+ 毫秒，没做完：PermissionError")
 
     def test_missing_knob_is_not_created(self) -> None:
@@ -352,16 +379,26 @@ class ForwardTest(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.path = os.path.join(self.dir.name, "preview.rgb")
 
+    def forward(self, path: str) -> bytes:
+        """连着一个 Harness 转发一遍，返回它收到的全部内容。"""
+        ours, theirs = socket.socketpair()
+        listener = socket.socket()  # 没有监听：没有别人来
+        read, write = os.pipe()
+        for item in (ours, theirs, listener):
+            self.addCleanup(item.close)
+        host = camera_host.Host(listener, [], os.getppid())
+        host.client = camera_host.Client(ours, write)
+        camera_host.forward(io.BytesIO(expected_stream()), host, W, H, path)
+        host.drop()
+        with os.fdopen(read, "rb") as file:
+            return file.read()
+
     def test_every_third_frame_becomes_a_half_size_preview(self) -> None:
         written: list[preview.Frame] = []
         real = preview.write
         preview.write = lambda path, frame: (written.append(frame), real(path, frame))  # type: ignore[assignment]
         self.addCleanup(setattr, preview, "write", real)
-        with tempfile.TemporaryFile() as out:
-            ended = feeder.forward(io.BytesIO(expected_stream()), out.fileno(), W, H, self.path)
-            out.seek(0)
-            self.assertEqual(out.read(), expected_stream())
-        self.assertTrue(ended)
+        self.assertEqual(self.forward(self.path), expected_stream())
         self.assertEqual([frame.seq for frame in written], [0, 3, 6])
         frame = preview.read(self.path)
         source = bytes((6 * 7 + i) % 256 for i in range(SIZE))
@@ -370,15 +407,12 @@ class ForwardTest(unittest.TestCase):
 
     def test_preview_failure_keeps_forwarding(self) -> None:
         bad = os.path.join(self.dir.name, "missing", "preview.rgb")
-        with tempfile.TemporaryFile() as out:
-            self.assertTrue(feeder.forward(io.BytesIO(expected_stream()), out.fileno(), W, H, bad))
-            out.seek(0)
-            self.assertEqual(out.read(), expected_stream())
+        self.assertEqual(self.forward(bad), expected_stream())
 
     def test_frame_size_like_official(self) -> None:
-        self.assertEqual(feeder.frame_size([]), (512, 384))
-        self.assertEqual(feeder.frame_size(["--fps", "15"]), (512, 384))
-        self.assertEqual(feeder.frame_size(["320", "240", "--vflip"]), (320, 240))
+        self.assertEqual(camera_host.frame_size([]), (512, 384))
+        self.assertEqual(camera_host.frame_size(["--fps", "15"]), (512, 384))
+        self.assertEqual(camera_host.frame_size(["320", "240", "--vflip"]), (320, 240))
 
 
 class PreviewFileTest(unittest.TestCase):

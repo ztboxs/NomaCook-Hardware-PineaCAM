@@ -4,28 +4,50 @@
     python3 scripts/install_cam_app.py install     # 装到 /maixapp/apps/nomacook/，已存在时停止
     python3 scripts/install_cam_app.py uninstall   # 移到备份目录，不删除
 
+NomaCook 正在运行时两个命令都拒绝：新旧两版的 feeder 在同一个路径，运行中换掉文件，摄像头会被打开两次，
+严重时整机重启。脚本拿着页面的运行锁做完才放开，这期间也打不开 NomaCook。
+
 装好或撤回后运行 /maixapp/apps/gen_app_info.py 刷新首页。不设开机自启。
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import os
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Iterator
 
 SRC = Path(__file__).resolve().parent.parent / "cam_app"
 APPS = "/maixapp/apps"
 APP_ID = "nomacook"
 BACKUP = "/root/nomacook_app_backup"
+LOCK = "/root/nomacook_cam.lock"  # 和页面的 Paths.lock 一致
 # 只装这些文件，不带缓存和测试残留。
 PATTERNS = ("app.yaml", "main.py", "icon.png", "nomacook_page/*.py")
 
 
 class Stop(Exception):
     pass
+
+
+@contextlib.contextmanager
+def page_closed(lock: str) -> Iterator[None]:
+    """确认 NomaCook 没在运行，并在替换期间拿着它的运行锁。"""
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("NomaCook 正在运行，什么都没有改。请先退出 NomaCook，再运行一次。") from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def refresh(apps: Path) -> None:
@@ -77,12 +99,14 @@ def main() -> None:
     parser.add_argument("--apps", default=APPS)
     parser.add_argument("--backup", default=BACKUP)
     parser.add_argument("--src", default=str(SRC))
+    parser.add_argument("--lock", default=LOCK)
     args = parser.parse_args()
     try:
-        if args.command == "install":
-            print(f"已安装到 {install(Path(args.src), Path(args.apps))}，首页已刷新。")
-        else:
-            print(f"已移到 {uninstall(Path(args.apps), Path(args.backup))}，首页已刷新。")
+        with page_closed(args.lock):
+            if args.command == "install":
+                print(f"已安装到 {install(Path(args.src), Path(args.apps))}，首页已刷新。")
+            else:
+                print(f"已移到 {uninstall(Path(args.apps), Path(args.backup))}，首页已刷新。")
     except Stop as exc:
         sys.exit(f"停止：{exc}")
     except (OSError, subprocess.CalledProcessError) as exc:

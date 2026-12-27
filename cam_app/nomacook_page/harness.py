@@ -1,7 +1,9 @@
-"""启动和停止预装的无界面 Harness。不改 /maixapp/modelbest/ 下的任何文件，busy 标记除外。"""
+"""启动和停止预装的无界面 Harness 和摄像头进程。不改 /maixapp/modelbest/ 下的任何文件，busy 标记除外。"""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import signal
 import subprocess
@@ -10,9 +12,16 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .camera_host import WANT
+from .feeder import DOOR, DOOR_ENV
+from .feeder import STDERR_ENV as FEEDER_STDERR_ENV
 from .logs import reset_log
+from .settings import read_json
 
-LAUNCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launch.py")
+HERE = os.path.dirname(os.path.abspath(__file__))
+LAUNCHER = os.path.join(HERE, "launch.py")
+CAMERA_HOST = os.path.join(HERE, "camera_host.py")
+FEEDER = os.path.join(HERE, "feeder.py")
 
 NAME = "o5-harness-rs"
 
@@ -33,10 +42,18 @@ class Paths:
     proc: str = "/proc"
     # 取景画面（feeder 写、页面读的内存文件），见 preview.py。
     preview: str = "/dev/shm/nomacook_preview.rgb"
+    # Harness 启动的 feeder.py 从这里连上摄像头进程。
+    camera_door: str = DOOR
+    # 设置页的音量等，只属于 NomaCook，见 settings.py。
+    settings: str = "/root/nomacook_cam_settings.json"
 
     @property
     def binary(self) -> str:
         return os.path.join(self.app_dir, NAME)
+
+    @property
+    def official_feeder(self) -> str:
+        return os.path.join(self.app_dir, "feeder_camera.py")
 
 
 TRACE_ENV = "PAXUEJI_TRACE"
@@ -44,7 +61,6 @@ BUSY_NOTICE = (
     "摄像头或麦克风被占用",
     "请回到首页，退出正在用摄像头或麦克风的应用，再打开 NomaCook。还不行就重启板子。",
 )
-FEEDER_STDERR_ENV = "NOMACOOK_FEEDER_STDERR"  # 和 feeder.STDERR_ENV 一致
 
 
 class Notice(Exception):
@@ -187,8 +203,27 @@ def preflight(paths: Paths) -> None:
         raise Notice("请先在 O5 Harness 里扫码绑定", "绑定以后再打开 NomaCook。")
     if not os.access(paths.binary, os.X_OK):
         raise Notice("没有找到 O5 Harness", "请确认系统已经升级到带 O5 Harness 的版本。")
+    if os.path.islink(paths.config):
+        raise Notice("NomaCook 语音配置不能是链接", "请删掉这个链接，再运行 make_harness_config.py。")
     if not os.path.isfile(paths.config):
         raise Notice("还没有 NomaCook 语音配置", "请按说明运行 make_harness_config.py。")
+    if not _uses_our_feeder(paths.config):
+        # 不拦的话 Harness 会自己再开一次摄像头，和摄像头进程抢，严重时整机重启。
+        raise Notice("NomaCook 语音配置是旧的", "请按说明重新运行 make_harness_config.py。")
+
+
+def digest(path: str) -> str:
+    """文件内容的摘要；读不了是空的。"""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _uses_our_feeder(config: str) -> bool:
+    device = read_json(config).get("device")
+    path = device.get("cameraFeederPath") if isinstance(device, dict) else None
+    return isinstance(path, str) and path.endswith("/nomacook_page/feeder.py")
 
 
 class Busy:
@@ -236,12 +271,12 @@ class Busy:
         return True
 
 
-class Harness:
-    """以子进程运行无界面 Harness。标准输出丢弃：里面有和日志相同的口播文字。
+class Child:
+    """页面启动的子进程（Harness、摄像头进程）和它们各自的辅助进程。
 
-    进程归属：Harness 以新会话启动，进程组号就是它的进程号，辅助进程（摄像头、录放音）
-    默认留在这个组里。运行中定期记下它的子孙进程和启动时间。发现它退出时先不回收
-    （僵尸占着进程号，号码不会被复用），立即清掉组里和记下的进程，再回收。
+    进程归属：以新会话启动，进程组号就是它的进程号，辅助进程（官方 feeder、录放音）
+    默认留在这个组里。运行中定期记下它的子孙进程和启动时间。发现它退出时先不回收（僵尸占着进程号，
+    号码不会被复用），立即清掉组里和记下的进程，再回收。
     清理只杀启动时间仍然一致的进程；根进程号已被别的程序复用时，不按组或子进程去找。
     """
 
@@ -262,7 +297,6 @@ class Harness:
         self.guard = sys.platform.startswith("linux") if guard is None else guard
         # 清理后仍然活着的进程（进程号 → 启动时间）。不为空时不能重启，也不能让出 busy。
         self.survivors: dict[int, str] = {}
-        self.log_inode: int | None = None
         self.process: subprocess.Popen | None = None
         self.stopping = False
         self.code: int | None = None
@@ -273,52 +307,28 @@ class Harness:
         # 跟踪到新进程后置位，由页面写进运行记录后清掉。
         self.changed = False
         self._next_track = 0.0
+        self._asked: float | None = None  # 什么时候发的 SIGTERM，见 ask
 
     def command(self) -> list[str]:
-        return [
-            self.paths.binary,
-            "--headless",
-            "--config",
-            self.paths.config,
-            "--log-file",
-            self.paths.log,
-        ]
+        raise NotImplementedError
 
     @property
     def clean(self) -> bool:
         """上一次清理是否把它留下的进程都收干净了。"""
         return not self.survivors
 
-    def start(self) -> None:
+    def _spawn(self, **options) -> None:  # noqa: ANN003
         if self.survivors:
             raise Notice("上次的语音程序还没退出", "请退出 NomaCook，等一会儿再打开；还不行就重启设备。")
-        self.log_inode = reset_log(self.paths.log)
         self.stopping = False
+        self._asked = None
         self.code = None
         self.owned = {}
         self.cmdlines = {}
         argv = self.command()
         if self.guard:
             argv = [sys.executable, "-I", LAUNCHER, str(os.getpid()), *argv]
-        # Harness 自己的输出丢弃；转发 feeder 的几行提示经这个描述符写到页面的 stderr（last_run.log）。
-        # Harness 启动 feeder 时不关描述符，它一路传下去。
-        notices = os.dup(2)
-        try:
-            # 必须在程序目录启动：Harness 每次连接调用同目录的 map_sign.py 签名。
-            self.process = self.popen(
-                argv,
-                cwd=self.paths.app_dir,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                close_fds=True,
-                pass_fds=(notices,),
-                start_new_session=True,
-                # 支持的 Harness 会写语音块 trace，屏幕据此判断在说；预装版不认这个变量，不影响运行。
-                env={**os.environ, TRACE_ENV: "1", FEEDER_STDERR_ENV: str(notices)},
-            )
-        finally:
-            os.close(notices)
+        self.process = self.popen(argv, stdin=subprocess.DEVNULL, close_fds=True, start_new_session=True, **options)
         self.identity = _start_time(self.paths.proc, self.process.pid)
         self._next_track = 0.0
         self.track()
@@ -447,6 +457,27 @@ class Harness:
         self.code = self.process.returncode if self.process.returncode is not None else status
         return self.code
 
+    def ask(self) -> None:
+        """让它停，不等。之后 exited 不再当成意外退出；settled 为真时调 stop 收尾。"""
+        if self.process is None or self.stopping:
+            return
+        self.track()
+        self.stopping = True
+        self._asked = time.monotonic()
+        if self._status() is None:
+            try:
+                self.process.send_signal(signal.SIGTERM)
+            except OSError:
+                pass
+
+    def settled(self) -> bool:
+        """ask 之后：已经退出，或等满 term_wait 该强制了。"""
+        return (
+            self.process is None
+            or self._status() is not None
+            or time.monotonic() - (self._asked or 0.0) >= self.term_wait
+        )
+
     def stop(self) -> bool:
         """先 SIGTERM，等 term_wait 秒仍在再 SIGKILL；再清掉它留下的进程，最后回收。
 
@@ -457,14 +488,10 @@ class Harness:
             if self.survivors:
                 self._retry()
             return self.clean
-        self.track()
-        self.stopping = True
+        self.ask()
         if self._status() is None:
-            try:
-                process.send_signal(signal.SIGTERM)
-            except OSError:
-                pass
-            if self._wait_status(self.term_wait) is None:
+            left = self.term_wait - (time.monotonic() - (self._asked or 0.0))
+            if self._wait_status(max(0.0, left)) is None:
                 try:
                     process.kill()
                 except OSError:
@@ -486,8 +513,8 @@ class Harness:
         self.survivors = terminate(proc, self.survivors, 0.0, self.GONE_WAIT)
         self.owned = dict(self.survivors)
 
-    def record(self) -> dict:
-        """写进运行记录：Harness 和跟踪到的、没收干净的进程（进程号、启动时间、命令行）。"""
+    def record(self) -> tuple[list | None, list]:
+        """写进运行记录：它自己，和跟踪到的、没收干净的进程（进程号、启动时间、命令行）。"""
         process = self.process
         root = None
         if process is not None and self.identity:
@@ -495,7 +522,94 @@ class Harness:
             root = [process.pid, self.identity, "\0".join(self.command()) + "\0"]
         procs = {**self.owned, **self.survivors}
         procs.pop(process.pid if process is not None else 0, None)
-        return {
-            "harness": root,
-            "procs": sorted([pid, identity, self.cmdlines.get(pid, "")] for pid, identity in procs.items()),
-        }
+        return root, sorted([pid, identity, self.cmdlines.get(pid, "")] for pid, identity in procs.items())
+
+
+class Harness(Child):
+    """无界面 Harness。标准输出丢弃：里面有和日志相同的口播文字。"""
+
+    log_inode: int | None = None
+
+    def command(self) -> list[str]:
+        return [
+            self.paths.binary,
+            "--headless",
+            "--config",
+            self.paths.config,
+            "--log-file",
+            self.paths.log,
+        ]
+
+    def start(self) -> None:
+        self.log_inode = reset_log(self.paths.log)
+        # Harness 自己的输出丢弃；feeder.py 的提示经这个描述符写到页面的 stderr（last_run.log）。
+        # Harness 启动 feeder 时不关描述符，它一路传下去。
+        notices = os.dup(2)
+        try:
+            self._spawn(
+                # 必须在程序目录启动：Harness 每次连接调用同目录的 map_sign.py 签名。
+                cwd=self.paths.app_dir,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                pass_fds=(notices,),
+                env={
+                    **os.environ,
+                    # 支持的 Harness 会写语音块 trace，屏幕据此判断在说；预装版不认这个变量，不影响运行。
+                    TRACE_ENV: "1",
+                    FEEDER_STDERR_ENV: str(notices),
+                    DOOR_ENV: self.paths.camera_door,
+                },
+            )
+        finally:
+            os.close(notices)
+
+
+def camera_args(config: str) -> list[str]:
+    """按 NomaCook 专用配置的 video 猜 Harness 会给 feeder 什么参数（写法对照拍学机源码 feeder.rs）。
+
+    预装 1.1.13 的写法没有源码可查：猜错时摄像头进程会报告真正的参数，页面重开一次并记住。
+    """
+    video = read_json(config).get("video")
+    video = video if isinstance(video, dict) else {}
+
+    def number(name: str, default: int) -> str:
+        value = video.get(name)
+        return str(value if type(value) is int and value > 0 else default)
+
+    args = [number("width", 512), number("height", 384), "--fps", number("fps", 15)]
+    return args + [f"--{name}" for name in ("hmirror", "vflip") if video.get(name) is True]
+
+
+class Camera(Child):
+    """摄像头进程（camera_host.py）：NomaCook 打开期间一直开着，见那边的说明。"""
+
+    args: list[str] = []
+
+    def command(self) -> list[str]:
+        door, path = self.paths.camera_door, self.paths.preview
+        return [sys.executable, CAMERA_HOST, door, path, self.paths.official_feeder, *self.args]
+
+    def start(self, args: list[str]) -> None:
+        self.args = args
+        self._spawn(stdout=subprocess.PIPE)
+
+    @property
+    def alive(self) -> bool:
+        return self.process is not None and self.code is None and not self.stopping
+
+    def wanted(self) -> list[str] | None:
+        """它因为 Harness 要别的参数而退出时，那组参数。"""
+        if self.code != WANT or self.process is None or self.process.stdout is None:
+            return None
+        try:
+            value = json.loads(self.process.stdout.read())
+        except ValueError:
+            return None
+        return value if isinstance(value, list) and all(isinstance(arg, str) for arg in value) else None
+
+    def stop(self) -> bool:
+        pipe = self.process.stdout if self.process is not None else None
+        clean = super().stop()
+        if pipe is not None:
+            pipe.close()
+        return clean

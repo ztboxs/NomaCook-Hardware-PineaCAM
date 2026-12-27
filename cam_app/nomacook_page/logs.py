@@ -236,6 +236,7 @@ class Voice:
         self.traced = False  # 见过 dl/flush trace：改用实际语音时长
         self.tool = ""
         self.tool_since = 0.0
+        self.tool_done_at = float("-inf")
 
     def apply(self, event: Event, now: float, wall: float | None = None) -> None:
         """now 是本机单调时钟；wall 是读到这一行时的 unix 时间，用来按 trace 时间戳校正读取延迟。"""
@@ -279,7 +280,7 @@ class Voice:
         elif kind == "tool_start":
             self.tool, self.tool_since = event.text, now
         elif kind == "tool_done":
-            self.tool = ""
+            self.tool, self.tool_done_at = "", now
         elif kind == "link":
             self.link = event.text
             if event.text == "ready":

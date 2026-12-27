@@ -42,6 +42,7 @@ STEP = {
 }
 STATUS = {
     "ok": True,
+    "version": "0.5.0",
     "backend_reachable": True,
     "refresh_age_seconds": 0.5,
     "active": True,
@@ -75,6 +76,7 @@ def ready(c: Controller) -> Controller:
 def make(value: dict | None = None, **extra: object) -> Controller:
     c = ready(Controller(NOW - 60))
     c.picture = True
+    c.fresh = True  # 这次打开后已经成功读到过
     c.update_status(copy.deepcopy(STATUS) if value is None else value, NOW, None)
     for key, item in extra.items():
         setattr(c, key, item)
@@ -114,7 +116,41 @@ class ScreenChoiceTest(unittest.TestCase):
         }
         for screen, value in cases.items():
             with self.subTest(screen=screen):
-                self.assertEqual(render(make(value))[0], screen)
+                c = make()  # 做完屏：这次打开见过它在做
+                c.update_status(value, NOW, None)
+                self.assertEqual(render(c)[0], screen)
+
+    def test_old_bridge_is_said_plainly(self) -> None:
+        for version in ("0.4.0", None, "x"):
+            with self.subTest(version=version):
+                c = make({**STATUS, "version": version})
+                screen, canvas, _ = render(c)
+                self.assertEqual(screen, "notice")
+                self.assertIn("Bridge", canvas.all_text())
+                self.assertIn("0.5.0", canvas.all_text())
+        for version in ("0.5.0", "0.5.1", "0.10.0", "1.0.0"):
+            self.assertEqual(render(make({**STATUS, "version": version}))[0], "main")
+
+    def test_ended_page_needs_this_open_to_have_seen_that_cooking(self) -> None:
+        none = {**STATUS, "active": False, "session": None}
+        over = {**none, "ended": {"state": "completed", "stage_count": 5, "ref": "a"}}
+        still = status(state="completed", buttons=[], ref="a")  # 结束了，会话还在 assignment 里
+        for value in (over, still):
+            with self.subTest(value=value["session"]):
+                # 退出再打开：上一单早就结束了，直接是待机页。
+                c = ready(Controller(NOW - 60))
+                c.update_status(value, NOW, None)
+                self.assertEqual(render(c)[0], "idle")
+                for state in ("in_progress", "paused"):
+                    c = make(status(state=state, ref="a"))
+                    render(c)
+                    c.update_status(value, NOW, None)
+                    self.assertEqual(render(c)[0], "done")
+                # 看见的是上一单；这一单还没开始就取消了，不算做完。
+                c = make(status(ref="z"))
+                c.update_status(status(state="not_started", buttons=[], ref="a"), NOW, None)
+                c.update_status(value, NOW, None)
+                self.assertEqual(render(c)[0], "idle")
 
     def test_paused_shows_resume_only(self) -> None:
         screen, canvas, buttons = render(make(status(state="paused", buttons=["resume"])))
@@ -543,7 +579,9 @@ class ScreenChoiceTest(unittest.TestCase):
     def test_completed_and_stopped_in_session(self) -> None:
         for state, words in (("completed", "做好了"), ("stopped", "已结束")):
             with self.subTest(state=state):
-                screen, canvas, _ = render(make(status(state=state, buttons=[])))
+                c = make()  # 见过它在做
+                c.update_status(status(state=state, buttons=[]), NOW, None)
+                screen, canvas, _ = render(c)
                 self.assertEqual(screen, "done")
                 self.assertIn(words, canvas.all_text())
 
@@ -551,7 +589,9 @@ class ScreenChoiceTest(unittest.TestCase):
         for state, words in (("completed", "5 步都完成了"), ("stopped", "已结束"), ("ended", "已结束")):
             with self.subTest(state=state):
                 value = {**STATUS, "active": False, "session": None, "ended": {"state": state, "stage_count": 5}}
-                self.assertIn(words, render(make(value))[1].all_text())
+                c = make()
+                c.update_status(value, NOW, None)
+                self.assertIn(words, render(c)[1].all_text())
 
     def test_backend_unreachable_after_grace(self) -> None:
         blip = {**status(), "backend_reachable": False, "refresh_age_seconds": 2}
@@ -641,7 +681,7 @@ class ScreenChoiceTest(unittest.TestCase):
     def test_idle_chips(self) -> None:
         idle = {**STATUS, "active": False, "session": None, "backend_reachable": False, "refresh_age_seconds": 1}
         text = render(make(idle))[1].all_text()
-        for word in ("联网中", "已扫码绑定", "语音就绪"):
+        for word in ("联网中", "已扫码绑定", "开始后能对话"):
             self.assertIn(word, text)
 
 
@@ -1096,7 +1136,8 @@ class ViewfinderTest(unittest.TestCase):
             "done": {**idle, "ended": {"state": "completed", "stage_count": 5}},
         }
         for expected, value in values.items():
-            c = make(value, collapsed=True)
+            c = make(collapsed=True)
+            c.update_status(value, NOW, None)
             with self.subTest(screen=expected):
                 screen, _, buttons = render(c)
                 self.assertEqual(screen, expected)
@@ -1151,7 +1192,7 @@ class ViewfinderTest(unittest.TestCase):
                 last = max(i for i, rect in enumerate(canvas.rects) if rect[:4] in marks)
                 self.assertFalse([r for r in canvas.rects[last + 1 :] if r[0] <= 0 or r[0] + r[2] >= WIDTH])
                 # 说明只有一小行；文字和按钮都不压角标。
-                (line,) = [t for t in canvas.texts if t["s"] not in {"收起", "退出"}]
+                (line,) = [t for t in canvas.texts if t["s"] not in {"设置", "收起", "退出"}]
                 self.assertEqual(line["size"], 22)
                 boxes = [r[:4] for r in canvas.rects[last + 1 :]]
                 boxes += canvas.frosts
@@ -1159,7 +1200,7 @@ class ViewfinderTest(unittest.TestCase):
                 for x, y, w, h in boxes:
                     for mx, my, mw, mh in marks:
                         self.assertFalse(x < mx + mw and mx < x + w and y < my + mh and my < y + h, (x, y, w, h))
-                self.assertEqual([b.name for b in buttons], ["fold", "exit"])
+                self.assertEqual([b.name for b in buttons], ["settings", "fold", "exit"])
         text = render(c)[1].all_text()
         for word in ("锅和操作台", "画面里", "手机上点开始"):
             self.assertIn(word, text)
@@ -1258,7 +1299,7 @@ class LayoutTest(unittest.TestCase):
                     self.assertLessEqual(item["x"] + item["w"], WIDTH - 24, item)
                     self.assertLessEqual(item["y"] + item["size"], HEIGHT, item)
                 for button in buttons:
-                    if button.name not in {"exit", "fold"} or page.screen == "notice":
+                    if button.name not in {"exit", "fold", "settings"} or page.screen == "notice":
                         self.assertGreaterEqual(button.h, BUTTON_H)
                     self.assertLessEqual(button.x + button.w, WIDTH)
                     self.assertLessEqual(button.y + button.h, HEIGHT)

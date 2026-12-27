@@ -13,6 +13,8 @@ BASE = "http://127.0.0.1:8765"
 STATUS_INTERVAL = 0.7
 TIMEOUT = 3.0
 TOUCH_TIMEOUT = 15.0
+# 主循环这么久没续期，就不再替它报就绪：它卡住时手机上点了开始也启动不了语音。
+READY_LEASE = 3.0
 
 # 只连本机，不走系统代理。
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -51,6 +53,7 @@ class BridgeLink:
         self._stop = threading.Event()
         # (页面给这次点按的编号, 结果)
         self.results: queue.Queue[tuple[int, dict[str, Any]]] = queue.Queue()
+        self._ready_at = float("-inf")
         self._thread = threading.Thread(target=self._run, name="bridge-status", daemon=True)
 
     def start(self) -> None:
@@ -63,6 +66,15 @@ class BridgeLink:
     def refresh(self) -> None:
         self._wake.set()
 
+    @property
+    def ready(self) -> bool:
+        """摄像头在工作、语音能启动：Bridge 据此上报，手机上才能点开始。主循环每帧设一次，不续期就失效。"""
+        return time.monotonic() - self._ready_at < READY_LEASE
+
+    @ready.setter
+    def ready(self, value: bool) -> None:
+        self._ready_at = time.monotonic() if value else float("-inf")
+
     def _run(self) -> None:
         while not self._stop.is_set():
             self.poll()
@@ -71,7 +83,7 @@ class BridgeLink:
 
     def poll(self) -> None:
         try:
-            status = _get(self.base + "/status", TIMEOUT)
+            status = _get(f"{self.base}/status?page={'ready' if self.ready else 'waiting'}", TIMEOUT)
         except Exception:
             with self._lock:
                 if self._failed_since is None:

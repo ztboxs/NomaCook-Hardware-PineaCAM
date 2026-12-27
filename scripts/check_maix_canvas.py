@@ -5,12 +5,13 @@
 
 只在内存里画图，不开显示、触摸和摄像头，可以在别的程序运行时跑。用正式的 MaixCanvas 画每一屏，
 逐像素检查，打印通过，或不一致的坐标和值（像素写成 R,G,B,A）。有不一致时退出码是 1。
-另外打印每一屏的绘制耗时、只重画计时卡、模糊、feeder 转发和读画面的耗时（用随机数据，不碰摄像头）。
+另外打印每一屏的绘制耗时、只重画计时卡、模糊、摄像头进程转发和读画面的耗时（用随机数据，不碰摄像头）。
 """
 
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -21,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "cam_app"), str(ROOT / "scripts")]
 
-from nomacook_page import feeder, preview, screens  # noqa: E402
+from nomacook_page import camera_host, preview, screens  # noqa: E402
 from nomacook_page.canvas import FROST, HEIGHT, SIZES, UNDER, WIDTH, Color  # noqa: E402
 from nomacook_page.maix_device import MaixCanvas, blur, load_fonts  # noqa: E402
 from nomacook_page.screens import BUTTON_H, CARDS, CORAL, INK, WHITE, draw  # noqa: E402
@@ -258,7 +259,7 @@ class Check:
                     self.problems.append(f"{count} 步的进度条，x={left} 那一段：{found}")
 
     def feeding(self) -> None:
-        """feeder 转发一帧、缩小、写画面，页面读一张：分开计时。用随机数据和自己的临时目录。"""
+        """摄像头进程转发一帧、缩小、写画面，页面读一张：分开计时。用随机数据和自己的临时目录。"""
         width, height, frames = 512, 384, 30
         data = os.urandom(width * height * 3)
         with tempfile.TemporaryDirectory(dir="/dev/shm" if os.path.isdir("/dev/shm") else None) as folder:
@@ -286,19 +287,24 @@ class Check:
                 while os.read(sink, 1 << 20):
                     pass
 
+            # 和 Harness 连着时一样：帧直接写进它的管道。
+            mine, theirs = socket.socketpair()
+            host = camera_host.Host(theirs, [], os.getppid())
+            host.client = camera_host.Client(mine, out)
             helpers = [threading.Thread(target=run, daemon=True) for run in (send, drain)]
             for helper in helpers:
                 helper.start()
             with os.fdopen(source, "rb") as src:
                 start = time.thread_time()
-                feeder.forward(src, out, width, height, path)
+                camera_host.forward(src, host, width, height, path)
                 forward = (time.thread_time() - start) / frames * 1000
-            os.close(out)
+            host.drop()
+            theirs.close()
             for helper in helpers:
                 helper.join()
             os.close(sink)
         self.notes.append(
-            f"feeder：转发一帧平均 {forward:.2f} ms CPU（含每 {feeder.EVERY} 帧一次的缩小 {shrink:.2f} ms、写画面 {write:.2f} ms）；"
+            f"摄像头进程：转发一帧平均 {forward:.2f} ms CPU（含每 {camera_host.EVERY} 帧一次的缩小 {shrink:.2f} ms、写画面 {write:.2f} ms）；"
             f"页面读一张 {read:.2f} ms"
         )
 

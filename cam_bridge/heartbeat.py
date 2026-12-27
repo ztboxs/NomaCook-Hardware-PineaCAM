@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Callable
 
 from .config import Config
 from .errors import BridgeError
@@ -48,11 +49,22 @@ def wifi_rssi() -> int | None:
 
 
 class Heartbeat:
-    """在独立线程里上报在线，和工具调用不共用连接或锁。"""
+    """在独立线程里上报在线，和工具调用不共用连接或锁。
 
-    def __init__(self, config: Config, interval: float = INTERVAL) -> None:
+    camera_ready、mic_ready：NomaCook 页面开着时按页面说的报。点开始之前语音不运行，但摄像头已经在工作、
+    语音随时能启动；手机 App 要这两项都为真才让点开始，只看 Harness 在不在运行就永远开始不了。
+    页面没开时照旧看 Harness。
+    """
+
+    def __init__(
+        self,
+        config: Config,
+        interval: float = INTERVAL,
+        page_ready: Callable[[], bool | None] = lambda: None,
+    ) -> None:
         self.config = config
         self.interval = interval
+        self.page_ready = page_ready
         self.boot_id = uuid.uuid4().hex
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="heartbeat", daemon=True)
@@ -67,8 +79,8 @@ class Heartbeat:
         self._stop.set()
         self._thread.join(timeout=1)
 
-    def beat(self) -> bool:
-        ready = harness_running(self.config.harness_check)
+    def beat(self, page: bool | None = None) -> bool:
+        ready = harness_running(self.config.harness_check) if page is None else page
         body = {
             "status": "online",
             "boot_id": self.boot_id,
@@ -94,8 +106,13 @@ class Heartbeat:
         last = ""
         while True:
             started = time.monotonic()
+            page = self.page_ready()
             try:
-                state = f"online, harness {'running' if self.beat() else 'not detected'}"
+                ready = self.beat(page)
+                if page is None:
+                    state = f"online, harness {'running' if ready else 'not detected'}"
+                else:
+                    state = f"online, page {'ready' if ready else 'not ready'}"
             except BridgeError as exc:
                 state = f"failed: {exc.code}"
             except Exception as exc:
@@ -104,5 +121,9 @@ class Heartbeat:
             if state != last:
                 LOG.log(logging.WARNING if "failed" in state else logging.INFO, "presence %s", state)
                 last = state
-            if self._stop.wait(max(0.0, self.interval - (time.monotonic() - started))):
+            # 页面开了、关了或就绪变了：不等满一个周期，最多 1 秒后就报，手机上马上能点开始。
+            while (left := self.interval - (time.monotonic() - started)) > 0 and self.page_ready() == page:
+                if self._stop.wait(min(1.0, left)):
+                    return
+            if self._stop.is_set():
                 return

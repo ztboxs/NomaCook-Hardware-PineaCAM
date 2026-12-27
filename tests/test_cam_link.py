@@ -7,6 +7,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from cam_bridge.config import Config
 from cam_bridge.server import build_server
@@ -15,6 +16,7 @@ from tests.test_bridge import BridgeCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "cam_app"))
 
+from nomacook_page import bridge  # noqa: E402
 from nomacook_page.bridge import BridgeLink  # noqa: E402
 from nomacook_page.canvas import RecordingCanvas  # noqa: E402
 from nomacook_page.controller import Controller  # noqa: E402
@@ -74,6 +76,37 @@ class LinkTest(BridgeCase):
         self.assertEqual(len(confirms), 1)
         self.assertTrue(confirms[0]["input_turn_ref"].startswith("touch-"))
         self.wait(lambda: "第 3 / 3 步" in self.frame()[1])
+
+    def test_reopened_page_does_not_take_up_a_cooking_that_ended_meanwhile(self) -> None:
+        # 审查的场景：页面没开时 Bridge 断网，手机上结束了这一单；再打开页面。
+        self.wait(lambda: (self.link.snapshot()[0] or {}).get("session"))
+        self.link.stop()
+        self.backend.snapshot_status = 503
+        self.wait(lambda: self.monitor.status()["backend_reachable"] is False)
+        self.backend.session._finish({})
+        self.link = BridgeLink(self.link.base, interval=0.1)
+        self.link.start()
+        self.addCleanup(self.link.stop)
+        self.controller = Controller(time.monotonic())
+        self.wait(lambda: self.link.snapshot()[0])
+        for _ in range(10):
+            self.frame()
+            self.assertFalse(self.controller.voice_wanted())
+            time.sleep(0.05)
+        self.backend.snapshot_status = 200
+        self.wait(lambda: self.link.snapshot()[0]["ended"])
+        self.assertEqual(self.frame()[0], "idle")
+        self.assertFalse(self.controller.voice_wanted())
+
+    def test_running_cooking_is_taken_up_soon_after_opening(self) -> None:
+        self.wait(lambda: (self.frame(), self.controller.voice_wanted())[1])
+
+    def test_readiness_runs_out_when_the_main_loop_hangs(self) -> None:
+        # 后台线程还在每 0.1 秒读一次，但主循环不再续期。
+        with mock.patch.object(bridge, "READY_LEASE", 0.5, create=True):
+            self.link.ready = True
+            self.wait(lambda: self.monitor.page_ready() is True)
+            self.wait(lambda: self.monitor.page_ready() is False, timeout=3)
 
     def test_pause_then_resume_from_screen(self) -> None:
         self.wait(lambda: "暂停" in self.frame()[1])

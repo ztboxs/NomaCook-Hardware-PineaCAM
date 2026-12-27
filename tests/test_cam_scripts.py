@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -217,11 +218,36 @@ class InstallTest(unittest.TestCase):
         (self.apps / "nomacook").mkdir()
         done = subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "install_cam_app.py"), "install",
-             "--apps", str(self.apps)],
+             "--apps", str(self.apps), "--lock", str(self.root / "lock")],
             capture_output=True, text=True,
         )
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("已存在", done.stderr)
+
+    def test_running_page_blocks_replacing_it(self) -> None:
+        # 页面在运行（持有运行锁）：两版的 feeder 在同一个路径，换掉文件会让摄像头被打开两次。
+        lock = self.root / "nomacook_cam.lock"
+
+        def run(command: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "install_cam_app.py"), command, "--apps", str(self.apps),
+                 "--backup", str(self.backup), "--lock", str(lock)],
+                capture_output=True, text=True,
+            )
+
+        self.assertEqual(run("install").returncode, 0)
+        page = os.open(lock, os.O_RDWR)
+        self.addCleanup(os.close, page)
+        fcntl.flock(page, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for command in ("uninstall", "install"):
+            with self.subTest(command):
+                done = run(command)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("请先退出 NomaCook", done.stderr)
+                self.assertTrue((self.apps / "nomacook" / "main.py").is_file())
+                self.assertFalse(self.backup.exists())
+        fcntl.flock(page, fcntl.LOCK_UN)
+        self.assertEqual(run("uninstall").returncode, 0)
 
     def test_no_autostart(self) -> None:
         source = (ROOT / "scripts" / "install_cam_app.py").read_text(encoding="utf-8")

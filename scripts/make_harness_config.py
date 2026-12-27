@@ -2,8 +2,8 @@
 """生成 NomaCook 专用的 Harness 配置 /root/nomacook_o5_config.json。在板上用 root 运行。
 
 以预装程序目录里的 config.example.json 为底，写入 README 的 taskPrompt 和
-schemas/cpm-tools.json 的 11 个工具，打开 autoStartSession，摄像头 feeder 换成 NomaCook 的转发 feeder
-（device.cameraFeederPath，取景画面用；它再启动官方 feeder_camera.py）。只读官方示例，
+schemas/cpm-tools.json 的 11 个工具，打开 autoStartSession，摄像头 feeder 换成 NomaCook 的
+（device.cameraFeederPath；它从页面的摄像头进程拿画面，不自己开摄像头）。只读官方示例，
 不读也不改首页 O5 Harness 用的 /root/o5_config.json。文件权限 600，不打印配置内容。
 只用 Python 标准库。
 
@@ -22,7 +22,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parent.parent
 EXAMPLE = "/maixapp/modelbest/current/apps/map_omni_cam2/config.example.json"
 OUT = "/root/nomacook_o5_config.json"
-# install_cam_app.py 装好的转发 feeder。
+# install_cam_app.py 装好的 feeder。
 FEEDER = "/maixapp/apps/nomacook/nomacook_page/feeder.py"
 # 首页 O5 Harness 的配置，任何情况下都不读也不写。
 HOME_CONFIG = "o5_config.json"
@@ -104,7 +104,7 @@ def main() -> None:
         sys.exit(f"错误：{exc.strerror or type(exc).__name__}：{exc.filename or ''}")
     tools = config["tools"]["custom"]["http"]
     print(f"已生成 {args.out}（权限 600）：工具 {len(tools)} 个，提示词 {len(config['foreground']['taskPrompt'])} 字。")
-    print(f"摄像头 feeder：{FEEDER}（转发给 Harness，同时给屏幕取景画面）。")
+    print(f"摄像头 feeder：{FEEDER}（画面来自 NomaCook 页面的摄像头进程）。")
     print("首页 O5 Harness 的 /root/o5_config.json 没有改动。")
 
 

@@ -307,6 +307,23 @@ class HeartbeatTest(SetupCase):
                 body = self.device.health[-1]
                 self.assertEqual((body["camera_ready"], body["mic_ready"]), (ready, ready))
 
+    def test_open_page_decides_readiness_and_change_is_reported_soon(self) -> None:
+        # 开始前语音没在运行：按页面说的报，手机上才点得了开始；页面没开时照旧看 Harness。
+        page: list[bool | None] = [None]
+        item = Heartbeat(self.make_config(harness_check=("true",)), interval=60, page_ready=lambda: page[0])
+        item.start()
+        self.addCleanup(item.stop)
+        wait_for(lambda: self.device.health)
+        for value, ready in ((False, False), (True, True), (None, True)):
+            before = len(self.device.health)
+            page[0] = value
+            if value is not None:
+                wait_for(lambda before=before: len(self.device.health) > before)
+            else:
+                item.beat()
+            body = self.device.health[-1]
+            self.assertEqual((body["camera_ready"], body["mic_ready"]), (ready, ready))
+
     def test_wifi_signal_is_omitted_when_unreadable(self) -> None:
         header = "Inter-| sta-|   Quality\n face | tus | link level noise\n"
         for text, rssi in (
